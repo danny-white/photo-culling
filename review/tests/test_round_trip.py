@@ -148,6 +148,33 @@ class RoundTrip(unittest.TestCase):
         self.assertEqual(self.states()["DSC05061.ARW"], "queued")
         self.assertIn("DSC05061.ARW", (self.inbox / "cull-decisions.tsv").read_text())
 
+    def test_caption_repairs_do_not_acknowledge_phone_decisions(self):
+        frames = self.ids()
+        self.decide("two-picks", [{"id": frames[file]["id"], "flag": "pick", "via": "card"}
+                                 for file in ("DSC05036.ARW", "DSC05061.ARW")])
+        self.c.post(f"/m/api/day/{DAY}/send", json={}, headers=H)
+        con = self.anno()
+        con.execute("UPDATE cull_decisions SET sent_at='2026-10-10T11:00:00'")
+        con.commit(); con.close()
+        pending = self.inbox / "cull-decisions.tsv"
+        pending.unlink()
+        applied = self.inbox / "applied"
+        applied.mkdir()
+        repaired = "2026-10-01\tDSC05036.ARW\tcaption_repaired\trestored AI sentence\n"
+        left = "2026-10-01\tDSC05061.ARW\tcaption_repair_left\tcaption no longer matches the junk text\n"
+        header = "#cull-receipt v1\n"
+        (applied / "20261010-120000-receipt.tsv").write_text(header + repaired + left)
+        self.assertEqual(self.states()["DSC05036.ARW"], "queued")
+        self.assertEqual(self.states()["DSC05061.ARW"], "queued")
+        self.assertFalse(pending.exists())
+
+        (applied / "20261010-120001-receipt.tsv").write_text(
+            header + repaired + left + "2026-10-01\tDSC05061.ARW\tapplied\tpick\n")
+        self.assertEqual(self.states()["DSC05036.ARW"], "queued")
+        self.assertEqual(self.states()["DSC05061.ARW"], "landed")
+        self.assertIn("DSC05036.ARW", pending.read_text())
+        self.assertNotIn("DSC05061.ARW", pending.read_text())
+
     def test_reset_a_day(self):
         fr = self.ids()
         self.decide("rej-61", [{"id": fr["DSC05061.ARW"]["id"], "flag": "reject", "via": "sweep"}])

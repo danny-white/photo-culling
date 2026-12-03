@@ -480,6 +480,97 @@ eq('changed pending input is reported', lastMessage():find('The inbox file chang
 os.remove(inbox .. '/' .. Core.AI_FILE)
 os.remove(inbox .. '/' .. Core.WAITING_FILE)
 
+-- The 1 Dec case: 2.3 marked the junk [yours]; the PC flags those rows yours-1dec.
+do
+    local junk = F.photo('/photos/dec1/JUNK.ARW', { caption = 'you' })
+    local mine = F.photo('/photos/dec1/MINE.ARW', { caption = 'Thank you' })
+    local unflagged = F.photo('/photos/dec1/UNFLAGGED.ARW', { caption = 'phone' })
+    junk.props.aiCaption, mine.props.aiCaption, unflagged.props.aiCaption = Core.YOURS, Core.YOURS, Core.YOURS
+    F.catalog.photos = { junk, mine, unflagged }
+    put(Core.REPAIR_FILE, Core.REPAIR_HEADER .. '\ndec1\tJUNK.ARW\tA cat on a sofa.\tyours-1dec\n'
+        .. 'dec1\tMINE.ARW\tShould not land.\tyours-1dec\ndec1\tUNFLAGGED.ARW\tShould not land either.\n')
+    F.dialog.answers = { 'ok' }
+    runMenu()
+    eq('1 Dec: the offer counts only flagged junk', F.dialog.confirms[#F.dialog.confirms],
+        'Culling Bay has repairs for 1 caption from the 29 Nov sync waiting. Apply now?')
+    eq('1 Dec: flagged junk is restored', junk.caption, 'A cat on a sofa.')
+    eq('1 Dec: ... and tracked as the AI sentence', junk.props.aiCaption, 'A cat on a sofa.')
+    eq('1 Dec: text Danny wrote is untouched', mine.caption, 'Thank you')
+    eq('1 Dec: ... and stays his', mine.props.aiCaption, Core.YOURS)
+    eq('1 Dec: an unflagged [yours] caption is untouched', unflagged.caption, 'phone')
+    eq('1 Dec: repair file archived', exists(inbox .. '/' .. Core.REPAIR_FILE), false)
+end
+
+-- A repair-only file is offered before any caption writes.
+do
+    local fixed = F.photo('/photos/repair/FIXED.ARW', { caption = NOTE .. '\nMy words.  phone' })
+    local edited = F.photo('/photos/repair/EDITED.ARW', { caption = 'you' })
+    local unanswered = F.photo('/photos/repair/UNANSWERED.ARW', { caption = NOTE .. '\r\nyou' })
+    local owned = F.photo('/photos/repair/OWNED.ARW', { caption = 'you' })
+    fixed.props.aiCaption, edited.props.aiCaption, unanswered.props.aiCaption = 'phone\t', 'you\t', 'you\t'
+    F.catalog.photos = { fixed, edited, unanswered, owned }
+    local repairs = Core.REPAIR_HEADER .. '\nrepair\tFIXED.ARW\tRestored.\nrepair\tEDITED.ARW\tFrom AI.\n'
+        .. 'repair\tOWNED.ARW\tIgnore me.\n'
+    put(Core.REPAIR_FILE, repairs)
+    local before = F.writes
+    F.dialog.answers = { 'cancel' }
+    runLaunch()
+    eq('repair-only launch offer', F.dialog.confirms[#F.dialog.confirms],
+        'Culling Bay has repairs for 2 captions from the 29 Nov sync waiting. Apply now?')
+    eq('repair Not now writes nothing', F.writes, before)
+    eq('repair Not now keeps the input', contents(Core.REPAIR_FILE), repairs)
+    F.dialog.onConfirm = function() edited.caption = 'My rewrite while the offer was open.' end
+    runMenu()
+    F.dialog.onConfirm = nil
+    eq('repair keeps burst note and own text', fixed.caption, NOTE .. '\nMy words.  Restored.')
+    eq('repair tracks the restored sentence', fixed.props.aiCaption, 'Restored.')
+    eq('repair respects an edited caption', edited.caption, 'My rewrite while the offer was open.')
+    eq('repair clears the edited caption field', edited.props.aiCaption, nil)
+    eq('repair leaves a photo with no sentence alone', unanswered.caption, NOTE .. '\r\nyou')
+    eq('repair keeps junk field for a photo with no sentence', unanswered.props.aiCaption, 'you\t')
+    eq('repair requires a junk field even if caption looks like junk', owned.caption, 'you')
+    eq('repair-only applies no keywords', names(fixed), '')
+    eq('repair reports both outcomes and the missing sentence', lastMessage():find(
+        '29 Nov captions: 1 repaired, 1 left as yours, 1 without an AI sentence.', 1, true) ~= nil, true)
+    local report = receiptText(F.stampN)
+    eq('repair receipt records a restored caption', report:find(
+        'repair\tFIXED.ARW\tcaption_repaired\trestored AI sentence', 1, true) ~= nil, true)
+    eq('repair receipt records a caption left as yours', report:find(
+        'repair\tEDITED.ARW\tcaption_repair_left\tcaption no longer matches the junk text', 1, true) ~= nil, true)
+    eq('repair input archived in full', contents(string.format('applied/20261010-12%04d-caption-repair.tsv', F.stampN)), repairs)
+    eq('repair input removed after Apply', exists(inbox .. '/' .. Core.REPAIR_FILE), false)
+
+    put(Core.REPAIR_FILE, Core.CATALOG_HEADER .. '\nrepair\tUNANSWERED.ARW\tWrong.\n')
+    runMenu()
+    eq('wrong repair header refused', lastMessage():find('Skipped inbox files: caption-repair.tsv.', 1, true) ~= nil, true)
+    put(Core.REPAIR_FILE, Core.REPAIR_HEADER .. '\nrepair\tUNANSWERED.ARW\tValid.\nrepair\tFIXED.ARW\tBad\trow\n')
+    runMenu()
+    eq('malformed repair file refused', lastMessage():find('Skipped inbox files: caption-repair.tsv.', 1, true) ~= nil, true)
+    eq('refused repair never changes a valid row from that file', unanswered.caption, NOTE .. '\r\nyou')
+
+    put(Core.AI_FILE, 'repair\tUNANSWERED.ARW\t\tAI\t \n')
+    runMenu()
+    eq('a blank AI sentence keeps the caption exactly as it was', unanswered.caption, NOTE .. '\r\nyou')
+    eq('a blank AI sentence keeps the junk field available for repair', unanswered.props.aiCaption, 'you\t')
+
+    put(Core.REPAIR_FILE, Core.REPAIR_HEADER .. '\nrepair\tUNANSWERED.ARW\tOlder sentence.\n')
+    put(Core.AI_FILE, 'repair\tUNANSWERED.ARW\t\tAI\tLatest sentence.\n')
+    local onlyPending = F.photo('/photos/repair/ONLY.ARW', { caption = 'phone' })
+    onlyPending.props.aiCaption = 'phone\t'
+    F.catalog.photos[#F.catalog.photos + 1] = onlyPending
+    put(Core.WAITING_FILE, 'repair\tONLY.ARW\t\tAI\tWaiting sentence.\n')
+    runMenu()
+    eq('AI and repair show in one question', F.dialog.confirms[#F.dialog.confirms],
+        'Culling Bay has AI captions and keywords for 2 photos and repairs for 2 captions from the 29 Nov sync waiting. Apply now?')
+    eq('pending AI sentence takes precedence', unanswered.caption, NOTE .. '\r\nLatest sentence.')
+    eq('waiting AI row also repairs', onlyPending.caption, 'Waiting sentence.')
+    eq('normal AI keywords still apply alongside repair', names(unanswered), 'AI')
+    eq('normal AI path uses the repair outcome', receiptText(F.stampN):find(
+        'repair\tUNANSWERED.ARW\tcaption_repaired\t', 1, true) ~= nil, true)
+    os.remove(inbox .. '/' .. Core.WAITING_FILE)
+    F.catalog.photos = { L, Twin, Later, MuchLater }
+end
+
 -- Passport learns a clean URL, then mounts it only after a successful port check.
 F.drive.mounts = '//danny:p%40ssword@SomeHost._smb._tcp.local/Passport on /Volumes/Passport (smbfs, nodev)\n'
 local url = 'smb://SomeHost._smb._tcp.local/Passport'

@@ -1835,6 +1835,27 @@ def cmd_status(args):
             print(f"  {r['filename']:24s} [{r['error_class']}] {r['error_msg'][:80]}")
 
 
+def _plugin_photo_rows(conn: sqlite3.Connection, folders):
+    roots = [Path(folder).resolve() for folder in folders or []]
+    for row in conn.execute("SELECT * FROM images WHERE status='ok'"):
+        path = Path(row["path"])
+        if roots and not any(_is_under(path, root) for root in roots):
+            continue
+        folder = path.parent.name.replace("\t", " ")
+        caption = (row["caption"] or "").replace("\t", " ").replace("\r", " ").replace("\n", " ")
+        yield (folder, row["filename"]), caption, row
+
+
+def write_caption_repair(conn: sqlite3.Connection, out_path: Path,
+                         folders: "list[Path] | None" = None) -> int:
+    captions = {key: caption for key, caption, _ in _plugin_photo_rows(conn, folders) if caption.strip()}
+    with out_path.open("w", encoding="utf-8", newline="\n") as out:
+        out.write("#caption-repair v1\n")
+        for (folder, filename), caption in captions.items():
+            out.write(f"{folder}\t{filename}\t{caption}\n")
+    return len(captions)
+
+
 def write_plugin_data(conn: sqlite3.Connection, out_path: Path,
                       folders: "list[Path] | None" = None, append: bool = False) -> int:
     """Write a TSV for the Lightroom 'AI Cull Sync' plugin — one ok photo per line:
@@ -1851,7 +1872,6 @@ def write_plugin_data(conn: sqlite3.Connection, out_path: Path,
     (shootFolder, filename), so re-running the same shoot just refreshes its rows in place. Lets
     the ingest watcher accumulate many shoots into one pending TSV between Lightroom syncs,
     instead of leaving one file per shoot for you to click through."""
-    folders = [Path(f).resolve() for f in folders] if folders else None
     rows: "dict[tuple, str]" = {}
     order = []
 
@@ -1868,19 +1888,14 @@ def write_plugin_data(conn: sqlite3.Connection, out_path: Path,
             rows[key] = "\t".join(parts)
             order.append(key)
 
-    for row in (dict(r) for r in conn.execute("SELECT * FROM images WHERE status='ok'")):
-        path = Path(row["path"])
-        if folders and not any(_is_under(path, f) for f in folders):
-            continue
-        flat, _ = build_keywords(row)
+    for key, caption, row in _plugin_photo_rows(conn, folders):
+        shoot_folder, filename = key
+        flat, _ = build_keywords(dict(row))
         kws = "|".join(k.replace("|", "/").replace("\t", " ") for k in flat)
         label = (row["color_label"] or "").replace("\t", " ") if EXPORT_COLOR_LABELS else ""
-        caption = (row["caption"] or "").replace("\t", " ").replace("\n", " ")
-        shoot_folder = path.parent.name.replace("\t", " ")
-        key = (shoot_folder, row["filename"])
         if key not in rows:
             order.append(key)
-        rows[key] = f"{shoot_folder}\t{row['filename']}\t{label}\t{kws}\t{caption}"
+        rows[key] = f"{shoot_folder}\t{filename}\t{label}\t{kws}\t{caption}"
 
     lines = [rows[k] for k in order]
     Path(out_path).write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -1890,10 +1905,21 @@ def write_plugin_data(conn: sqlite3.Connection, out_path: Path,
 def cmd_export(args):
     if not args.db.exists():
         sys.exit(f"No database at {args.db}. Run `photo_cull.py run <folder>` first.")
+    if args.caption_repair:
+        conn = sqlite3.connect(f"{args.db.resolve().as_uri()}?mode=ro", uri=True)
+        conn.row_factory = sqlite3.Row
+        try:
+            n = write_caption_repair(conn, args.caption_repair, args.folder)
+        finally:
+            conn.close()
+        print(f"Wrote {n} caption repair row(s) to {args.caption_repair}.")
+        if not (args.csv or args.plugin_data or args.xmp or args.xmp_dir):
+            return
     conn = connect(args.db)
     cluster_bursts(conn, args.burst_gap)
-    n = export_csv(conn, args.csv)
-    print(f"Wrote {n} rows to {args.csv}")
+    csv_path = args.csv or Path(CSV_DEFAULT)
+    n = export_csv(conn, csv_path)
+    print(f"Wrote {n} rows to {csv_path}")
     if args.plugin_data:
         m = write_plugin_data(conn, args.plugin_data, args.folder, append=args.plugin_data_append)
         verb = "row(s) now in" if args.plugin_data_append else "row(s) to"
@@ -2940,7 +2966,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     e = sub.add_parser("export", help="Cluster bursts, write CSV (+ optional XMP sidecars).")
     e.add_argument("--db", type=Path, default=Path(DB_DEFAULT))
-    e.add_argument("--csv", type=Path, default=Path(CSV_DEFAULT))
+    e.add_argument("--csv", type=Path)
     e.add_argument("--xmp", action="store_true", help="Also write .xmp sidecars next to each photo.")
     e.add_argument("--xmp-dir", type=Path, default=None,
                    help="Write .xmp sidecars into this local directory (mirroring the source tree) instead "
@@ -2953,7 +2979,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="With --no-merge, overwrite existing sidecars. (Ignored in the default merge "
                         "mode, which never clobbers your fields.)")
     e.add_argument("--folder", type=Path, nargs="+", metavar="DIR",
-                   help="Only write sidecars for photos under these folders (e.g. just the new shoot). "
+                   help="Limit sidecars and Lightroom TSVs to photos under these folders. "
                         "Burst clustering + CSV still use the whole library.")
     e.add_argument("--plugin-data", type=Path, default=None, metavar="TSV",
                    help="Also write a TSV (filename, color label, keywords) for the Lightroom "
@@ -2963,6 +2989,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="If --plugin-data's file already exists, merge new rows into it (keyed by "
                         "shoot folder + filename) instead of overwriting -- lets several runs pile "
                         "up into one TSV for a single Lightroom sync.")
+    e.add_argument("--caption-repair", type=Path, metavar="TSV",
+                   help="Write captions for the 29 Nov Lightroom repair. Respects --folder and "
+                        "reads the database without updating it when used on its own.")
     e.add_argument("--ai-rating", action="store_true",
                    help="Also write the AI's star suggestion to xmp:Rating (fills blanks only; merge "
                         "still preserves any rating you set). OFF by default so your star distribution "

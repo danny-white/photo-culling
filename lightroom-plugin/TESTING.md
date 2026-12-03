@@ -48,6 +48,23 @@ Quit Lightroom. Put the **real** `plugin-v2.4/AICull.lrplugin` in place of the t
 your own catalog. If anything is waiting it asks once; otherwise it says nothing. Delete keywords
 0–5 first (DAN-203) if you haven't yet.
 
+### 2.4.1 caption repair on the real catalog
+
+Claude puts `caption-repair.tsv` in the inbox. It holds an AI sentence for every photo Culling Bay
+knows; the plug-in only uses a row where the 29 Nov sync left its marker, or where the row is
+flagged `yours-1dec` and the caption is still just the junk (`you`, `phone`, empty).
+
+1. **Back up the catalog first:** quit Lightroom and let it back up, or copy the `.lrcat`.
+2. Install 2.4.1 (same folder swap as 2.4) and open your own catalog. The question should include
+   *repairs for about 1,100–1,400 captions from the 29 Nov sync*. If the number is far outside
+   that, click **Not now** and tell Claude.
+3. Click **Apply**. Afterwards, spot-check two photos:
+   - one from 25 Nov 2026 that showed the caption `you`: it now has a real sentence;
+   - any photo whose caption you wrote yourself: unchanged.
+4. The summary gives how many were repaired, left as yours, and had no AI sentence.
+   `caption-repair.tsv` moves to `applied/`, and the receipt lists each photo as
+   `caption_repaired` or `caption_repair_left`.
+
 ---
 
 The checklists below record the workflows for older versions.

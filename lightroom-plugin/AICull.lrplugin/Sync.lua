@@ -164,7 +164,7 @@ local function writeCatalog(catalog, photos, dir, stamp)
     return true, result
 end
 
-local function readInbox(name, parseLine, headerOK, skipped, ai)
+local function readInbox(name, parseLine, headerOK, skipped, strict)
     local path = LrPathUtils.child(M.INBOX, name)
     local kind = LrFileUtils.exists(path)
     local input = { rows = {}, count = 0 }
@@ -178,9 +178,10 @@ local function readInbox(name, parseLine, headerOK, skipped, ai)
             local key, row = parseLine(line)
             if key then
                 if not rows[key] then count = count + 1 end
-                if ai then row.line = line end
+                if strict then row.line = line end
                 rows[key] = row
-            elseif ai and (Core.isOtherInboxHeader(line) or not line:match('^#') and line ~= '\r') then
+            elseif strict and (Core.isOtherInboxHeader(line) and line ~= first
+                or not line:match('^#') and line ~= '\r') then
                 data = nil
                 break
             end
@@ -349,6 +350,7 @@ local function apply(context, work)
     local receipt = {}
     local seenDec = {}
     local counts = { ai = 0, dec = 0, flags = 0, flagKept = 0, starsKept = 0, captionLeft = 0,
+                     captionRepaired = 0, captionRepairLeft = 0,
                      peoplePhotos = 0, peopleAdded = 0, peopleRemoved = 0 }
 
     local function applyOne(photo, s)
@@ -407,8 +409,35 @@ local function apply(context, work)
         end
 
         local note = (dec and fa ~= 'kept') and dec.note or nil
-        local newCap, store, status = Core.mergeCaption(
-            s.caption, s.aiCaption, ai and ai.caption or nil, note, 'keep')
+        if s.repair then
+            -- Read again under write access in case the caption changed during the sync.
+            try('read caption for repair', s.key, function()
+                s.caption = photo:getFormattedMetadata('caption') or ''
+                s.aiCaption = photo:getPropertyForPlugin(_PLUGIN, 'aiCaption')
+            end)
+        end
+        local newCap, store, status
+        if s.repair and (Core.isJunkCaption(s.aiCaption)
+                or s.repair.yoursJunk and Core.isMarkedYoursJunk(s.caption, s.aiCaption)) then
+            local repaired, reason
+            repaired, store, reason = Core.repairCaption(s.caption, s.aiCaption, s.repair.caption, s.repair.yoursJunk)
+            newCap = repaired or s.caption
+            if note ~= nil then newCap = Core.mergeCaption(newCap, store, nil, note, 'keep') end
+            local outcome
+            if repaired then
+                counts.captionRepaired = counts.captionRepaired + 1
+                outcome = 'caption_repaired'
+            else
+                counts.captionRepairLeft = counts.captionRepairLeft + 1
+                outcome = 'caption_repair_left'
+            end
+            receipt[#receipt + 1] = Core.receiptLine(folder, fname, outcome, reason)
+        elseif Core.isJunkCaption(s.aiCaption) and note == nil then
+            newCap, store = s.caption, s.aiCaption
+        else
+            local sentence = ai and not Core.isJunkCaption(s.aiCaption) and ai.caption or nil
+            newCap, store, status = Core.mergeCaption(s.caption, s.aiCaption, sentence, note, 'keep')
+        end
         if newCap ~= s.caption then
             try('setRawMetadata(caption)', s.key, function() photo:setRawMetadata('caption', newCap) end)
         end
@@ -466,7 +495,7 @@ local function apply(context, work)
         catalog:withWriteAccessDo('Sync with Culling Bay', function()
             for idx = i, batchEnd do
                 local s = targets[idx]
-                if s.ai or s.dec then applyOne(photos[idx], s) end
+                if s.ai or s.dec or s.repair then applyOne(photos[idx], s) end
                 if peoplePlan[idx] then applyPeople(photos[idx], s, peoplePlan[idx]) end
             end
         end, { timeout = 60 })
@@ -484,6 +513,10 @@ local function apply(context, work)
             .. 'Captions left as yours: %d.',
         total, work.aiRows, counts.ai, decRows, counts.dec, counts.flags, counts.flagKept, counts.starsKept,
         counts.captionLeft)
+    if work.repair.path or work.repairCount + work.missingRepairs > 0 then
+        summary = summary .. string.format('\n29 Nov captions: %d repaired, %d left as yours, %d without an AI sentence.',
+            counts.captionRepaired, counts.captionRepairLeft, work.missingRepairs)
+    end
     if work.people.path then
         summary = summary .. string.format('\nPeople: %d row(s); %d photo(s) changed, %d keyword(s) added and %d removed.',
             peopleRows, counts.peoplePhotos, counts.peopleAdded, counts.peopleRemoved)
@@ -540,6 +573,7 @@ local function apply(context, work)
     end
     if work.pending.path and waitingOK then archive(work.pending) end
     if work.decisions.path and receiptOK then archive(work.decisions) end
+    if work.repair.path and receiptOK then archive(work.repair) end
     if missing > 0 then
         notes[#notes + 1] = string.format('%d phone row(s) matched no catalog photo; the receipt lists them.', missing)
     end
@@ -549,13 +583,17 @@ local function apply(context, work)
     LrDialogs.message('AI Cull Sync complete', summary .. '\n\n' .. table.concat(notes, '\n'))
 end
 
-local function offerText(phone, ai, people)
+local function offerText(phone, ai, people, repairs)
     local items = {}
     if phone > 0 then items[#items + 1] = string.format('%d phone cull%s', phone, phone == 1 and '' or 's') end
     if ai > 0 then
         items[#items + 1] = string.format('AI captions and keywords for %d photo%s', ai, ai == 1 and '' or 's')
     end
     if people > 0 then items[#items + 1] = string.format('names for %d photo%s', people, people == 1 and '' or 's') end
+    if repairs > 0 then
+        items[#items + 1] = string.format('repairs for %d caption%s from the 29 Nov sync',
+            repairs, repairs == 1 and '' or 's')
+    end
     local last = table.remove(items)
     local text = last
     if #items > 0 then
@@ -579,14 +617,18 @@ local function check(context, interactive)
     local pending = readInbox(Core.AI_FILE, Core.parseAILine, aiHeaderOK, skipped, true)
     local waiting = readInbox(Core.WAITING_FILE, Core.parseAILine, aiHeaderOK, skipped, true)
     local people = readInbox(Core.PEOPLE_FILE, Core.parsePeopleLine, Core.isPeopleHeader, skipped)
+    local repair = readInbox(Core.REPAIR_FILE, Core.parseRepairLine, Core.isRepairHeader, skipped, true)
     local warning = #skipped > 0 and ('Skipped inbox files: ' .. table.concat(skipped, ', ') .. '.')
-    local function nothingWaiting()
+    local function nothingWaiting(missingRepairs)
         if interactive then
             local message = 'Nothing is waiting from Culling Bay.'
+            if missingRepairs and missingRepairs > 0 then
+                message = message .. string.format('\n\n%d caption(s) from the 29 Nov sync have no AI sentence.', missingRepairs)
+            end
             LrDialogs.message('AI Cull Sync', warning and (message .. '\n\n' .. warning) or message)
         end
     end
-    if decisions.count + pending.count + waiting.count + people.count == 0 then
+    if decisions.count + pending.count + waiting.count + people.count == 0 and not repair.path then
         nothingWaiting()
         return
     end
@@ -605,6 +647,7 @@ local function check(context, interactive)
         return
     end
     local raw = catalog:batchGetRawMetadata(photos, { 'path', 'isVirtualCopy' })
+    local captionProps = catalog:batchGetPropertyForPlugin(photos, _PLUGIN, { 'aiCaption' })
     local keysByPhoto, catalogKeys = {}, {}
     for _, photo in ipairs(photos) do
         local folder, file = ((raw[photo] or {}).path or ''):match('([^/\\]+)[/\\]([^/\\]+)$')
@@ -617,13 +660,26 @@ local function check(context, interactive)
     local decPhotos, decCount = phonePhotos(catalog, decisions.rows)
     local twins = people.count > 0 and Core.peopleTwins(people.rows, catalogKeys) or {}
     local targets, peoplePhotos, namesByPhoto, matchedAI = {}, {}, {}, {}
-    local aiCount = 0
+    local aiCount, repairCount, missingRepairs = 0, 0, 0
     for _, photo in ipairs(photos) do
         local key = keysByPhoto[photo]
         local ai = aiByKey[key]
         local dec = key and decPhotos[photo] and not raw[photo].isVirtualCopy and decisions.rows[key]
         local person = people.rows[key]
         local names = person and person.names or twins[key]
+        local repairRow
+        local stored = (captionProps[photo] or {}).aiCaption
+        local flagged = repair.rows[key]
+        if Core.isJunkCaption(stored) then
+            -- A waiting AI sentence can be newer than the one-off export.
+            repairRow = ai and ai.caption:find('%S') and ai or flagged
+            if repairRow then repairCount = repairCount + 1 else missingRepairs = missingRepairs + 1 end
+        elseif flagged and flagged.yoursJunk and stored == Core.YOURS
+            and Core.isMarkedYoursJunk(photo:getFormattedMetadata('caption'), stored) then
+            -- 2.3 marked this junk [yours] on 1 Dec; the PC flagged it, and the caption is still junk.
+            repairRow = { caption = ai and ai.caption:find('%S') and ai.caption or flagged.caption, yoursJunk = true }
+            repairCount = repairCount + 1
+        end
         if ai then
             matchedAI[key] = true
             aiCount = aiCount + 1
@@ -632,17 +688,17 @@ local function check(context, interactive)
             peoplePhotos[#peoplePhotos + 1] = photo
             namesByPhoto[photo] = names
         end
-        if ai or dec or names then
-            targets[#targets + 1] = { photo = photo, key = key, ai = ai, dec = dec, names = names }
+        if ai or dec or names or repairRow then
+            targets[#targets + 1] = { photo = photo, key = key, ai = ai, dec = dec, names = names, repair = repairRow }
         end
     end
 
     local peopleCount = peopleWaiting(catalog, peoplePhotos, namesByPhoto)
-    if decCount + aiCount + peopleCount == 0 then
-        nothingWaiting()
+    if decCount + aiCount + peopleCount + repairCount == 0 then
+        nothingWaiting(missingRepairs)
         return
     end
-    if LrDialogs.confirm(offerText(decCount, aiCount, peopleCount), warning or '', 'Apply', 'Not now') ~= 'ok' then
+    if LrDialogs.confirm(offerText(decCount, aiCount, peopleCount, repairCount), warning or '', 'Apply', 'Not now') ~= 'ok' then
         return
     end
 
@@ -651,7 +707,8 @@ local function check(context, interactive)
         if not matchedAI[key] then waitingLines[#waitingLines + 1] = row.line end
     end
     apply(context, { catalog = catalog, photos = photos, targets = targets, aiRows = aiRows,
-        pending = pending, waiting = waiting, waitingLines = waitingLines, decisions = decisions, people = people })
+        pending = pending, waiting = waiting, waitingLines = waitingLines, decisions = decisions, people = people,
+        repair = repair, repairCount = repairCount, missingRepairs = missingRepairs })
 end
 
 local checking = false

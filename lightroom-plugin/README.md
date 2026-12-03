@@ -1,4 +1,4 @@
-# AI Cull Sync 2.4 for Lightroom Classic
+# AI Cull Sync 2.4.1 for Lightroom Classic
 
 Syncs AI captions and keywords, phone culls, and named people from Culling Bay.
 At launch, Lightroom offers the work that applies to the open catalog. **Library →
@@ -92,6 +92,29 @@ alone does not trigger an offer.
 A caption that became yours gets AI text again only if you clear it. When your own flag wins over
 a phone reject, the burst note and the `Cull › Burst reject` keyword stay off that photo too. A
 smart collection, **Burst rejects, similar kept**, gathers rejects that carry the keyword.
+
+### Repair captions from the 29 Nov sync
+
+On the PC, export the AI sentences to a local file. Add `--folder DIR` to limit the export.
+
+```bash
+./venv/bin/python photo_cull.py export --db trial_out/trial.db --caption-repair caption-repair.tsv
+```
+
+Place `caption-repair.tsv` in the inbox. The sync question counts matching catalog photos whose
+hidden AI caption still contains a tab from the bad sync. **Apply** restores the AI sentence
+where the junk can be identified, keeping your text and any burst note. The receipt records
+`caption_repaired` or `caption_repair_left`. A caption left as yours has its junk tracking cleared.
+The summary counts photos that still need an AI sentence, and the file moves to `applied/`
+after a completed sync. An AI sentence already waiting in `pending.tsv` or `pending-waiting.tsv`
+can also repair a caption and takes precedence over the one-off file.
+
+**The 235 photos the 1 Dec sync skipped.** 2.3 took their junk for your edit and replaced the
+tab marker with `[yours]`, so the rule above can't see them. Flag their rows with a fourth field,
+`yours-1dec`: the photos that are `caption_left` in `applied/20261201-184254-receipt.tsv`, were in
+the bad 29 Nov input, and aren't listed in its receipt. A flagged photo is repaired only while
+its caption is still just the leftover junk (`you`, `phone`, `you you`, or empty), so anything you
+wrote stays.
 
 ### Testing
 

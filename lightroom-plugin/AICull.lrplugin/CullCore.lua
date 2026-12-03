@@ -12,6 +12,9 @@ M.DECISIONS_FILE   = 'cull-decisions.tsv'
 M.DECISIONS_HEADER = '#cull-decisions v1'
 M.RECEIPT_HEADER   = '#cull-receipt v1'
 M.CATALOG_HEADER   = '#cull-catalog v1'
+M.REPAIR_FILE      = 'caption-repair.tsv'
+M.REPAIR_HEADER    = '#caption-repair v1'
+M.YOURS_1DEC       = 'yours-1dec'
 M.PEOPLE_FILE      = 'people.tsv'
 M.PEOPLE_HEADER    = '#people v1'
 M.PEOPLE_PARENT    = 'People'                       -- the keyword the named people go under
@@ -44,7 +47,22 @@ function M.parseAILine(line)
 end
 
 function M.isOtherInboxHeader(line)
-    return line ~= nil and (line:match('^#cull%-') or line:match('^#people')) ~= nil
+    return line ~= nil and (line:match('^#cull%-') or line:match('^#people') or line:match('^#caption%-repair')) ~= nil
+end
+
+function M.isRepairHeader(line)
+    return line ~= nil and chomp(line) == M.REPAIR_HEADER
+end
+
+function M.parseRepairLine(line)
+    line = chomp(line)
+    if line:sub(1, 1) == '#' then return nil end
+    -- An optional 4th field, `yours-1dec`, marks a photo whose 29 Nov junk the 1 Dec sync took for
+    -- Danny's edit (2.3 stored [yours] over the junk marker). The PC knows these from the receipts.
+    local folder, fname, caption, rest = line:match('^([^\t]+)\t([^\t]+)\t([^\t]+)(.*)$')
+    if not folder or not caption:find('%S') then return nil end
+    if rest ~= '' and rest ~= '\t' .. M.YOURS_1DEC then return nil end
+    return folder .. '/' .. fname, { caption = caption, yoursJunk = rest ~= '' }
 end
 
 -- Return the host only for a credential-free SMB URL. Brackets are URL syntax for IPv6.
@@ -249,9 +267,70 @@ end
 local function splitNote(caption)
     local first, rest = caption:match('^([^\n]*)\n(.*)$')
     if not first then first, rest = caption, '' end
-    first = chomp(first)
-    if first:sub(1, #M.NOTE_PREFIX) == M.NOTE_PREFIX then return first, rest end
+    if first:sub(1, #M.NOTE_PREFIX) == M.NOTE_PREFIX then
+        return chomp(first), rest, first:sub(-1) == '\r' and '\r\n' or '\n'
+    end
     return nil, caption
+end
+
+local function trim(text)
+    return text:match('^%s*(.-)%s*$')
+end
+
+function M.isJunkCaption(stored)
+    return type(stored) == 'string' and stored:find('\t', 1, true) ~= nil
+end
+
+-- What the 29 Nov junk (\t, you\t, you\tyou, \tyou, phone\t) looks like after Lightroom trims it.
+M.JUNK_LEFTOVERS = { [''] = true, you = true, phone = true, ['you\tyou'] = true, ['you you'] = true }
+
+-- A photo the 1 Dec sync marked [yours] while its caption was still only junk. Only rows the PC
+-- flags yours-1dec are asked, so a caption Danny wrote himself is never in question.
+function M.isMarkedYoursJunk(caption, stored)
+    if stored ~= M.YOURS then return false end
+    local _, body = splitNote(caption or '')
+    return M.JUNK_LEFTOVERS[trim(body)] == true
+end
+
+-- Returns the caption to write (nil to leave it), the new hidden field, and a receipt reason.
+-- yoursJunk: the repair row is flagged yours-1dec (see parseRepairLine).
+function M.repairCaption(caption, junk, sentence, yoursJunk)
+    if junk == M.YOURS and yoursJunk then
+        if not sentence or not sentence:find('%S') then return nil, junk, 'no AI sentence' end
+        if not M.isMarkedYoursJunk(caption, junk) then return nil, junk, 'caption no longer matches the junk text' end
+        local note, _, separator = splitNote(caption or '')
+        return (note and (note .. separator) or '') .. sentence, sentence, 'restored AI sentence (marked yours on 1 Dec)'
+    end
+    if not M.isJunkCaption(junk) then return nil, junk, 'no junk AI caption' end
+    if not sentence or not sentence:find('%S') then return nil, junk, 'no AI sentence' end
+    local note, body, separator = splitNote(caption or '')
+    local trimmedBody, trimmedJunk = trim(body), trim(junk)
+    local prefix = note and (note .. separator) or ''
+    if trimmedBody == '' or trimmedBody == trimmedJunk then
+        return prefix .. sentence, sentence, 'restored AI sentence'
+    end
+
+    local startAt, endAt = body:find(junk, 1, true)
+    if startAt and body:find(junk, startAt + 1, true) then
+        return nil, nil, 'more than one possible match'
+    end
+
+    -- Trimming can remove a tab at the edge of the caption. Match the surviving word
+    -- at that edge only. A tab that vanished entirely gives no position to replace.
+    if not startAt and trimmedJunk ~= '' then
+        local first = body:find('%S')
+        local last = #body - #body:match('%s*$')
+        local headEnd, tailStart = first + #trimmedJunk - 1, last - #trimmedJunk + 1
+        if junk:match('^%s') and body:sub(first, headEnd) == trimmedJunk
+            and body:sub(headEnd + 1, headEnd + 1):match('[%s%p]') then
+            startAt, endAt = first, headEnd
+        elseif junk:match('%s$') and body:sub(tailStart, last) == trimmedJunk
+            and body:sub(tailStart - 1, tailStart - 1):match('[%s%p]') then
+            startAt, endAt = tailStart, last
+        end
+    end
+    if not startAt then return nil, nil, 'caption no longer matches the junk text' end
+    return prefix .. body:sub(1, startAt - 1) .. sentence .. body:sub(endAt + 1), sentence, 'restored AI sentence'
 end
 
 --[[

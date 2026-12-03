@@ -759,11 +759,18 @@ def make_blueprint(*, db_ro, anno, pc, cache_dir: Path, static_dir: Path, state_
                         continue
                     stamp = datetime.strptime(m[1], "%Y%m%d-%H%M%S")
                     outcomes: dict[tuple, dict] = {}
+                    repair_rows = 0
                     for line in rp.read_text(encoding="utf-8").splitlines():
                         parts = line.split("\t")
                         if line and not line.startswith("#") and len(parts) >= 3:
+                            if parts[2] in ("caption_repaired", "caption_repair_left"):
+                                repair_rows += 1
+                                continue
                             outcomes.setdefault((parts[0], parts[1]), {})[parts[2]] = parts[3] if len(parts) > 3 else ""
-                    for d in [dict(r) for r in con.execute("SELECT * FROM cull_decisions WHERE state='queued'")]:
+                    # A repair-only receipt gives no evidence about queued phone culls.
+                    queued = [] if repair_rows and not outcomes else [
+                        dict(r) for r in con.execute("SELECT * FROM cull_decisions WHERE state='queued'")]
+                    for d in queued:
                         p = Path(d["path"])
                         out = outcomes.get((p.parent.name, p.name))
                         if not out:
@@ -782,7 +789,7 @@ def make_blueprint(*, db_ro, anno, pc, cache_dir: Path, static_dir: Path, state_
                         con.execute("UPDATE cull_decisions SET state=?, outcome=?, landed_at=? WHERE path=?",
                                     (state, outcome, now_iso() if state == "landed" else None, d["path"]))
                     con.execute("INSERT INTO cull_receipts(name, read_at, rows) VALUES (?,?,?)",
-                                (rp.name, now_iso(), sum(len(v) for v in outcomes.values())))
+                                (rp.name, now_iso(), repair_rows + sum(len(v) for v in outcomes.values())))
                 if lost and inbox_problem() is None:
                     queue_decisions(con, list(lost.values()))
                 con.commit()
