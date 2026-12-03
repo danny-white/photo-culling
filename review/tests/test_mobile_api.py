@@ -14,6 +14,7 @@ import time
 import unittest
 import uuid
 from contextlib import closing
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -1388,6 +1389,78 @@ class DecodeAhead(unittest.TestCase):
         self.client.get(f"/m/api/crop/{rid}?x=0.5&y=0.5&w=200&h=200")        # an ordinary 1:1 decodes and keeps
         self.client.get(f"/m/api/crop/{rid}?x=0.5&y=0.5&w=200&h=200&keep=0") # which keep=0 then uses
         self.assertEqual((len(self.calls), len(self.regions)), (1, 2))
+
+
+class ImportStatusContract(unittest.TestCase):
+    idle = dict(state="idle", folder=None, step=None, step_number=None, step_total=None,
+                done=None, total=None, started_at=None, updated_at=None, last=None)
+    last = dict(folder="2026-11-26", finished_at="2026-11-30T03:19:00+00:00", photo_count=400)
+    now = datetime(2026, 11, 30, 23, 30, tzinfo=timezone.utc)
+
+    def setUp(self):
+        from flask import Flask
+        import mobile
+        import photo_cull as pc
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.path = root / "ingest-status.json"
+        app = Flask(__name__)
+        app.register_blueprint(mobile.make_blueprint(
+            db_ro=None, anno=None, pc=pc, cache_dir=root, static_dir=root,
+            state_dir=root / "mobile", inbox=root / "inbox", check_mount=False))
+        self.client = app.test_client()
+        clock = self.enterContext(patch("mobile.datetime", wraps=datetime))
+        clock.now.return_value = self.now
+        self.clock = clock
+
+    def get(self, **kwargs):
+        return self.client.get("/m/api/ingest-status", **kwargs)
+
+    def save_running(self):
+        status = dict(self.idle, state="running", folder="2026-11-30", step="faces",
+                      step_number=4, step_total=10, done=120, total=400, last=self.last,
+                      started_at=(self.now - timedelta(minutes=5)).isoformat(), updated_at=self.now.isoformat())
+        self.path.write_text(json.dumps(status))
+        return status
+
+    def test_contract_ingest_status_running(self):
+        status = self.save_running()
+        response = self.get()
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json(), status)
+        self.assertEqual(response.headers["Cache-Control"], "no-cache")
+        self.assertEqual(self.get(headers={"If-None-Match": response.headers["ETag"]}).status_code, 304)
+
+    def test_contract_ingest_status_stalled_invalidates_the_running_etag(self):
+        status = self.save_running()
+        running = self.get()
+        self.clock.now.return_value = self.now + timedelta(minutes=21)
+        response = self.get(headers={"If-None-Match": running.headers["ETag"]})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json(), dict(status, state="stalled"))
+        self.assertNotEqual(response.headers["ETag"], running.headers["ETag"])
+
+    def test_contract_ingest_status_idle(self):
+        status = dict(self.idle, last=self.last, updated_at=self.now.isoformat())
+        self.path.write_text(json.dumps(status))
+        self.assertEqual(self.get().get_json(), status)
+
+    def test_contract_ingest_status_waiting_copy(self):
+        status = dict(self.idle, state="waiting_copy", folder="2026-11-30", last=self.last,
+                      updated_at=(self.now - timedelta(hours=1)).isoformat())
+        self.path.write_text(json.dumps(status))
+        self.assertEqual(self.get().get_json(), status)
+
+    def test_contract_ingest_status_missing(self):
+        response = self.get()
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json(), self.idle)
+
+    def test_contract_ingest_status_unreadable(self):
+        self.path.write_text("{")
+        self.assertEqual(self.get().get_json(), self.idle)
 
 
 class HealthFixture(unittest.TestCase):

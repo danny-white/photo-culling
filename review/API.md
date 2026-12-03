@@ -481,6 +481,29 @@ per day. Opening a day, both lay the queued taps for it over what `day/<day>` re
 
 Unknown ids give `404` JSON `{error}`; a file that won't decode gives `415` JSON `{error}`.
 
+## Import status
+
+`GET /m/api/ingest-status` returns the watcher's current step and most recent finished import.
+It reads `ingest-status.json` beside the photo database. All timestamps are ISO 8601 in UTC.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `state` | string | `running`, `waiting_copy`, `idle`, or `stalled` |
+| `folder` | string? | Shoot folder name, such as `2026-11-30`. Null when idle. |
+| `step` | string? | Current step, such as `faces`. Null when idle or waiting for a copy. |
+| `step_number`, `step_total` | int? | Current step (1-based) and number of steps in a full import. Retry visits may finish after tagging. |
+| `done`, `total` | int? | Photos attempted and queued for the current step when it reports counts. Null until counts are available. |
+| `started_at` | string? | When the current folder's import started. |
+| `updated_at` | string? | When the watcher last wrote status. |
+| `last` | object? | `{folder, finished_at, photo_count}` for the most recent folder the watcher marked finished. The count is the number of photo files in that import's folder. |
+
+The watcher shows one folder at a time and gives an active import priority over folders still
+being copied. It keeps the running state between folders in the same pass. A running step refreshes
+the timestamp about every 10 seconds. The route returns
+`stalled` if a running update is over 20 minutes old and keeps the folder, step and last import in
+the response. A missing or unreadable status file gives `200` with `state: "idle"` and null fields.
+`last` first becomes available when the watcher finishes a folder after this feature is installed.
+
 ## Pipeline health (for the Pi status page, not the app)
 
 `GET /m/api/pipeline-health` returns `{status: ok|warn|bad, alerts: [{level, title, detail, fix}], index, model,

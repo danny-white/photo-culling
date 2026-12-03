@@ -1422,6 +1422,28 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
                       "Location Information Link, with the phone's Bluetooth on.",
         })
 
+    @bp.get("/api/ingest-status")
+    def api_ingest_status():
+        path = state_dir.parent / "ingest-status.json"
+        idle = dict(state="idle", folder=None, step=None, step_number=None, step_total=None,
+                    done=None, total=None, started_at=None, updated_at=None, last=None)
+        try:
+            saved = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return jsonify(idle)
+        if not isinstance(saved, dict) or saved.get("state") not in ("idle", "running", "waiting_copy"):
+            return jsonify(idle)
+        status = {key: saved.get(key) for key in idle}
+        if status["state"] == "running":
+            try:
+                updated = datetime.fromisoformat(status["updated_at"])
+                stale = updated < datetime.now(timezone.utc) - timedelta(minutes=20)
+            except (TypeError, ValueError):
+                stale = True
+            if stale:
+                status["state"] = "stalled"
+        return jsonify(status)
+
     @bp.route("/api/pipeline-health")
     def api_pipeline_health():
         """For the Pi status page: problems in the photo pipeline that don't stop the ingest, so

@@ -65,6 +65,11 @@ public actor CullingBayClient {
 
     // MARK: JSON routes
 
+    public func ingestStatus() async throws -> ImportStatus {
+        let fetched: Fetched<ImportStatus> = try await fetch(path: "/m/api/ingest-status")
+        return fetched.value
+    }
+
     public func days() async throws -> [Day] {
         try await fetchDays().value
     }
