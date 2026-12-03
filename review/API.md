@@ -479,6 +479,12 @@ per day. Opening a day, both lay the queued taps for it over what `day/<day>` re
 | `GET /m/api/export/<id>` | Full-size JPEG for saving: a RAW is decoded, with capture time and GPS in its EXIF; a JPEG or HEIC original is sent as it is. `?dl=1` makes it a download. |
 | `GET /m/api/export/<id>?s=original` | The original file untouched (a RAW for editing), always a download, `Content-Disposition` carries the file name |
 
+Add `look=auto` to apply the PC Auto look to rendered RAW exports, at full or large size.
+The server applies the look after the camera-white-balanced decode and before resizing.
+JPEG quality, EXIF, and download behavior are the same as for the plain render.
+Omit `look` for plain. Other values also give plain. The server ignores `look` for
+`s=original` and for non-RAW files. Full-size JPEG and HEIC exports still return the original bytes.
+
 Unknown ids give `404` JSON `{error}`; a file that won't decode gives `415` JSON `{error}`.
 
 ## Pipeline health (for the Pi status page, not the app)

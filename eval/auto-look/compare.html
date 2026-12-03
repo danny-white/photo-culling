@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Auto look comparison</title>
+<style>
+  :root { color-scheme: dark; font: 16px system-ui, sans-serif; background: #191919; color: #ededed; }
+  body { max-width: 1440px; margin: 0 auto; padding: clamp(8px, 2vw, 24px); }
+  h1 { margin: 0 0 16px; font-size: 1.6rem; }
+  table { width: 100%; table-layout: fixed; border-collapse: separate; border-spacing: 4px 0; }
+  thead th { position: sticky; top: 0; background: #191919; padding: 10px 0; z-index: 1; }
+  tbody th { text-align: left; padding: 18px 0 6px; font-weight: 600; }
+  tbody th span { color: #b9b9b9; font-size: .875rem; font-weight: 400; }
+  td { padding: 0; }
+  .frame { position: relative; display: grid; place-items: center; aspect-ratio: 4 / 3; background: #111; }
+  .frame a { position: absolute; inset: 0; }
+  .frame img { display: block; width: 100%; height: 100%; object-fit: contain; }
+  .frame a:focus-visible { outline: 2px solid #ddd; outline-offset: -2px; }
+  .frame span { color: #b9b9b9; font-size: .875rem; }
+</style>
+<main>
+  <h1>Auto look comparison</h1>
+  <table>
+    <thead>
+      <tr><th scope="col">Plain</th><th scope="col">PC Auto</th><th scope="col">Lightroom Auto</th></tr>
+    </thead>
+  </table>
+</main>
+<script>
+  // Keep the order and file names in sync with photos.tsv.
+  const photos = [
+    ["IMG_9096.CR2", "Backlit portrait"],
+    ["DSC05026.ARW", "Night boardwalk"],
+    ["CY0A9858-2.CR3", "Tulip field"],
+    ["IMG_8765.CR2", "Overcast water"],
+    ["DSC05797.ARW", "Close-up portrait"],
+    ["IMG_8810.CR2", "Silhouette"],
+    ["IMG_7013.DNG", "Indoor group"],
+    ["IMG_9036.CR2", "Bright snow"],
+    ["DSC09264.ARW", "Sunset"],
+    ["DSC_0210.NEF", "Desert landscape"],
+  ];
+
+  function imageCell(row, path, label, missing) {
+    const frame = document.createElement("div");
+    frame.className = "frame";
+    const link = document.createElement("a");
+    link.href = path;
+    link.target = "_blank";
+    link.rel = "noopener";
+    const image = document.createElement("img");
+    image.alt = label;
+    image.addEventListener("error", () => {
+      const status = document.createElement("span");
+      status.textContent = missing;
+      link.replaceWith(status);
+    });
+    link.append(image);
+    frame.append(link);
+    row.insertCell().append(frame);
+    image.src = path;
+  }
+
+  const table = document.querySelector("table");
+  for (const [file, scene] of photos) {
+    const group = table.createTBody();
+    const heading = document.createElement("th");
+    heading.scope = "rowgroup";
+    heading.colSpan = 3;
+    const description = document.createElement("span");
+    description.textContent = scene;
+    heading.append(file + " · ", description);
+    group.insertRow().append(heading);
+
+    const row = group.insertRow();
+    const name = encodeURIComponent(file.slice(0, file.lastIndexOf(".")));
+    imageCell(row, `out/${name}-plain.jpg`, `${file} Plain`, "missing");
+    imageCell(row, `out/${name}-auto.jpg`, `${file} PC Auto`, "missing");
+    imageCell(row, `lr/${name}.jpg`, `${file} Lightroom Auto`, "not yet");
+  }
+</script>
+</html>

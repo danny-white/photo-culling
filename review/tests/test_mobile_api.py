@@ -1390,6 +1390,70 @@ class DecodeAhead(unittest.TestCase):
         self.assertEqual((len(self.calls), len(self.regions)), (1, 2))
 
 
+class ExportLookContract(unittest.TestCase):
+    def setUp(self):
+        from PIL import Image
+
+        self.world = World(days={})
+        self.addCleanup(self.world.close)
+        gradient = Image.linear_gradient("L").point(lambda p: 22 + p * 52 / 255)
+        self.frame = gradient.resize((3100, 128)).convert("RGB")
+        self.client = self.world.client(raw_decoder=lambda path: self.frame)
+
+    def add_file(self, name, data):
+        path = self.world.dir / name
+        path.write_bytes(data)
+        with self.world.con:
+            cur = self.world.con.execute(
+                "INSERT INTO images(path, filename, capture_ts, gps_lat, gps_lon) VALUES(?,?,?,?,?)",
+                (str(path), name, 1_700_000_000, 47.5, -122.25))
+        return f"/m/api/export/{cur.lastrowid}"
+
+    def test_contract_export_auto_applies_only_to_requested_raw_renders(self):
+        from PIL import Image, ImageStat
+
+        url = self.add_file("sample.ARW", b"fixture RAW")
+        for size, edge in (("full", 3100), ("large", 3000)):
+            with self.subTest(size=size):
+                base = url + f"?s={size}&dl=1"
+                plain = self.client.get(base)
+                auto = self.client.get(base + "&look=auto")
+                self.assertEqual((plain.status_code, auto.status_code), (200, 200))
+                self.assertEqual(auto.mimetype, "image/jpeg")
+                self.assertEqual(auto.headers["Content-Disposition"], 'attachment; filename="sample.jpg"')
+                with Image.open(io.BytesIO(plain.data)) as before, Image.open(io.BytesIO(auto.data)) as after:
+                    self.assertEqual(max(before.size), edge)
+                    self.assertEqual(after.size, before.size)
+                    self.assertGreater(ImageStat.Stat(after).mean[0], ImageStat.Stat(before).mean[0])
+                    self.assertEqual(after.info["exif"], before.info["exif"])
+                    self.assertIn(36867, after.getexif().get_ifd(0x8769))
+                    self.assertEqual(after.getexif().get_ifd(0x8825)[3], "W")
+                self.assertEqual(self.client.get(base + "&look=unknown").data, plain.data)
+                self.assertEqual(self.client.get(base + "&look=auto").data, auto.data)
+
+    def test_contract_export_auto_keeps_original_raw_bytes(self):
+        url = self.add_file("sample.ARW", b"fixture RAW")
+        with self.client.get(url + "?s=original&look=auto") as response:
+            self.assertEqual((response.status_code, response.data), (200, b"fixture RAW"))
+            self.assertIn("attachment; filename=sample.ARW", response.headers["Content-Disposition"])
+
+    def test_contract_export_auto_keeps_nonraw_behavior(self):
+        for ext, kind, fmt in (("jpg", "image/jpeg", "JPEG"), ("heic", "image/heic", "HEIF")):
+            with self.subTest(ext=ext):
+                encoded = io.BytesIO()
+                self.frame.save(encoded, fmt)
+                url = self.add_file(f"sample.{ext}", encoded.getvalue())
+                with self.client.get(url + "?look=auto") as auto:
+                    self.assertEqual(auto.status_code, 200)
+                    self.assertEqual(auto.mimetype, kind)
+                    self.assertEqual(auto.data, encoded.getvalue())
+                plain = self.client.get(url + "?s=large")
+                auto = self.client.get(url + "?s=large&look=auto")
+                self.assertEqual((plain.status_code, auto.status_code), (200, 200))
+                self.assertEqual(auto.mimetype, "image/jpeg")
+                self.assertEqual(auto.data, plain.data)
+
+
 class HealthFixture(unittest.TestCase):
     """A blueprint over a small temp DB, a temp ingest log and a temp known-unreadable list, so the
     real snapshot's counts don't matter."""

@@ -30,9 +30,11 @@ from flask import (Blueprint, Response, abort, jsonify, render_template_string, 
                    send_file, send_from_directory, url_for)
 from PIL import Image, ImageOps
 
+import autolook
 import people
 import perf
 import previews
+import raw_render
 import region_decode
 import search
 import stacks
@@ -259,9 +261,7 @@ def make_blueprint(*, db_ro, anno, pc, cache_dir: Path, static_dir: Path, state_
     def decode_raw(path: Path) -> Image.Image:
         if raw_decoder is not None:
             return raw_decoder(path)
-        import rawpy
-        with rawpy.imread(str(path)) as raw:
-            return Image.fromarray(raw.postprocess(use_camera_wb=True))
+        return raw_render.decode_raw(path)
     people_index = people.PeopleIndex(db_ro=db_ro, anno=anno, pc=pc, refresh_s=people_refresh_s)
     finder = search.Search(db_ro=db_ro, pc=pc, day_of=day_of, day_date=day_date, ollama_url=ollama_url,
                            library_root=LIBRARY_ROOT, people=people_index.name_photos)
@@ -1893,7 +1893,7 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
         except Exception:  # noqa: BLE001 - the log line is a courtesy
             return None
 
-    def export_jpeg(rowid: int, edge: int | None) -> tuple[bytes, str] | None:
+    def export_jpeg(rowid: int, edge: int | None, *, look: str | None = None) -> tuple[bytes, str] | None:
         """A JPEG of the whole frame for the camera roll, carrying the capture time and
         place so it lands on the right day in Photos. edge: longest side, None = full size."""
         con = db_ro()
@@ -1905,6 +1905,9 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
         if not r:
             return None
         im = full_decode(r["path"])
+        if look == "auto" and Path(r["path"]).suffix.lower() in stacks.RAW_EXTENSIONS:
+            with perf.stage("auto_look"):
+                im = Image.fromarray(autolook.auto_look(np.asarray(im)))
         if edge and max(im.size) > edge:
             with perf.stage("resize"):
                 im = im.copy()
@@ -1953,7 +1956,7 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
                 return send_file(r["path"], mimetype=AS_IS[Path(r["path"]).suffix.lower()], max_age=3600,
                                  as_attachment=how == "attachment", download_name=r["filename"])
         try:
-            made = export_jpeg(rowid, edge)
+            made = export_jpeg(rowid, edge, look=request.args.get("look"))
         except Exception as e:
             return decode_failed(pc, rowid, photo_path(rowid), e)
         if made is None:

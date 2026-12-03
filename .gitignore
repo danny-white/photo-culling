@@ -31,3 +31,7 @@ eval/labels/
 eval/grades/
 eval/audits/
 eval/report*
+
+# Auto look comparison JPEGs
+/eval/auto-look/out/
+/eval/auto-look/lr/
