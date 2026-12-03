@@ -4,6 +4,7 @@
 package.path = './lightroom-plugin/AICull.lrplugin/?.lua;./lightroom-plugin/tests/?.lua;' .. package.path
 local F = require 'fake_lr'
 local Core = require 'CullCore'
+local Sync = require 'Sync'
 
 local passed, failed = 0, 0
 local function eq(name, got, want)
@@ -12,6 +13,7 @@ local function eq(name, got, want)
 end
 
 local inbox = os.tmpname(); os.remove(inbox); os.execute('mkdir -p "' .. inbox .. '"')
+Sync.INBOX, F.drive.inbox = inbox, inbox
 local function copyRun(run)
     for _, name in ipairs({ 'pending.tsv', 'cull-decisions.tsv' }) do
         local src = io.open('lightroom-plugin/tests/kit/' .. run .. '/' .. name, 'rb')
@@ -40,15 +42,16 @@ local Bv = F.photo(DIR .. 'DSC05037.ARW', { virtual = true })             -- a v
 F.catalog.photos = { A, B, C, D, E, Fp, I, Bv }
 local NOTE = Core.NOTE_PREFIX .. 'DSC05037'
 
--- run 1: pick pending.tsv; Keep at the first-sync caption question
+-- Run 1: a single offer. Apply keeps the untracked caption.
 copyRun('run1')
-F.dialog.openPath = inbox .. '/pending.tsv'
 F.dialog.answers = { 'ok' }
 dofile('lightroom-plugin/AICull.lrplugin/SyncAICull.lua')
-print(F.dialog.messages[#F.dialog.messages])
 
-eq('one caption question', #F.dialog.confirms, 1)
-eq('question counts D only', F.dialog.confirms[1], "1 caption(s) differ from the AI's new text")
+eq('one confirmation including the untracked caption case', #F.dialog.confirms, 1)
+eq('offer counts phone culls and AI matches', F.dialog.confirms[1],
+    'Culling Bay has 5 phone culls and AI captions and keywords for 8 photos waiting. Apply now?')
+eq('Apply button', F.dialog.details[1].action, 'Apply')
+eq('Not now button', F.dialog.details[1].cancel, 'Not now')
 eq('A rejected', A.pickStatus, -1)
 eq('A caption: note over AI', A.caption, NOTE .. '\nTEST AI: A one.')
 eq('A burst keyword', A.keywords['Cull > Burst reject'], true)
@@ -92,15 +95,13 @@ eq('catalog: phone hero', cat['DSC05037.ARW'], '1\t5\tphone\tphone')
 eq('catalog: phone pick, your stars', cat['DSC05040.ARW'], '1\t2\tphone\tyou')
 eq('catalog: untouched', cat['DSC05041.ARW'], '0\t0\t\t')
 
--- your edits between the runs, then run 2: pick cull-decisions.tsv this time
+-- Run 2: sync your edits and the second batch.
 Fp.caption = Fp.caption .. ' Extra words.'
 I.caption = 'TEST AI: I one, fixed by me.'
 copyRun('run2')
-F.dialog.openPath = inbox .. '/cull-decisions.tsv'
 dofile('lightroom-plugin/AICull.lrplugin/SyncAICull.lua')
-print(F.dialog.messages[#F.dialog.messages])
 
-eq('no second caption question', #F.dialog.confirms, 1)
+eq('one confirmation for the second run', #F.dialog.confirms, 2)
 eq('A rescued to pick', A.pickStatus, 1)
 eq('A note removed', A.caption, 'TEST AI: A one.')
 eq('A burst keyword removed', A.keywords['Cull > Burst reject'], nil)
@@ -117,7 +118,6 @@ eq('receipt 2: C kept again', r2['DSC05038.ARW your_flag_kept'], true)
 -- run 3: the phone file alone (the AI's pending.tsv already synced) must still be applied and moved
 local only = io.open(inbox .. '/cull-decisions.tsv', 'wb')
 only:write('#cull-decisions v1\n2026-10-01\tDSC05041.ARW\treject\t\t\n'); only:close()
-F.dialog.openPath = inbox .. '/cull-decisions.tsv'
 dofile('lightroom-plugin/AICull.lrplugin/SyncAICull.lua')
 eq('decisions-only run applied', Fp.pickStatus, -1)
 eq('decisions-only run moved its input', exists(inbox .. '/cull-decisions.tsv'), false)
@@ -125,24 +125,22 @@ eq('decisions-only input kept in applied/', exists(inbox .. '/applied/20261010-1
 
 -- run 4: the launch offer (Startup.lua). Two shoots' rows wait; the catalog finds them by folder,
 -- without a selection. "Not now" leaves everything waiting; "Apply" runs the sync on them.
-local Sync = require 'Sync'
-Sync.INBOX = inbox
 local O1 = F.photo('/Volumes/Passport/Pictures/2026/2026-10-02/DSC06001.ARW')
 local O2 = F.photo('/Volumes/Passport/Pictures/2026/2026-10-03/DSC06101.ARW')
 local Other = F.photo('/Volumes/Passport/Pictures/2025/2025-10-02/DSC06001.ARW')   -- same file name, another shoot
 F.catalog.folders = { F.folder('Pictures', {
     F.folder('2025', { F.folder('2025-10-02', {}, { Other }) }),
     F.folder('2026', { F.folder('2026-10-01', {}, { A, B }), F.folder('2026-10-02', {}, { O1 }), F.folder('2026-10-03', {}, { O2 }) }) }) }
-F.catalog.photos = { A }                     -- the selection plays no part
+F.catalog.photos = { A, B, O1, O2, Other }
 local waiting = io.open(inbox .. '/cull-decisions.tsv', 'wb')
 waiting:write('#cull-decisions v1\n2026-10-02\tDSC06001.ARW\treject\t\t\n2026-10-03\tDSC06101.ARW\tpick\t3\t\n'); waiting:close()
-local ai = io.open(inbox .. '/pending.tsv', 'wb')       -- the AI's file waits for the menu sync
+local ai = io.open(inbox .. '/pending.tsv', 'wb')
 ai:write('2026-10-02\tDSC06001.ARW\tRed\tTEST-AI\tTEST AI: launch.\n'); ai:close()
 local nConfirms = #F.dialog.confirms
 F.dialog.answers = { 'cancel' }
 dofile('lightroom-plugin/AICull.lrplugin/Startup.lua')
 eq('launch: asked once', #F.dialog.confirms, nConfirms + 1)
-eq('launch: names the culls', F.dialog.confirms[#F.dialog.confirms], '2 phone culls are waiting from Culling Bay')
+eq('launch: names the culls', F.dialog.confirms[#F.dialog.confirms], 'Culling Bay has 2 phone culls and AI captions and keywords for 1 photo waiting. Apply now?')
 eq('launch: Not now applies nothing', O1.pickStatus .. ' ' .. O2.pickStatus, '0 0')
 eq('launch: Not now leaves the file waiting', exists(inbox .. '/cull-decisions.tsv'), true)
 F.dialog.answers = { 'ok' }
@@ -150,19 +148,21 @@ dofile('lightroom-plugin/AICull.lrplugin/Startup.lua')
 eq('launch: Apply rejects O1', O1.pickStatus, -1)
 eq('launch: Apply picks O2 with stars', O2.pickStatus .. ' ' .. tostring(O2.rating), '1 3')
 eq('launch: same file name in another shoot untouched', Other.pickStatus, 0)
-eq('launch: the selection untouched', A.pickStatus, 1)
+eq('launch: unrelated photo untouched', A.pickStatus, 1)
 eq('launch: input moved to applied/', exists(inbox .. '/cull-decisions.tsv'), false)
-eq('launch: the AI file left waiting', exists(inbox .. '/pending.tsv'), true)
-eq('launch: no AI caption applied', O1.caption, '')
+eq('launch: the AI file archived', exists(inbox .. '/pending.tsv'), false)
+eq('launch: AI caption applied', O1.caption, 'TEST AI: launch.')
+local readback = assert(io.open(inbox .. '/applied/20261010-120004-catalog.tsv', 'rb'))
+eq('launch: unrelated shoot included in full catalog read-back',
+    readback:read('*a'):find('2025-10-02\tDSC06001.ARW\t0\t0', 1, true) ~= nil, true)
+readback:close()
 local nMsgs = #F.dialog.messages
 dofile('lightroom-plugin/AICull.lrplugin/Startup.lua')
 eq('launch: nothing waiting, nothing asked', #F.dialog.confirms, nConfirms + 2)
 eq('launch: and nothing said', #F.dialog.messages, nMsgs)
 
 -- people.tsv ----------------------------------------------------------------------------------------
--- (v2.3) People > name keywords from Culling Bay. The AI file left waiting above would come along
--- with the menu sync, so clear it first.
-os.remove(inbox .. '/pending.tsv')
+F.catalog.folders = nil
 local function put(name, text)
     local out = io.open(inbox .. '/' .. name, 'wb'); out:write(text); out:close()
 end
@@ -171,7 +171,7 @@ local function putPeople(rows)
 end
 local function lastMessage() return F.dialog.messages[#F.dialog.messages] end
 local function receiptText(stampN)
-    local f = assert(io.open(inbox .. '/applied/' .. string.format('20261010-12000%d', stampN) .. '-receipt.tsv'))
+    local f = assert(io.open(inbox .. '/applied/' .. string.format('20261010-12%04d', stampN) .. '-receipt.tsv'))
     local text = f:read('*a'); f:close()
     return text
 end
@@ -193,7 +193,6 @@ local PD = '/Volumes/Passport/Pictures/2026/2026-10-04/'
 local P0 = F.photo(PD .. 'IMG_0000.ARW')
 F.catalog.photos = { P0 }
 putPeople({ '2026-10-04\tIMG_0000.ARW\tZoe' })
-F.dialog.openPath = inbox .. '/people.tsv'
 dofile('lightroom-plugin/AICull.lrplugin/SyncAICull.lua')
 eq('people first: Zoe', names(P0), 'People > Zoe')
 eq('people first: the parent is not exported', F.catalog.keywords['People'].includeOnExport, false)
@@ -213,15 +212,13 @@ local P8  = F.photo(PD .. 'IMG_0008.ARW', { keywords = { 'People > Pat' } })    
 local P9  = F.photo(PD .. 'IMG_0009.ARW', { keywords = { 'People > Alex' } })                -- you already added Alex
 F.catalog.photos = { P1, P1v, P2, P3, P5, P6, P7, P8, P9 }
 
--- run 5: the first sync of people.tsv, picked from the menu
+-- First sync of this People batch.
 putPeople({
     '2026-10-04\tIMG_0001.ARW\tAlex|Sam', '2026-10-04\tIMG_0002.ARW\tAlex', '2026-10-04\tIMG_0003.ARW\tSam',
     '2026-10-04\tIMG_0006.ARW\tAlex', '2026-10-04\tIMG_0007.ARW\tAlex', '2026-10-04\tIMG_0008.ARW\t',
     '2026-10-04\tIMG_0009.ARW\tAlex', '2026-10-04\tNOTREAL.ARW\tAlex' })
-F.dialog.openPath = inbox .. '/people.tsv'
-local writes0, reads0, stamp0 = F.writes, F.keywordReads, F.stampN or 0
+local writes0, reads0 = F.writes, F.keywordReads
 dofile('lightroom-plugin/AICull.lrplugin/SyncAICull.lua')
-print(lastMessage())
 eq('people: Alex and Sam on P1', names(P1), 'People > Alex; People > Sam')
 eq('people: P1 remembers the pair', P1.props.peopleSet, 'Alex|Sam')
 eq('people: a virtual copy gets them too', names(P1v), 'People > Alex; People > Sam')
@@ -237,7 +234,7 @@ eq('people: a keyword you had added is taken as ours from here', P9.props.people
 eq('people: ... and not added twice', names(P9), 'People > Alex')
 eq('people: a name is exported', F.catalog.keywords['People > Alex'].includeOnExport, true)
 eq('people: the file stays in the inbox', exists(inbox .. '/people.tsv'), true)
-eq('people: and is not filed under applied/', exists(inbox .. '/applied/20261010-12000' .. F.stampN .. '-people.tsv'), false)
+eq('people: and is not filed under applied/', exists(inbox .. string.format('/applied/20261010-12%04d-people.tsv', F.stampN)), false)
 eq('people: summary counts rows, photos, keywords',
     lastMessage():find('People: 8 row(s); 7 photo(s) changed, 8 keyword(s) added and 0 removed.', 1, true) ~= nil, true)
 eq('people: the receipt counts them (as a comment line the server skips)',
@@ -246,12 +243,10 @@ eq('people: keywords read only for photos with names or something of ours', F.ke
 
 -- run 6: the same file again changes nothing at all
 writes0, reads0 = F.writes, F.keywordReads
-local msgs = #F.dialog.messages
 dofile('lightroom-plugin/AICull.lrplugin/SyncAICull.lua')
 eq('people again: no catalog change', F.writes - writes0, 0)
-eq('people again: the keywords are checked, not rewritten', F.keywordReads - reads0, 7)
-eq('people again: counted as nothing',
-    lastMessage():find('People: 8 row(s); 0 photo(s) changed, 0 keyword(s) added and 0 removed.', 1, true) ~= nil, true)
+eq('people again: no per-photo keyword reads', F.keywordReads - reads0, 0)
+eq('people again: counted as nothing', lastMessage(), 'AI Cull Sync: Nothing is waiting from Culling Bay.')
 
 -- run 7: Culling Bay took Sam off P1 and Alex off P2 and P9, and added Alex to P3. You added Zed to P1
 -- and Pat to P3 yourself.
@@ -266,7 +261,6 @@ putPeople({
     '2026-10-04\tIMG_0009.ARW\t' })
 writes0, reads0 = F.writes, F.keywordReads
 dofile('lightroom-plugin/AICull.lrplugin/SyncAICull.lua')
-print(lastMessage())
 eq('people 2: Sam off P1, your Zed stays', names(P1), 'People > Alex; People > Zed')
 eq('people 2: P1 remembers Alex only', P1.props.peopleSet, 'Alex')
 eq('people 2: and the virtual copy follows', names(P1v), 'People > Alex')
@@ -281,9 +275,9 @@ eq('people 2: summary',
     lastMessage():find('People: 7 row(s); 5 photo(s) changed, 1 keyword(s) added and 4 removed.', 1, true) ~= nil, true)
 eq('people 2: the empty rows read nothing but P9 (which was ours)', F.keywordReads - reads0, 7)
 
--- run 8: you take a wanted keyword off by hand: it comes back. You also remove one we set: nothing to remove.
+-- An approved sync also restores a wanted keyword taken off by hand.
 P3.keywords['People > Alex'], P3.kwObjs['People > Alex'] = nil, nil
-writes0 = F.writes
+put('pending.tsv', '2026-10-04\tIMG_0005.ARW\t\tTEST-AI\tCaption.\n')
 dofile('lightroom-plugin/AICull.lrplugin/SyncAICull.lua')
 eq('people 3: the wanted keyword is put back', names(P3), 'People > Alex; People > Pat; People > Sam')
 eq('people 3: nothing else changed', lastMessage():find('1 photo(s) changed, 1 keyword(s) added and 0 removed.', 1, true) ~= nil, true)
@@ -295,7 +289,7 @@ local Q2 = F.photo('/Volumes/Passport/Pictures/2026/2026-10-05/IMG_1002.ARW')
 local Q3 = F.photo('/Volumes/Passport/Pictures/2026/2026-10-06/IMG_1003.ARW')
 F.catalog.folders = { F.folder('Pictures', { F.folder('2026', {
     F.folder('2026-10-05', {}, { Q1, Q2 }), F.folder('2026-10-06', {}, { Q3 }) }) }) }
-F.catalog.photos = { P1 }                    -- the selection plays no part
+F.catalog.photos = { P1, Q1, Q2, Q3 }
 putPeople({ '2026-10-05\tIMG_1001.ARW\tAlex', '2026-10-05\tIMG_1002.ARW\tSam', '2026-10-06\tIMG_1003.ARW\t',
             '2026-11-01\tNOTHERE.ARW\tAlex' })       -- the last shoot is not in this catalog
 nConfirms, nMsgs = #F.dialog.confirms, #F.dialog.messages
@@ -303,7 +297,7 @@ F.dialog.answers = { 'cancel' }
 dofile('lightroom-plugin/AICull.lrplugin/Startup.lua')
 eq('launch people: asked once', #F.dialog.confirms, nConfirms + 1)
 eq('launch people: counts the two photos that would change',
-    F.dialog.confirms[#F.dialog.confirms], 'People keywords are waiting from Culling Bay for 2 photos')
+    F.dialog.confirms[#F.dialog.confirms], 'Culling Bay has names for 2 photos waiting. Apply now?')
 eq('launch people: Not now applies nothing', names(Q1) .. names(Q2), '')
 eq('launch people: Not now leaves the file', exists(inbox .. '/people.tsv'), true)
 F.dialog.answers = { 'ok' }
@@ -312,7 +306,7 @@ eq('launch people: Apply adds Alex', names(Q1), 'People > Alex')
 eq('launch people: Apply adds Sam', names(Q2), 'People > Sam')
 eq('launch people: an empty row never set by us does nothing', names(Q3), '')
 eq('launch people: the file stays in the inbox', exists(inbox .. '/people.tsv'), true)
-eq('launch people: the selection is not touched', names(P1), 'People > Alex; People > Zed')
+eq('launch people: the unrelated photo is untouched', names(P1), 'People > Alex; People > Zed')
 nConfirms = #F.dialog.confirms
 dofile('lightroom-plugin/AICull.lrplugin/Startup.lua')
 eq('launch people: nothing differs now, so nothing is asked', #F.dialog.confirms, nConfirms)
@@ -323,7 +317,8 @@ put('cull-decisions.tsv', '#cull-decisions v1\n2026-10-06\tIMG_1003.ARW\treject\
 F.dialog.answers = { 'ok' }
 dofile('lightroom-plugin/AICull.lrplugin/Startup.lua')
 local title = F.dialog.confirms[#F.dialog.confirms]
-eq('launch both: the culls head the question', title, '1 phone cull is waiting from Culling Bay')
+eq('launch both: the offer counts each kind', title,
+    'Culling Bay has 1 phone cull and names for 1 photo waiting. Apply now?')
 eq('launch both: Q3 rejected', Q3.pickStatus, -1)
 eq('launch both: Q1 gets Sam too', names(Q1), 'People > Alex; People > Sam')
 eq('launch both: the phone file is filed under applied/', exists(inbox .. '/cull-decisions.tsv'), false)
@@ -341,15 +336,214 @@ eq('launch people: shoots not in the catalog are not offered', #F.dialog.confirm
 putPeople({ '2026-10-05\tIMG_1002.ARW\tSam|Alex' })
 put('cull-decisions.tsv', '#cull-decisions v1\n2026-10-05\tIMG_1002.ARW\tpick\t3\t\n')
 F.catalog.photos = { Q1, Q2, Q3 }
-F.dialog.openPath = inbox .. '/people.tsv'
 dofile('lightroom-plugin/AICull.lrplugin/SyncAICull.lua')
-eq('menu: people from the picked file', names(Q2), 'People > Alex; People > Sam')
+eq('menu: matches the people row', names(Q2), 'People > Alex; People > Sam')
 eq('menu: the phone file came along', Q2.pickStatus .. ' ' .. tostring(Q2.rating), '1 3')
 eq('menu: the phone file was filed', exists(inbox .. '/cull-decisions.tsv'), false)
 eq('menu: people.tsv was not', exists(inbox .. '/people.tsv'), true)
 eq('menu: one receipt holds both',
     receiptText(F.stampN):find('#people photos=1 added=1 removed=0\n', 1, true) ~= nil
         and receiptText(F.stampN):find('IMG_1002.ARW\tapplied\tpick', 1, true) ~= nil, true)
+
+local function runMenu()
+    dofile('lightroom-plugin/AICull.lrplugin/SyncAICull.lua')
+end
+local function runLaunch()
+    dofile('lightroom-plugin/AICull.lrplugin/Startup.lua')
+end
+local function contents(name)
+    local f = assert(io.open(inbox .. '/' .. name, 'rb'))
+    local data = f:read('*a')
+    f:close()
+    return data
+end
+
+-- A first run with all three inputs and a later import.
+os.remove(inbox .. '/people.tsv')
+F.catalog.folders = nil
+local L = F.photo('/photos/here/HERE.ARW')
+local Twin = F.photo('/photos/here/TwIn.ARW')
+local Later = F.photo('/photos/later/LATER.ARW')
+local MuchLater = F.photo('/photos/later/MUCHLATER.ARW')
+F.catalog.photos = { L, Twin }
+local current = 'here\tHERE.ARW\t\tAI\tHere.\n'
+local future = 'later\tLATER.ARW\t\tAI\tLatest.\n'
+local older = 'later\tLATER.ARW\t\tOLD\tOlder.\n'
+local muchLater = 'later\tMUCHLATER.ARW\t\tAI\tMuch later.\n'
+local phone = Core.DECISIONS_HEADER .. '\nhere\tHERE.ARW\tpick\t4\t\n'
+local people = Core.PEOPLE_HEADER .. '\nhere\tTWIN.JPG\tAlex\n'
+put(Core.AI_FILE, current .. future)
+put(Core.WAITING_FILE, older .. muchLater)
+put(Core.DECISIONS_FILE, phone)
+put(Core.PEOPLE_FILE, people)
+nConfirms, writes0 = #F.dialog.confirms, F.writes
+local stamp0 = F.stampN
+F.dialog.answers = { 'cancel' }
+runLaunch()
+eq('all inputs offered in a single launch question', #F.dialog.confirms - nConfirms, 1)
+eq('all inputs counted', F.dialog.confirms[#F.dialog.confirms],
+    'Culling Bay has 1 phone cull, AI captions and keywords for 1 photo, and names for 1 photo waiting. Apply now?')
+eq('Not now makes no writes', F.writes, writes0)
+eq('Not now writes no receipt or read-back', F.stampN, stamp0)
+eq('Not now leaves pending intact', contents(Core.AI_FILE), current .. future)
+eq('Not now leaves waiting intact', contents(Core.WAITING_FILE), older .. muchLater)
+eq('Not now leaves decisions intact', contents(Core.DECISIONS_FILE), phone)
+eq('Not now leaves People intact', contents(Core.PEOPLE_FILE), people)
+runMenu()
+eq('menu and launch use the same question', F.dialog.confirms[#F.dialog.confirms], F.dialog.confirms[nConfirms + 1])
+eq('Apply needs one confirmation', #F.dialog.confirms - nConfirms, 2)
+eq('Apply writes AI caption', L.caption, 'Here.')
+eq('Apply writes phone flag and rating', L.pickStatus .. '/' .. L.rating, '1/4')
+eq('Apply writes People names on a unique twin', names(Twin), 'People > Alex')
+eq('twin tracks names on the catalog photo', Twin.props.peopleSet, 'Alex')
+eq('unmatched rows go to waiting and pending wins on a duplicate',
+    contents(Core.WAITING_FILE), future .. muchLater)
+eq('pending is archived as a complete snapshot',
+    contents(string.format('applied/20261010-12%04d-pending.tsv', F.stampN)), current .. future)
+eq('pending is no longer in the inbox', exists(inbox .. '/' .. Core.AI_FILE), false)
+eq('waiting is written with a rename', F.commands[#F.commands]:find("'/bin/mv' '-f'", 1, true) == 1, true)
+
+nConfirms, nMsgs = #F.dialog.confirms, #F.dialog.messages
+runLaunch()
+eq('unimported AI rows and unchanged People produce no launch question', #F.dialog.confirms, nConfirms)
+eq('unimported AI rows and unchanged People produce no launch message', #F.dialog.messages, nMsgs)
+runMenu()
+eq('menu reports nothing waiting for this catalog', lastMessage(), 'AI Cull Sync: Nothing is waiting from Culling Bay.')
+F.catalog.photos = { L, Twin, Later }
+runLaunch()
+eq('later import has one waiting AI photo', F.dialog.confirms[#F.dialog.confirms],
+    'Culling Bay has AI captions and keywords for 1 photo waiting. Apply now?')
+eq('waiting row applied after import', Later.caption, 'Latest.')
+eq('only the remaining unmatched row is kept', contents(Core.WAITING_FILE), muchLater)
+F.catalog.photos = { L, Twin, Later, MuchLater }
+runMenu()
+eq('last waiting row applied', MuchLater.caption, 'Much later.')
+eq('waiting file is empty after its last row lands', contents(Core.WAITING_FILE), '')
+
+putPeople({ 'here\tTWIN.JPG\t' })
+runMenu()
+eq('empty People row takes names off the twin', names(Twin), '')
+eq('empty People row clears peopleSet on the twin', Twin.props.peopleSet, nil)
+putPeople({ 'here\tTWIN.JPG\tAlex', 'here\tTwIn.ARW\tSam' })
+runMenu()
+eq('exact row takes precedence over the twin', names(Twin), 'People > Sam')
+
+-- Refuse a whole file when its header or AI rows are wrong, including the DAN-202 read-back.
+local catalogFile = Core.CATALOG_HEADER .. '\nhere\tHERE.ARW\t1\t0\tyou\t\n'
+put(Core.DECISIONS_FILE, 'here\tHERE.ARW\treject\t\t\n')
+put(Core.AI_FILE, catalogFile)
+put(Core.WAITING_FILE, Core.PEOPLE_HEADER .. '\nhere\tHERE.ARW\tAlex\n')
+put(Core.PEOPLE_FILE, phone)
+nConfirms, nMsgs, writes0 = #F.dialog.confirms, #F.dialog.messages, F.writes
+runLaunch()
+eq('only wrong files stays silent at launch', #F.dialog.confirms .. '/' .. #F.dialog.messages, nConfirms .. '/' .. nMsgs)
+runMenu()
+eq('menu reports all wrong filenames', lastMessage(), 'AI Cull Sync: Nothing is waiting from Culling Bay.\n\n'
+    .. 'Skipped inbox files: cull-decisions.tsv, pending.tsv, pending-waiting.tsv, people.tsv.')
+eq('wrong files never write catalog changes', F.writes, writes0)
+eq('wrong read-back stays in the inbox', contents(Core.AI_FILE), catalogFile)
+eq('wrong phone file did not reject the photo', L.pickStatus, 1)
+
+local malformed = 'here\tHERE.ARW\t\tJunk keyword\tA bad caption.\nwrong row\n'
+put(Core.AI_FILE, malformed)
+put(Core.PEOPLE_FILE, Core.PEOPLE_HEADER .. '\nhere\tHERE.ARW\tAlex\n')
+runMenu()
+eq('bad files are named in the offer for valid work', F.dialog.details[#F.dialog.details].text,
+    'Skipped inbox files: cull-decisions.tsv, pending.tsv, pending-waiting.tsv.')
+eq('valid people file still applies', names(L), 'AI; People > Alex')
+eq('a malformed AI file is refused in full', L.keywords['Junk keyword'], nil)
+eq('malformed AI file stays intact', contents(Core.AI_FILE), malformed)
+os.remove(inbox .. '/' .. Core.DECISIONS_FILE)
+local waitingRejected = contents(Core.WAITING_FILE)
+local noPhoto = 'not-imported\tIMG.ARW\t\tAI\tKeep me.\n'
+local batch = current .. noPhoto
+put(Core.AI_FILE, batch)
+runMenu()
+eq('a wrong waiting file is never overwritten', contents(Core.WAITING_FILE), waitingRejected)
+eq('pending stays if unmatched rows cannot be saved', contents(Core.AI_FILE), batch)
+
+-- A rename failure leaves both inputs intact. A changed PC batch is kept for a fresh read.
+put(Core.WAITING_FILE, '')
+F.failRename = true
+runMenu()
+eq('failed waiting rename preserves the existing waiting file', contents(Core.WAITING_FILE), '')
+eq('failed waiting rename preserves pending', contents(Core.AI_FILE), batch)
+F.failRename = false
+F.dialog.onConfirm = function()
+    put(Core.AI_FILE, batch .. 'new-shoot\tNEW.ARW\t\tAI\tJust exported.\n')
+end
+runMenu()
+F.dialog.onConfirm = nil
+eq('PC update during confirmation stays queued', contents(Core.AI_FILE),
+    batch .. 'new-shoot\tNEW.ARW\t\tAI\tJust exported.\n')
+eq('changed pending input is reported', lastMessage():find('The inbox file changed during sync.', 1, true) ~= nil, true)
+os.remove(inbox .. '/' .. Core.AI_FILE)
+os.remove(inbox .. '/' .. Core.WAITING_FILE)
+
+-- Passport learns a clean URL, then mounts it only after a successful port check.
+F.drive.mounts = '//danny:p%40ssword@SomeHost._smb._tcp.local/Passport on /Volumes/Passport (smbfs, nodev)\n'
+local url = 'smb://SomeHost._smb._tcp.local/Passport'
+nConfirms, nMsgs = #F.dialog.confirms, #F.dialog.messages
+runLaunch()
+eq('empty inbox is quiet at launch', #F.dialog.confirms .. '/' .. #F.dialog.messages, nConfirms .. '/' .. nMsgs)
+eq('already connected learns the sanitized URL', F.prefs.passportURL, url)
+eq('only the sanitized URL was stored', #F.prefWrites, 1)
+eq('credentials were never written', F.prefWrites[1].value, url)
+local mountCommand = F.commands[#F.commands]
+eq('mount table temp file is private', mountCommand:match('^umask 077;') ~= nil, true)
+eq('mount table temp file is deleted', exists(assert(mountCommand:match(" > '([^']+)'$"))), false)
+runMenu()
+eq('empty menu check has a message', lastMessage(), 'AI Cull Sync: Nothing is waiting from Culling Bay.')
+
+local disconnected = "AI Cull Sync: Passport isn't connected. Connect it once in Finder "
+    .. '(Go > Connect to Server) and the plug-in will remember it.'
+F.drive.mounted = false
+F.prefs.passportURL = nil
+local commandCount = #F.commands
+nConfirms, nMsgs = #F.dialog.confirms, #F.dialog.messages
+runLaunch()
+eq('disconnected launch without address is silent', #F.dialog.confirms .. '/' .. #F.dialog.messages,
+    nConfirms .. '/' .. nMsgs)
+runMenu()
+eq('no saved address runs no commands', #F.commands, commandCount)
+eq('no saved address tells the user how to connect', lastMessage(), disconnected)
+
+F.prefs.passportURL = url
+runMenu()
+eq('unreachable host only gets the port check', #F.commands - commandCount, 1)
+eq('port check uses a short timeout and the Bonjour service\'s .local name',
+    F.commands[#F.commands]:find("'/usr/bin/nc' '-z' '-G' '2' 'SomeHost.local' '445'", 1, true) == 1, true)
+eq('unreachable host is reported by hand', lastMessage(), disconnected)
+
+F.drive.reachable = true
+commandCount = #F.commands
+runMenu()
+eq('reachable host allows the mount command', #F.commands - commandCount, 2)
+eq('mount command uses the sanitized URL',
+    F.commands[#F.commands]:find([['mount volume "smb://SomeHost._smb._tcp.local/Passport"']], 1, true) ~= nil, true)
+eq('failed mount is reported by hand', lastMessage(), disconnected)
+
+F.drive.mountStatus = 0
+local sleepCount = #F.sleeps
+runMenu()
+eq('successful mount with no inbox stops waiting after ten seconds', #F.sleeps - sleepCount, 20)
+eq('missing inbox after mount is reported by hand', lastMessage(), disconnected)
+F.drive.mountDelay = 1
+F.drive.mountRequested = false
+put(Core.AI_FILE, 'here\tHERE.ARW\t\tAI\tMounted.\n')
+sleepCount = #F.sleeps
+nConfirms = #F.dialog.confirms
+runMenu()
+eq('successful mount waits for the inbox', #F.sleeps - sleepCount, 2)
+eq('mount then asks about waiting data', #F.dialog.confirms - nConfirms, 1)
+eq('the mounted inbox syncs normally', L.caption, 'Mounted.')
+for _, write in ipairs(F.prefWrites) do
+    eq('saved Passport preferences contain no credentials', write.value, url)
+end
+
+for _, message in ipairs(F.dialog.messages) do
+    if message:match('^AI Cull Sync error:') then eq('unexpected sync error', message, nil) end
+end
 
 os.execute('rm -rf "' .. inbox .. '"')
 print(string.format('%d passed, %d failed', passed, failed))

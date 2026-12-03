@@ -23,6 +23,9 @@ do
     eq('ai caption, CRLF stripped', r.caption, 'A caption.')
     eq('ai header skipped', C.parseAILine('#cull-decisions v1'), nil)
     eq('ai blank skipped', C.parseAILine(''), nil)
+    eq('ai: missing caption column', C.parseAILine('f\tx.ARW\tYellow\tkw'), nil)
+    eq('ai: empty folder', C.parseAILine('\tx.ARW\t\tkw\ttext'), nil)
+    eq('ai: a catalog row has too many columns', C.parseAILine('f\tx.ARW\t1\t0\tyou\t'), nil)
     local _, r2 = C.parseAILine('f\tx.ARW\t\t\t')
     eq('ai empty caption', r2.caption, '')
 end
@@ -146,26 +149,69 @@ eq('catalog: you changed a phone flag', C.catalogLine('f', 'x.ARW', 1, 0, -1, ni
 eq('catalog: phone hero', C.catalogLine('f', 'x.ARW', 1, 5, 1, 5), 'f\tx.ARW\t1\t5\tphone\tphone')
 eq('catalog: unflagged, your stars', C.catalogLine('f', 'x.ARW', 0, 3, nil, nil), 'f\tx.ARW\t0\t3\t\tyou')
 
--- the launch offer
+-- Passport's macOS mount table
 do
-    local byKey = { ['2026-10-01/A.ARW'] = {}, ['2026-09-29/B.ARW'] = {}, ['2026-10-01/C.ARW'] = {}, ['/x'] = {} }
-    local folders, set = C.foldersOf(byKey)
-    eq('folders: distinct, sorted', table.concat(folders, ','), '2026-09-29,2026-10-01')
-    eq('folders: as a set', set['2026-10-01'], true)
-    local title, info = C.offerText(26, folders, 32)
-    eq('offer title', title, '26 phone culls are waiting from Culling Bay')
-    eq('offer names the shoots', info:sub(1, 49), 'From 2026-09-29, 2026-10-01 (32 photos in this ca')
-    title, info = C.offerText(1, { 'a', 'b', 'c', 'd' }, 1)
-    eq('offer title, one', title, '1 phone cull is waiting from Culling Bay')
-    eq('offer, many shoots', info:sub(1, 30), 'From a to d (1 photo in this c')
-    eq('offer: no people, no mention', select(2, C.offerText(26, folders, 32, 0)):find('People', 1, true), nil)
-    title, info = C.offerText(26, folders, 32, 5)
-    eq('offer with people: same title', title, '26 phone culls are waiting from Culling Bay')
-    eq('offer with people: says so', info:find('Also waiting: People keywords for 5 photos.', 1, true) ~= nil, true)
-    title, info = C.offerText(0, {}, 0, 1)
-    eq('offer, people only', title, 'People keywords are waiting from Culling Bay for 1 photo')
-    eq('offer, people only: keeps your own', info:find('keywords you added yourself are kept', 1, true) ~= nil, true)
-    eq('offer, people only: asks first', info:find('Nothing changes unless you say so', 1, true) ~= nil, true)
+    local mount = C.parsePassportMount
+    eq('mount: Bonjour name and guest',
+        mount('/dev/disk3s1 on / (apfs, local)\n//guest@SomeHost._smb._tcp.local/Passport on /Volumes/Passport (smbfs, nodev, nosuid, mounted by danny)\n'),
+        'smb://SomeHost._smb._tcp.local/Passport')
+    eq('mount: empty password',
+        mount('//GUEST:@host/Passport on /Volumes/Passport (smbfs, nodev, nosuid)'),
+        'smb://host/Passport')
+    eq('mount: discard domain, username, and password',
+        mount('//WORKGROUP;danny:p%40ss@passport.local/Passport on /Volumes/Passport (smbfs, nodev)'),
+        'smb://passport.local/Passport')
+    eq('mount: anonymous and IPv6',
+        mount('//[fe80::1234]/Passport on /Volumes/Passport (smbfs, nodev)'),
+        'smb://[fe80::1234]/Passport')
+    eq('mount: host for nc has no IPv6 brackets', C.passportHost('smb://[fe80::1234]/Passport'), 'fe80::1234')
+    eq('mount: share spaces are escaped',
+        mount('//guest@host/My Photos on /Volumes/Passport (smbfs, nodev)'),
+        'smb://host/My%20Photos')
+    eq('mount: preserve URL-encoded share',
+        mount('//host/Photo%20Share on /Volumes/Passport (smbfs)'), 'smb://host/Photo%20Share')
+    eq('mount: other mount point ignored',
+        mount('//guest@host/Passport on /Volumes/Passport-1 (smbfs, nodev)'), nil)
+    eq('mount: non-SMB mount ignored',
+        mount('/dev/disk4s1 on /Volumes/Passport (exfat, local)'), nil)
+    eq('mount: a saved URL with credentials is rejected', C.passportHost('smb://user:pass@host/Passport'), nil)
+    eq('mount: a host cannot be an nc option', C.passportHost('smb://-host/Passport'), nil)
+    eq('mount: a saved share cannot inject AppleScript', C.passportHost('smb://host/Pass"port'), nil)
+    eq('mount: nc checks a Bonjour service by its .local name',
+        C.reachableHost(C.passportHost('smb://MyCloudEX2Ultra._smb._tcp.local/Passport')), 'MyCloudEX2Ultra.local')
+    eq('mount: nc keeps a trailing-dot Bonjour name usable',
+        C.reachableHost('MyCloudEX2Ultra._smb._tcp.local.'), 'MyCloudEX2Ultra.local')
+    eq('mount: nc uses a plain host as it is', C.reachableHost('passport.local'), 'passport.local')
+    eq('mount: nc uses an IPv6 address as it is', C.reachableHost('fe80::1234'), 'fe80::1234')
+end
+
+-- People fallback to a unique twin only when there is no exact row.
+do
+    local rows = {
+        ['shoot/IMG_1.JPG'] = { names = { 'Alex' } },
+        ['shoot/IMG_2.JPG'] = { names = { 'Alex' } },
+        ['shoot/IMG_2.ARW'] = { names = {} },
+        ['shoot/IMG_3.JPG'] = { names = { 'Alex' } },
+        ['shoot/IMG_4.JPG'] = { names = { 'Alex' } },
+        ['shoot/IMG_5.JPG'] = { names = { 'Alex' } },
+        ['shoot/IMG_6.JPG'] = { names = { 'Sam' } },
+        ['shoot/IMG_6.JPEG'] = { names = { 'Alex' } },
+        ['shoot/IMG_7.JPG'] = { names = {} },
+    }
+    local twins = C.peopleTwins(rows, {
+        'shoot/img_1.arw', 'other/img_1.arw', 'shoot/IMG_2.ARW',
+        'shoot/IMG_3.ARW', 'shoot/IMG_3.jpg', 'other/IMG_4.ARW',
+        'shoot/IMG_5.JPG', 'shoot/IMG_5.ARW', 'shoot/IMG_6.ARW', 'shoot/IMG_7.ARW',
+    })
+    eq('twin: case-insensitive base name', table.concat(twins['shoot/img_1.arw'], '|'), 'Alex')
+    eq('twin: even an empty exact row wins', twins['shoot/IMG_2.ARW'], nil)
+    eq('twin: ambiguous stem', twins['shoot/IMG_3.ARW'], nil)
+    eq('twin: no match outside the folder', twins['other/IMG_4.ARW'], nil)
+    eq('twin: an exact catalog match stays on that photo', twins['shoot/IMG_5.ARW'], nil)
+    eq('twin: two source rows for one twin combine names', table.concat(twins['shoot/IMG_6.ARW'], '|'), 'Alex|Sam')
+    eq('twin: an empty row can clear the twin', #twins['shoot/IMG_7.ARW'], 0)
+    eq('twin: multiple catalog photos for a key are ambiguous',
+        next(C.peopleTwins(rows, { 'shoot/img_1.arw', 'shoot/img_1.arw' })), nil)
 end
 
 -- people.tsv: the rows ------------------------------------------------------------------------

@@ -1,6 +1,6 @@
 -- Run SyncAICull.lua once on the fake SDK, for review/tests/test_round_trip.py. Run from the
 -- repo root:
---   lua5.1 lightroom-plugin/tests/run_sync.lua <photos.tsv> <file to pick in the dialog>
+--   lua5.1 lightroom-plugin/tests/run_sync.lua <photos.tsv> <path to a file in the test inbox>
 -- photos.tsv: one photo per line, path \t pickStatus \t rating \t caption, then optionally
 -- \t keywords already on the photo (full names, pipe-joined: "Family|People > Pat")
 -- \t the hidden peopleSet field ("Alex|Sam").
@@ -21,9 +21,12 @@ for line in io.lines(arg[1]) do
     photos[#photos + 1] = photo
 end
 F.catalog.photos = photos
-F.dialog.openPath = arg[2]
+require('Sync').INBOX = assert(arg[2]:match('^(.+)/[^/]+$'))
 F.dialog.answers = { 'ok' }
 dofile('lightroom-plugin/AICull.lrplugin/SyncAICull.lua')
+for _, message in ipairs(F.dialog.messages) do
+    assert(not message:match('^AI Cull Sync error:'), message)
+end
 
 for _, p in ipairs(photos) do
     local kws = {}
