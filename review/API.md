@@ -479,6 +479,14 @@ per day. Opening a day, both lay the queued taps for it over what `day/<day>` re
 | `GET /m/api/export/<id>` | Full-size JPEG for saving: a RAW is decoded, with capture time and GPS in its EXIF; a JPEG or HEIC original is sent as it is. `?dl=1` makes it a download. |
 | `GET /m/api/export/<id>?s=original` | The original file untouched (a RAW for editing), always a download, `Content-Disposition` carries the file name |
 
+Add `gps=0` to any export to remove location metadata and keep the capture date. A rendered JPEG
+omits the GPS IFD. A JPEG, HEIC or HEIF served in its original format is stripped in a temporary
+copy using ExifTool. The copy keeps capture dates, orientation and color metadata. The source file
+stays untouched. `s=original&gps=0` returns `415 {error}` for formats that cannot be stripped safely,
+including RAW. If stripping or verification fails, the route returns `415 {error}`.
+A successful `gps=0` response carries `X-Culling-Bay-Location: removed` and `Cache-Control: no-store`.
+Omitting `gps` or using `gps=1` keeps the usual export metadata.
+
 Unknown ids give `404` JSON `{error}`; a file that won't decode gives `415` JSON `{error}`.
 
 ## Pipeline health (for the Pi status page, not the app)

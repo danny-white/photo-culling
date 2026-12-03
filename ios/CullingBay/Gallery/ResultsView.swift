@@ -18,7 +18,7 @@ struct ViewerLaunch: Identifiable {
 /// `tileMenu` gives each tile a long-press menu (and the same items as VoiceOver actions); it gets
 /// the photo and the feed, so an item can take the tile out of the grid. Only the person's screen
 /// passes one. A grid that is selecting photos has no menu, so a long press can't get in the way of
-/// Select. `selectionActions` adds a button of its own to the selection bar, before Save to phone; it
+/// Select. `selectionActions` adds a button of its own to the selection bar before Share; it
 /// gets the feed, so it can act on `selectedPhotos`. Only the person's screen passes one.
 @MainActor
 struct ResultsView<Accessory: View>: View {
@@ -179,26 +179,18 @@ struct ResultsView<Accessory: View>: View {
     }
 
     private var selectionBar: some View {
-        Group {
-            if selectionActions == nil {
-                selectionRow(saveIsIcon: false)
-            } else {
-                // One more button and a long name can leave no room for every label (402 pt on an iPhone 17):
-                // the controls are small, and if they still don't fit Save to phone is just its icon.
-                ViewThatFits(in: .horizontal) {
-                    selectionRow(saveIsIcon: false)
-                    selectionRow(saveIsIcon: true)
-                }
-                .controlSize(.small)
-            }
+        ViewThatFits(in: .horizontal) {
+            selectionRow(iconOnly: false)
+            selectionRow(iconOnly: true)
         }
+        .controlSize(selectionActions == nil ? .regular : .small)
         .padding(.horizontal)
         .padding(.vertical, 10)
         .background(.bar)
     }
 
-    private func selectionRow(saveIsIcon: Bool) -> some View {
-        HStack(spacing: 12) {
+    private func selectionRow(iconOnly: Bool) -> some View {
+        HStack(spacing: iconOnly ? 8 : 12) {
             Text("\(feed.selected.count) selected")
                 .font(.subheadline)
                 .lineLimit(1)
@@ -209,9 +201,21 @@ struct ResultsView<Accessory: View>: View {
                 .disabled(feed.selected.isEmpty)
             if let selectionActions { selectionActions(feed) }
             Button {
+                export = services.makeExport(feed.selectedPhotos, action: .share)
+            } label: {
+                if iconOnly {
+                    Image(systemName: "square.and.arrow.up")
+                } else {
+                    Text("Share").lineLimit(1)
+                }
+            }
+            .buttonStyle(.bordered)
+            .disabled(feed.selected.isEmpty)
+            .accessibilityLabel("Share")
+            Button {
                 export = services.makeExport(feed.selectedPhotos, action: .save)
             } label: {
-                if saveIsIcon {
+                if iconOnly {
                     Image(systemName: "square.and.arrow.down")
                 } else {
                     Text("Save to phone").lineLimit(1)

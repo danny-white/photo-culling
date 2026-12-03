@@ -377,6 +377,12 @@ public actor CullingBayClient {
         }
     }
 
+    public nonisolated func shareURL(id: Int, removeLocation: Bool) -> URL {
+        var query = [("s", "large")]
+        if removeLocation { query.append(("gps", "0")) }
+        return URLBuilding.url(base: baseURL, path: "/m/api/export/\(id)", query: query)
+    }
+
     // MARK: Decoding
 
     private struct DaysResponse: Decodable, Sendable {
@@ -433,6 +439,10 @@ extension Photo {
     /// and the RAW itself keep `file`.
     public func saveFilename(_ kind: SaveKind) -> String {
         guard kind == .picture, raw else { return file }
+        return jpegFilename
+    }
+
+    var jpegFilename: String {
         if let dot = file.lastIndex(of: "."), dot != file.startIndex {
             return String(file[..<dot]) + ".jpg"
         }
