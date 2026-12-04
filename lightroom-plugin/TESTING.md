@@ -1,3 +1,28 @@
+# 2.5 Lightroom Auto
+
+1. With the 2.5 server code running on the PC, Claude queues a request. Substitute real Culling
+   Bay photo IDs. Pick a catalog photo with visible edits and GPS, and one photo absent from the
+   test catalog.
+
+   ```bash
+   curl -X POST http://127.0.0.1:8000/m/api/lr-auto -H 'Content-Type: application/json' -d '{"ids":[123,456],"size":"large","remove_location":true}'
+   ```
+
+2. Install the 2.5.0 plug-in and open Lightroom with Passport connected. The launch question
+   includes **Lightroom Auto JPEGs for 2 photos**. Try **Not now**, then choose **Library →
+   Plug-in Extras → Sync with Culling Bay…** and click **Apply**. Start with a different folder
+   or a filter active so you can check the original view comes back.
+3. Check **Culling Bay · Lightroom Auto** for the virtual copy. Compare its Basic sliders and
+   crop with a separate virtual copy where you click Develop **Auto** yourself. Check the master
+   photo's Develop settings and history against what it held before Apply.
+4. Claude checks `GET /m/api/lr-auto` for **done**, a JPEG URL, and a `missing` row. Open the
+   JPEG and confirm it matches the Auto copy. Check sRGB, a long edge of 3000 px for a larger
+   source, and no GPS tags. Repeat with `"size":"full","remove_location":false` to check full
+   dimensions and that Lightroom keeps the source GPS. Run sync again to check it skips the
+   finished requests.
+
+---
+
 # AI Cull Sync 2.4.0 scratch-catalog checklist
 
 About 15 minutes at the Mac. The test copy of the plug-in reads its own inbox, so your real

@@ -1,5 +1,5 @@
 --[[
-  AI Cull Sync 2.4.1 for Lightroom Classic.
+  AI Cull Sync 2.5.0 for Lightroom Classic.
   Offers waiting Culling Bay data at launch and from the Library menu.
   The catalog's hidden fields track the metadata the plug-in writes.
 ]]
@@ -21,5 +21,5 @@ return {
             file  = 'SemanticSearch.lua',
         },
     },
-    VERSION = { major = 2, minor = 4, revision = 1 },
+    VERSION = { major = 2, minor = 5, revision = 0 },
 }

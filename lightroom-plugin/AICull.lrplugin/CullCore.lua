@@ -47,7 +47,8 @@ function M.parseAILine(line)
 end
 
 function M.isOtherInboxHeader(line)
-    return line ~= nil and (line:match('^#cull%-') or line:match('^#people') or line:match('^#caption%-repair')) ~= nil
+    return line ~= nil and (line:match('^#cull%-') or line:match('^#people')
+        or line:match('^#caption%-repair') or line:match('^#lr%-auto%-')) ~= nil
 end
 
 function M.isRepairHeader(line)

@@ -632,6 +632,109 @@ for _, write in ipairs(F.prefWrites) do
     eq('saved Passport preferences contain no credentials', write.value, url)
 end
 
+-- Lightroom Auto shares the launch and menu offer.
+local function autoRequest(digit, body)
+    local dir = 'lr-auto/' .. string.rep(digit, 32)
+    os.execute('mkdir -p "' .. inbox .. '/' .. dir .. '"')
+    put(dir .. '/request.tsv', body)
+    return dir
+end
+local autoHeader = '#lr-auto-request v1\n#size=3000\n#remove_location=1\n'
+local autoPhoto = F.photo('/photos/auto/IMG_01.ARW', { develop = { exposure = 1.5 } })
+local broken = F.photo('/photos/auto/IMG_02.ARW', { develop = { exposure = -0.5 } })
+local extra = F.photo('/photos/auto/IMG_03.ARW')
+local otherCopy = F.photo(autoPhoto.path, { virtual = true, develop = { exposure = 2 } })
+broken.failExport = true
+F.catalog.photos = { otherCopy, autoPhoto, broken, extra }
+F.catalog.selection = { extra, autoPhoto }
+F.catalog.sources = { F.folder('Earlier selection') }
+F.catalog.filter = { searchStringActive = true }
+F.module = 'library'
+local requestText = autoHeader .. 'auto\tIMG_01.ARW\nauto\tNOT_HERE.ARW\nauto\tIMG_02.ARW\nauto\tIMG_03.ARW\n'
+local autoDir = autoRequest('a', requestText)
+local badDir = autoRequest('b', requestText:gsub('request v1', 'request v2'))
+put(Core.AI_FILE, 'auto\tIMG_03.ARW\t\tAI\tAuto offer.\n')
+local autoCount, startWrites = #F.dialog.confirms, F.writes
+F.dialog.answers = { 'cancel' }
+runLaunch()
+eq('Auto launch uses one question', #F.dialog.confirms, autoCount + 1)
+eq('Auto launch counts all rows alongside metadata', F.dialog.confirms[#F.dialog.confirms],
+    'Culling Bay has AI captions and keywords for 1 photo and Lightroom Auto JPEGs for 4 photos waiting. Apply now?')
+eq('Auto warns about the bad header', F.dialog.details[#F.dialog.details].text,
+    'Skipped inbox files: ' .. badDir .. '/request.tsv.')
+eq('Auto Not now leaves the catalog alone', F.writes, startWrites)
+eq('Auto Not now renders no JPEGs', #F.exports, 0)
+eq('Auto Not now writes no result', exists(inbox .. '/' .. autoDir .. '/done.tsv'), false)
+eq('Auto Not now leaves the request alone', contents(autoDir .. '/request.tsv'), requestText)
+
+runMenu()
+eq('Auto menu uses the same question', #F.dialog.confirms, autoCount + 2)
+eq('Auto matches the master even when a virtual copy is first', #autoPhoto.copies, 1)
+local collection = F.catalog.collections['Culling Bay · Lightroom Auto']
+eq('Auto collection contains the first copy', collection and collection.photos[autoPhoto.copies[1]], true)
+eq('Auto collection contains the copy that failed export', collection and collection.photos[broken.copies[1]], true)
+eq('Auto continues after an export failure', collection and collection.photos[extra.copies[1]], true)
+eq('Auto collection does not contain the master', collection and collection.photos[autoPhoto], nil)
+eq('Auto keeps the master develop settings', autoPhoto.develop.exposure, 1.5)
+eq('Auto leaves the master Auto flag unset', autoPhoto.develop.auto, nil)
+eq('Auto leaves earlier virtual copies alone', otherCopy.develop.auto, nil)
+eq('Auto copies inherit develop settings', autoPhoto.copies[1] and autoPhoto.copies[1].develop.exposure, 1.5)
+eq('Auto is on for the exported copy', autoPhoto.copies[1] and autoPhoto.copies[1].develop.auto, true)
+eq('Auto restores active photo', F.catalog.selection[1], extra)
+eq('Auto restores second selected photo', F.catalog.selection[2], autoPhoto)
+eq('Auto restores source', F.catalog.sources[1]:getName(), 'Earlier selection')
+eq('Auto restores filter', F.catalog.filter.searchStringActive, true)
+eq('Auto restores module', F.module, 'library')
+eq('Auto JPEG renders the copy', contents(autoDir .. '/01.jpg'), 'fake JPEG from ' .. autoPhoto.path)
+eq('Auto writes its results with one row per photo', contents(autoDir .. '/done.tsv'),
+    '#lr-auto-done v1\nauto\tIMG_01.ARW\t01.jpg\nauto\tNOT_HERE.ARW\tmissing\n'
+    .. 'auto\tIMG_02.ARW\tfailed: fake export failure Try again.\nauto\tIMG_03.ARW\t04.jpg\n')
+eq('Auto skips the bad header', exists(inbox .. '/' .. badDir .. '/done.tsv'), false)
+local settings = F.exports[1].settings
+eq('Auto export format', settings.LR_format, 'JPEG')
+eq('Auto export colour space', settings.LR_export_colorSpace, 'sRGB')
+eq('Auto export quality', settings.LR_jpeg_quality, 0.9)
+eq('Auto sizes to the long edge', settings.LR_size_resizeType, 'longEdge')
+eq('Auto constrains large exports', settings.LR_size_doConstrain, true)
+eq('Auto large export edge', settings.LR_size_maxHeight, 3000)
+eq('Auto honours removal of location', settings.LR_removeLocationMetadata, true)
+runMenu()
+eq('Auto done and invalid requests do not ask again', #F.dialog.confirms, autoCount + 2)
+
+local retryDir = autoRequest('c', '#lr-auto-request v1\n#size=0\n#remove_location=0\nauto\tIMG_01.ARW\n')
+F.failMove = true
+runMenu()
+eq('Auto leaves request unfinished if it cannot publish done.tsv', exists(inbox .. '/' .. retryDir .. '/done.tsv'), false)
+F.failMove = false
+runMenu()
+eq('Auto reuses the named copy when retrying a request', #autoPhoto.copies, 2)
+eq('Auto retry finishes the request', exists(inbox .. '/' .. retryDir .. '/done.tsv'), true)
+settings = F.exports[#F.exports].settings
+eq('Auto full export does not resize', settings.LR_size_doConstrain, false)
+eq('Auto honours keeping location', settings.LR_removeLocationMetadata, false)
+
+local blockedDir = autoRequest('d', autoHeader .. 'auto\tIMG_01.ARW\n')
+F.blockSelection = function(photo) return photo == autoPhoto end
+local autoCalls = #F.autoCalls
+runMenu()
+eq('Auto refuses to edit if the photo selection is wrong', #F.autoCalls, autoCalls)
+eq('Auto records the selection failure', contents(blockedDir .. '/done.tsv'),
+    '#lr-auto-done v1\nauto\tIMG_01.ARW\tfailed: Could not select just the Lightroom Auto photo.\n')
+F.blockSelection = nil
+
+local removedDir = autoRequest('f', autoHeader .. 'auto\tIMG_01.ARW\n')
+F.dialog.onConfirm = function() os.remove(inbox .. '/' .. removedDir .. '/request.tsv') end
+runMenu()
+F.dialog.onConfirm = nil
+eq('Auto skips a request deleted while the question was open', #F.autoCalls, autoCalls)
+eq('Auto does not recreate a deleted request', exists(inbox .. '/' .. removedDir .. '/done.tsv'), false)
+
+F.catalog.photos = {}
+local emptyDir = autoRequest('e', autoHeader .. 'auto\tIMG_01.ARW\n')
+runMenu()
+eq('Auto can finish an all-missing request in an empty catalog', contents(emptyDir .. '/done.tsv'),
+    '#lr-auto-done v1\nauto\tIMG_01.ARW\tmissing\n')
+
 for _, message in ipairs(F.dialog.messages) do
     if message:match('^AI Cull Sync error:') then eq('unexpected sync error', message, nil) end
 end

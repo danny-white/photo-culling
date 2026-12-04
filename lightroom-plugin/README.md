@@ -1,6 +1,7 @@
-# AI Cull Sync 2.4.1 for Lightroom Classic
+# AI Cull Sync 2.5.0 for Lightroom Classic
 
-Syncs AI captions and keywords, phone culls, and named people from Culling Bay.
+Syncs AI captions and keywords, phone culls, and named people from Culling Bay. It also makes
+requested JPEGs with Lightroom Classic's Auto.
 At launch, Lightroom offers the work that applies to the open catalog. **Library →
 Plug-in Extras → Sync with Culling Bay…** runs the same check on demand.
 The plug-in tracks the metadata it writes in [hidden catalog fields](AICull.lrplugin/AICullMetadata.lua).
@@ -32,15 +33,16 @@ different shoots.
    host is reachable before trying to mount Passport.
 
 The PC's [ingest watcher](../ops/watch_ingest.sh) adds AI rows to `pending.tsv` through the
-read-write inbox mount. Culling Bay writes `cull-decisions.tsv` and `people.tsv` there.
+read-write inbox mount. Culling Bay writes `cull-decisions.tsv`, `people.tsv`, and Lightroom Auto
+requests there.
 
 ## Sync
 
 - Lightroom checks once at launch. It stays quiet when Passport is unavailable or the open
   catalog has nothing to apply. It checks again when you choose **Sync with Culling Bay…**,
   which also reports an unavailable inbox, an empty queue, or skipped files.
-- The question counts the waiting phone culls, photos with AI data, and photos with People
-  changes. **Apply** syncs them together. **Not now** leaves the catalog and inbox files alone.
+- One question counts the waiting phone culls, AI data, People changes, caption repairs, and
+  Lightroom Auto JPEGs. **Apply** runs the waiting work. **Not now** leaves it waiting.
 - After a complete sync, the plug-in writes the whole catalog's flags and ratings to
   `applied/<time>-catalog.tsv`. The receipt, when needed, records phone outcomes and any
   captions left as yours. When People keywords change, the receipt includes a People summary.
@@ -50,6 +52,73 @@ read-write inbox mount. Culling Bay writes `cull-decisions.tsv` and `people.tsv`
   still appear as `missing` in the receipt.
 - Files with the wrong header or malformed AI rows are skipped. Their names appear in the
   question or in the menu's status message.
+
+## Lightroom Auto JPEGs
+
+Each request lives in `lr-auto/<id>/` under the inbox. On **Apply**, the plug-in matches each
+row to a master photo, makes a virtual copy with its current edits, applies Lightroom's Auto
+in Develop, and puts the copy in **Culling Bay · Lightroom Auto**. It restores the Lightroom
+view after the batch. You can find the copies in that collection and delete them from the
+catalog when you are done.
+
+The plug-in puts sRGB JPEGs in the request folder, at quality 90 and up to 3000 px on the long
+edge or at full size. The request can ask Lightroom to remove GPS metadata. `done.tsv` lists
+the JPEG name, `missing`, or a failure reason for each row. The server makes JPEGs available
+after `done.tsv` is in place. See the [API contract](../review/API.md#lightroom-auto-exports) and
+[Mac checklist](TESTING.md#25-lightroom-auto).
+
+### SDK notes
+
+Adobe ships the API Reference with the Lightroom Classic SDK. The class links below point to a
+web mirror of the reference. The Mac checklist verifies the runtime behavior in Danny's version.
+[Adobe SDK download](https://developer.adobe.com/lightroom-classic/)
+
+- The existing async launch and menu tasks run via `LrFunctionContext.postAsyncTaskWithContext`.
+  The export uses `LrTasks.pcall` for row failures and `LrTasks.yield` after selection and module
+  changes. [LrFunctionContext](https://lrc.mcor.dev/modules/LrFunctionContext.html),
+  [LrTasks](https://lrc.mcor.dev/modules/LrTasks.html)
+- `LrApplication.activeCatalog`, `getAllPhotos` and `batchGetRawMetadata` find the catalog
+  originals. `getTargetPhoto`, `getTargetPhotos`, and `setSelectedPhotos` control and verify
+  the selection. `createVirtualCopies(copyName)` acts on that selection in an async task and
+  returns the copies. `getRawMetadata` checks the master and looks up copies for retries.
+  `getFormattedMetadata('copyName')` identifies a copy from the same request.
+  [LrApplication](https://lrc.mcor.dev/modules/LrApplication.html),
+  [LrCatalog](https://lrc.mcor.dev/modules/LrCatalog.html), [LrPhoto](https://lrc.mcor.dev/modules/LrPhoto.html)
+- `getActiveSources`, `setActiveSources`, `getCurrentViewFilter`, and `setViewFilter` switch to
+  All Photographs and restore the prior source and filter. `LrSelection.selectNone` restores an
+  empty selection. `LrApplicationView.getCurrentModuleName` and `switchToModule` manage the module.
+  `LrDevelopController.setAutoTone()` acts on the current photo in Develop. The plug-in checks
+  that the virtual copy is the sole selection before calling it. `LrDialogs.showModalProgressDialog`
+  holds off user selection changes during export and provides a Cancel button.
+  [LrCatalog](https://lrc.mcor.dev/modules/LrCatalog.html), [LrSelection](https://lrc.mcor.dev/modules/LrSelection.html),
+  [LrApplicationView](https://lrc.mcor.dev/modules/LrApplicationView.html),
+  [LrDevelopController](https://lrc.mcor.dev/modules/LrDevelopController.html),
+  [LrDialogs](https://lrc.mcor.dev/modules/LrDialogs.html)
+- `withWriteAccessDo`, `createCollection`, and `addPhotos` collect the copies.
+  [LrCatalog](https://lrc.mcor.dev/modules/LrCatalog.html), [LrCollection](https://lrc.mcor.dev/modules/LrCollection.html)
+- `LrExportSession`, `renditions`, and `waitForRender` render one copy at a time. Adobe documents
+  `LR_format`, `LR_export_colorSpace`, `LR_jpeg_quality`, `LR_size_resizeType=longEdge` with
+  `LR_size_maxHeight`, `LR_removeLocationMetadata`, and `LR_tokens` for naming. The render goes
+  to `tempFolder` and the plug-in copies it into the request folder under its final name.
+  [LrExportSession](https://lrc.mcor.dev/modules/LrExportSession.html),
+  [LrExportRendition](https://lrc.mcor.dev/modules/LrExportRendition.html),
+  [Adobe's export settings guide](https://ioconsolerykerprodcdn.azureedge.net/static/installers/lr/sdk/2022/cross_platform/v13/doc/Lightroom%20Classic%20SDK%20Guide_1655133965.pdf#page=61)
+- `LrPathUtils.child` and `leafName` handle paths. `LrFileUtils.directoryEntries`, `exists`,
+  `readFile`, `copy`, `delete`, `chooseUniqueFileName`, and `move` handle inbox files and publish
+  `done.tsv` with a same-folder move. `setCaption`, `setPortionComplete`, `isCanceled`, and `done`
+  update and close the progress scope. [LrPathUtils](https://lrc.mcor.dev/modules/LrPathUtils.html),
+  [LrFileUtils](https://lrc.mcor.dev/modules/LrFileUtils.html),
+  [LrProgressScope](https://lrc.mcor.dev/modules/LrProgressScope.html)
+
+The fallback to test on the Mac is a preset made in Lightroom with just **Auto Settings**
+checked. Apply it to virtual copies with `photo:applyDevelopPreset` inside a write gate and
+compare the result with the Develop button. `preset:getSetting()` can inspect the preset.
+`LrApplication.addDevelopPresetForPlugin` accepts a settings table for hidden presets. The
+reference lists experimental fields such as `AutoTonality`. Whether that key, `AutoTone`, or
+`AutoSettings` invokes today's Auto is unconfirmed. `photo:applyDevelopSettings` can resolve
+Auto synchronously with `optFlattenAutoNow=true` and also needs the correct settings key.
+[LrApplication](https://lrc.mcor.dev/modules/LrApplication.html),
+[LrDevelopPreset](https://lrc.mcor.dev/modules/LrDevelopPreset.html), [LrPhoto](https://lrc.mcor.dev/modules/LrPhoto.html)
 
 ## People keywords
 
@@ -130,9 +199,9 @@ lua5.1 lightroom-plugin/tests/test_cullcore.lua   # the rules
 lua5.1 lightroom-plugin/tests/test_sync.lua       # the menu sync and the launch offer, on a fake SDK
 ```
 
-[`TESTING.md`](TESTING.md) has the 2.4 scratch-catalog checklist for Lightroom and Passport
-on the Mac. `review/tests/test_round_trip.py` exercises the server-to-plug-in round trip on
-the fake SDK.
+[`TESTING.md`](TESTING.md) has the Mac checklists for Lightroom and Passport.
+`review/tests/test_lr_auto.py` and `review/tests/test_round_trip.py` exercise the server-to-plug-in
+round trips on the fake SDK.
 
 ## AI Semantic Search
 
