@@ -109,10 +109,11 @@ The summary counts photos that still need an AI sentence, and the file moves to 
 after a completed sync. An AI sentence already waiting in `pending.tsv` or `pending-waiting.tsv`
 can also repair a caption and takes precedence over the one-off file.
 
-**The 235 photos the 1 Dec sync skipped.** 2.3 took their junk for your edit and replaced the
-tab marker with `[yours]`, so the rule above can't see them. Flag their rows with a fourth field,
-`yours-1dec`: the photos that are `caption_left` in `applied/20261201-184254-receipt.tsv`, were in
-the bad 29 Nov input, and aren't listed in its receipt. A flagged photo is repaired only while
+**Photos a later 2.3 sync skipped.** Two syncs after the bad run (29 Nov 17:25, 287 photos, and
+1 Dec 18:42, 235 photos) took the junk for your edit and replaced the tab marker with `[yours]`,
+so the rule above can't see them. Both are repaired with the same flag. Flag their rows with a fourth field,
+`yours-1dec`: the photos that are `caption_left` in `applied/20261129-172559-receipt.tsv` or
+`applied/20261201-184254-receipt.tsv`, were in the bad 29 Nov input, and aren't listed in its receipt. A flagged photo is repaired only while
 its caption is still just the leftover junk (`you`, `phone`, `you you`, or empty), so anything you
 wrote stays.
 
