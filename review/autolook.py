@@ -1,8 +1,10 @@
 """Scene-based tone and color for linear, camera-white-balanced RAW RGB."""
 
 from dataclasses import dataclass
+from functools import lru_cache
 
 import numpy as np
+from PIL import Image, ImageFilter
 
 
 @dataclass(frozen=True)
@@ -12,6 +14,19 @@ class AutoSettings:
     shadow_lift: float = 0.481
     contrast: float = 0.111
     color_boost: float = 0.354
+
+
+ColorCoefficients = tuple[tuple[float, float], ...]
+
+# Red and blue corrections per unit of chroma; green balances their luminance.
+# Red, yellow, green, cyan, blue, magenta in darker tones, then in brighter tones.
+AUTO_V3_COLOR: ColorCoefficients = (
+    (0.0440, 0.0198), (0.0311, 0.0662), (0.0406, 0.0565),
+    (-0.0953, 0.1723), (-0.3265, 0.0588), (-0.0403, -0.0586),
+    (-0.0082, -0.0218), (0.0272, 0.1010), (0.0129, 0.0081),
+    (0.0228, -0.0068), (0.0599, -0.2457), (-0.0170, -0.0068),
+)
+_COLOR_GRID_SIZE = 33
 
 
 def _srgb(linear: np.ndarray) -> np.ndarray:
@@ -65,8 +80,10 @@ def auto_look(rgb: np.ndarray, settings: AutoSettings = AutoSettings()) -> np.nd
     sample = _luma(_SRGB[rgb[::step, ::step].transpose(2, 0, 1)])
     curve = _tone_curve(sample, settings)
     out = np.empty(rgb.shape, dtype=np.uint8)
-    for start in range(0, rgb.shape[0], 128):
-        rows = slice(start, start + 128)
+    # Keep the working planes in CPU cache even for wide RAWs.
+    tile_rows = 16
+    for start in range(0, rgb.shape[0], tile_rows):
+        rows = slice(start, start + tile_rows)
         tile = _SRGB[np.ascontiguousarray(rgb[rows].transpose(2, 0, 1))]
         luma = _luma(tile)
         tone = curve[np.uint16(np.clip(luma, 0, 1) * 65535)]
@@ -87,3 +104,42 @@ def auto_look(rgb: np.ndarray, settings: AutoSettings = AutoSettings()) -> np.nd
         tile *= 255
         out[rows] = np.rint(tile, out=tile).transpose(1, 2, 0)
     return out
+
+
+def color_features(rgb: np.ndarray) -> np.ndarray:
+    """Weight each hue anchor by its share of sRGB chroma and by brightness."""
+    channels = np.moveaxis(rgb, -1, 0)
+    r, g, b = channels
+    anchors = np.stack((
+        r - np.maximum(g, b), np.minimum(r, g) - b,
+        g - np.maximum(r, b), np.minimum(g, b) - r,
+        b - np.maximum(r, g), np.minimum(b, r) - g,
+    ), axis=-1)
+    np.maximum(anchors, 0, out=anchors)
+    chroma = anchors.sum(axis=-1)
+    # A grey interpolates only between identity entries in the colour cube.
+    anchors *= np.clip(chroma * (_COLOR_GRID_SIZE - 1) - 1, 0, 1)[..., None]
+    bright = np.clip((_luma(channels) - 0.2) / 0.6, 0, 1)[..., None]
+    return np.concatenate((anchors * (1 - bright), anchors * bright), axis=-1)
+
+
+@lru_cache(maxsize=1)
+def _color_lut(coefficients: ColorCoefficients) -> ImageFilter.Color3DLUT:
+    axis = np.linspace(0, 1, _COLOR_GRID_SIZE, dtype=np.float32)
+    b, g, r = np.meshgrid(axis, axis, axis, indexing="ij")
+    rgb = np.stack((r, g, b), axis=-1)
+    red, blue = np.moveaxis(color_features(rgb) @ np.asarray(coefficients, dtype=np.float32), -1, 0)
+    green = -(0.2126 * red + 0.0722 * blue) / 0.7152
+    corrected = rgb + np.stack((red, green, blue), axis=-1)
+
+    # Reduce chroma just enough to fit sRGB without clipping individual channels.
+    luma = _luma(np.moveaxis(rgb, -1, 0))
+    scale = np.minimum((1 - luma) / np.maximum(corrected.max(axis=-1) - luma, 1e-6),
+                       luma / np.maximum(luma - corrected.min(axis=-1), 1e-6))
+    corrected += (np.minimum(scale, 1) - 1)[..., None] * (corrected - luma[..., None])
+    return ImageFilter.Color3DLUT(_COLOR_GRID_SIZE, corrected.reshape(-1, 3))
+
+
+def apply_auto_color(image: Image.Image, coefficients: ColorCoefficients = AUTO_V3_COLOR) -> Image.Image:
+    """Apply v3 colour to an RGB image already rendered with the v2 tone and colour boost."""
+    return image.filter(_color_lut(coefficients))

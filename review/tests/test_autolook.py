@@ -1,8 +1,9 @@
 import unittest
 
 import numpy as np
+from PIL import Image
 
-from review.autolook import auto_look
+from review.autolook import apply_auto_color, auto_look
 
 
 def linear_rgb(srgb):
@@ -40,6 +41,11 @@ class AutoLookTests(unittest.TestCase):
         np.testing.assert_array_equal(toned[..., 1], toned[..., 2])
         self.assertTrue(np.all(np.diff(toned[0, :, 0].astype(np.int16)) >= 0))
 
+    def test_v3_preserves_every_srgb_gray(self):
+        gray = np.repeat(np.arange(256, dtype=np.uint8)[None, :, None], 3, axis=-1)
+        corrected = np.asarray(apply_auto_color(Image.fromarray(gray)))
+        np.testing.assert_array_equal(corrected, gray)
+
     def test_output_is_repeatable_in_range_and_keeps_input(self):
         rgb = np.random.default_rng(222).integers(0, 65536, (137, 320, 3), dtype=np.uint16)
         original = rgb.copy()
@@ -49,6 +55,18 @@ class AutoLookTests(unittest.TestCase):
         self.assertTrue(0 <= toned.min() <= toned.max() <= 255)
         np.testing.assert_array_equal(toned, auto_look(rgb))
         np.testing.assert_array_equal(rgb, original)
+
+    def test_v3_changes_color_and_is_repeatable_in_range(self):
+        rgb = np.random.default_rng(223).integers(0, 65536, (137, 320, 3), dtype=np.uint16)
+        toned = auto_look(rgb)
+        image = Image.fromarray(toned)
+        corrected = np.asarray(apply_auto_color(image))
+        self.assertEqual(corrected.dtype, np.uint8)
+        self.assertEqual(corrected.shape, rgb.shape)
+        self.assertTrue(0 <= corrected.min() <= corrected.max() <= 255)
+        self.assertTrue(np.any(corrected != toned))
+        np.testing.assert_array_equal(corrected, np.asarray(apply_auto_color(image)))
+        np.testing.assert_array_equal(np.asarray(image), toned)
 
     def test_chroma_keeps_its_direction(self):
         ramp = np.linspace(0.2, 0.65, 256)
