@@ -3,6 +3,7 @@ that records its calls and acts like photo_cull.py, and a stub msmtp on PATH. No
 the live checkout, the NAS or Ollama, and no email leaves the machine. Run from the repo root:
     ./venv/bin/python -m unittest discover -s review/tests -t .
 """
+import json
 import os
 import re
 import sqlite3
@@ -12,11 +13,14 @@ import sys
 import tempfile
 import time
 import unittest
+from datetime import datetime
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 import photo_cull as pc  # noqa: E402
+from ops import ingest_status  # noqa: E402
 
 SCRIPT = ROOT / "ops" / "watch_ingest.sh"
 
@@ -25,9 +29,18 @@ SCRIPT = ROOT / "ops" / "watch_ingest.sh"
 # folder-state.tsv (folder, files_on_disk, db_rows, pending, retryable, unreadable; a folder not
 # listed is clean); exit codes come from rc.<command> or, for run, rc.run.<folder name>.
 STUB_PY = r"""#!/usr/bin/env bash
+if [[ "$1" == */ingest_status.py ]]; then
+    if [ "${CAPTURE_STATUS:-0}" = 1 ] && [ "$3" = running ] && [ "$6" = tagging ] && [ -f "$2" ]; then
+        cat "$2" >> "$STUB_DIR/between-folders.jsonl"
+    fi
+    exec "$TEST_PY" "$@"
+fi
 echo "$*" >> "$STUB_DIR/calls.log"
 [ "$1" = photo_cull.py ] && shift
 cmd=$(basename "$1" .py); shift
+if [ "${CAPTURE_STATUS:-0}" = 1 ] && [ "$cmd" != folder-state ]; then
+    cat "$(dirname -- "$DB")/ingest-status.json" >> "$STUB_DIR/steps.jsonl"
+fi
 case "$cmd" in
   folder-state)
     retry_only=0; folders=()
@@ -92,6 +105,7 @@ class WatcherCase(unittest.TestCase):
         self.markers = self.root / "markers"
         self.log = self.root / "watch.log"
         self.db = self.root / "t.db"
+        self.status = self.db.with_name("ingest-status.json")
         self.stub = self.root / "stub"
         self.bin = self.root / "bin"
         for d in (self.lib, self.stub, self.bin):
@@ -184,6 +198,7 @@ class WatcherCase(unittest.TestCase):
             "MARKERS": str(self.markers),
             "LOG": str(self.log),
             "PY": str(self.py),
+            "TEST_PY": sys.executable,
             "CHECK_MOUNT": "0",
             "NOTIFY_EMAIL": "nobody@example.invalid",
         }
@@ -226,6 +241,103 @@ class WatcherCase(unittest.TestCase):
     def log_lines(self, prefix):
         return [re.sub(r"^\[[^\]]+\] ", "", ln) for ln in self.log_text().splitlines()
                 if re.sub(r"^\[[^\]]+\] ", "", ln).startswith(prefix)]
+
+
+class IngestStatus(WatcherCase):
+    def read_status(self):
+        return json.loads(self.status.read_text())
+
+    def test_every_step_publishes_running_status_and_the_last_finish_survives_idle_polls(self):
+        d = self.folder('2026-11-30 "shoot"', n=4)
+        self.assertEqual(self.poll(CAPTURE_STATUS=1).returncode, 0)
+        steps = [json.loads(line) for line in (self.stub / "steps.jsonl").read_text().splitlines()]
+        self.assertEqual([s["step"] for s in steps], ["tagging", "embeddings", "picture embeddings", "faces",
+                                                     "face groups", "places", "shot info", "day summary",
+                                                     "previews", "export"])
+        self.assertEqual([s["step_number"] for s in steps], list(range(1, 11)))
+        for s in steps:
+            self.assertEqual((s["state"], s["folder"], s["step_total"]), ("running", d.name, 10))
+            self.assertEqual(s["started_at"], steps[0]["started_at"])
+            self.assertGreaterEqual(datetime.fromisoformat(s["updated_at"]), datetime.fromisoformat(s["started_at"]))
+            self.assertIsNone(s["last"])
+        finished = self.read_status()
+        self.assertEqual(finished["state"], "idle")
+        self.assertIsNone(finished["step"])
+        last = finished["last"]
+        self.assertEqual((last["folder"], last["photo_count"]), (d.name, 4))
+        self.assertGreaterEqual(datetime.fromisoformat(last["finished_at"]), datetime.fromisoformat(steps[-1]["updated_at"]))
+        self.poll()
+        self.assertEqual(self.read_status()["last"], last)
+        self.assertEqual(list(self.root.glob("ingest-status.json*")), [self.status])
+
+    def test_a_copy_has_a_waiting_status_after_the_ready_folder_finishes(self):
+        ready = self.folder("2026-11-29")
+        busy = self.folder("2026-11-30", dir_age=30)
+        self.poll()
+        waiting = self.read_status()
+        self.assertEqual((waiting["state"], waiting["folder"]), ("waiting_copy", busy.name))
+        self.assertIsNone(waiting["started_at"])
+        self.assertEqual(waiting["last"]["folder"], ready.name)
+        self.assertEqual(self.runs(), [ready.name])
+        self.touch_dir(busy, 1800)
+        self.poll()
+        status = self.read_status()
+        self.assertEqual((status["state"], status["last"]["folder"]), ("idle", busy.name))
+
+    def test_next_folder_keeps_running_status_and_inherits_the_previous_finish(self):
+        first = self.folder("2026-11-29")
+        second = self.folder("2026-11-30")
+        self.poll(CAPTURE_STATUS=1)
+        between = json.loads((self.stub / "between-folders.jsonl").read_text())
+        self.assertEqual((between["state"], between["last"]["folder"]), ("running", first.name))
+        steps = [json.loads(line) for line in (self.stub / "steps.jsonl").read_text().splitlines()]
+        self.assertEqual((steps[10]["folder"], steps[10]["last"]), (second.name, between["last"]))
+        self.assertEqual(self.read_status()["last"]["folder"], second.name)
+
+    def test_export_failure_keeps_the_previous_finish_and_clears_running(self):
+        self.folder("2026-11-29")
+        self.poll()
+        last = self.read_status()["last"]
+        self.folder("2026-11-30")
+        (self.stub / "rc.export").write_text("1")
+        self.poll()
+        self.assertEqual(self.read_status()["state"], "idle")
+        self.assertEqual(self.read_status()["last"], last)
+
+    def test_dry_run_leaves_status_untouched(self):
+        self.folder("2026-11-30")
+        self.poll(DRY_RUN=1)
+        self.assertFalse(self.status.exists())
+        self.poll()
+        saved = self.status.read_bytes()
+        self.poll(DRY_RUN=1)
+        self.assertEqual(self.status.read_bytes(), saved)
+
+    def test_a_running_step_refreshes_its_timestamp_and_photo_counts(self):
+        self.log.write_bytes(b"[1/2] old step\n")
+        command = r"""
+import json, sys, time
+from pathlib import Path
+
+log, status = map(Path, sys.argv[1:])
+with log.open('ab') as file:
+    file.write(b'[120/400] checked\n')
+for _ in range(300):
+    saved = json.loads(status.read_text())
+    if saved.get('done') == 120 and saved['updated_at'] != saved['started_at']:
+        sys.exit(0)
+    time.sleep(0.01)
+sys.exit(1)
+"""
+        status = dict(state="running", step="faces", started_at="2026-11-30T00:00:00+00:00")
+        with patch.object(ingest_status, "UPDATE_EVERY", 0.02), patch.object(
+                ingest_status, "now", side_effect=[status["started_at"]] + ["2026-11-30T00:00:10+00:00"] * 200):
+            rc = ingest_status.run_step(self.status, status, self.log,
+                                        [sys.executable, "-c", command, str(self.log), str(self.status)])
+        self.assertEqual(rc, 0)
+        saved = self.read_status()
+        self.assertEqual((saved["done"], saved["total"]), (120, 400))
+        self.assertEqual(saved["updated_at"], "2026-11-30T00:00:10+00:00")
 
 
 class NewAndBusyFolders(WatcherCase):

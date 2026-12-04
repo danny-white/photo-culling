@@ -6,11 +6,11 @@ public enum RawChoice: Sendable, Hashable {
     case raw
 }
 
-/// One file to download and put in Photos.
+/// One file to download for Save or Share.
 public struct SaveItem: Sendable, Hashable, Identifiable {
     public let photoID: Int
     public let url: URL
-    /// The name to save under (`Photo.saveFilename`).
+    /// The name to give the downloaded file.
     public let filename: String
     public let kind: SaveKind
     /// The size to expect, known only for a RAW original; nil otherwise.
@@ -47,12 +47,29 @@ public enum SavePlan {
                 expectedBytes: kind == .raw ? photo.bytes : nil)
         }
     }
+
+    static func shareItems(
+        for photos: [Photo], removeLocation: Bool, client: CullingBayClient
+    ) -> [SaveItem] {
+        var usedNames: Set<String> = []
+        return photos.map { photo in
+            let jpeg = photo.jpegFilename
+            var name = jpeg
+            var suffix = 2
+            while !usedNames.insert(name.lowercased()).inserted {
+                name = "\(jpeg.dropLast(4))-\(suffix).jpg"
+                suffix += 1
+            }
+            return SaveItem(photoID: photo.id, url: client.shareURL(id: photo.id, removeLocation: removeLocation),
+                            filename: name, kind: .picture)
+        }
+    }
 }
 
 /// How far a save is, for the save loop to update and a view to show.
 public struct SaveProgress: Sendable, Hashable {
     public let total: Int
-    /// Photos saved so far.
+    /// Photos saved or prepared for sharing.
     public private(set) var done = 0
     /// Photo ids that could not be saved.
     public private(set) var failed: [Int] = []

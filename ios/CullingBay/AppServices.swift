@@ -30,6 +30,7 @@ final class AppServices {
     private(set) var practice: PracticeModel
     /// The People tab's list. Nothing of it is kept on the phone: People needs the PC.
     private(set) var people: PeopleHomeModel
+    private(set) var importStatus: ImportStatusModel
     /// Days kept on the phone, so they open with no connection (Settings > Offline).
     private(set) var offline: OfflineManager
     /// Every full-resolution crop of the focus check goes through this, a couple at a time, so
@@ -55,6 +56,7 @@ final class AppServices {
         self.cullDays = connection.cullDays
         self.practice = connection.practice
         self.people = connection.people
+        self.importStatus = connection.importStatus
         self.offline = connection.offline
         wireLink()
     }
@@ -119,6 +121,7 @@ final class AppServices {
         cullDays = connection.cullDays
         practice = connection.practice
         people = connection.people
+        importStatus = connection.importStatus
         offline = connection.offline
         wireLink()
         // This server may still have taps waiting from an earlier visit.
@@ -158,6 +161,7 @@ final class AppServices {
         let cullDays: CullDaysModel
         let practice: PracticeModel
         let people: PeopleHomeModel
+        let importStatus: ImportStatusModel
         let offline: OfflineManager
     }
 
@@ -202,6 +206,7 @@ final class AppServices {
             practice: PracticeModel(
                 client: client, store: FilePracticeDraftStore(directory: practiceStoreDirectory(for: url))),
             people: PeopleHomeModel(client: client),
+            importStatus: ImportStatusModel(client: client, link: link),
             offline: offline)
     }
 

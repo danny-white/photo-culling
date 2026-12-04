@@ -320,7 +320,7 @@ struct PracticeDetailView: View {
                 Text(PracticeFormat.saveTitle(challenge.photo)).frame(maxWidth: .infinity)
             }
             .buttonStyle(.borderedProminent)
-            Button { start(.share, for: challenge) } label: {
+            Button { start(.shareOriginal, for: challenge) } label: {
                 Text(PracticeFormat.shareTitle(challenge.photo)).frame(maxWidth: .infinity)
             }
             .buttonStyle(.bordered)

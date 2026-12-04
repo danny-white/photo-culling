@@ -66,6 +66,8 @@ FULL_SCAN_EVERY=$((24 * 3600))   # seconds between passes that take every folder
 HEARTBEAT_EVERY=3600             # seconds between "poll:" lines on a poll that processed nothing
 SECONDS=0
 
+STATUS_HELPER=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/ingest_status.py
+STATUS=$(dirname -- "$DB")/ingest-status.json
 [ "$DRY_RUN" = 1 ] || mkdir -p "$MARKERS"
 cd "$PROJ" || exit 1
 log() {
@@ -73,6 +75,20 @@ log() {
     line="[$(date -Is)] $*"
     echo "$line" >> "$LOG"
     if [ "$DRY_RUN" = 1 ]; then echo "$line"; fi
+}
+
+write_resting_status() {
+    local state=idle
+    [ -z "$waiting_folder" ] || state=waiting_copy
+    "$PY" "$STATUS_HELPER" "$STATUS" "$state" "$waiting_folder" >> "$LOG" 2>&1
+}
+
+run_step() {
+    local step=$1
+    shift
+    step_number=$((step_number + 1))
+    "$PY" "$STATUS_HELPER" "$STATUS" running "$name" "$started_at" "$step" "$step_number" 10 \
+        "$LOG" "$@" >> "$LOG" 2>&1
 }
 
 # $INBOX is a mount from /etc/fstab (nofail,_netdev, so a reboot never waits on it), but it can
@@ -162,6 +178,7 @@ fi
 n_folders=${#folders[@]}
 n_changed=0       # folders that differ from their marker, or have no usable one
 n_processed=0     # folders `run` was started for
+waiting_folder=""
 for folder in "${folders[@]}"; do
     marker="$MARKERS/$(basename "$folder").done"
     stored=""
@@ -185,6 +202,7 @@ for folder in "${folders[@]}"; do
     # Busy: copied into, or any file written, within the last STABLE_MINUTES (avoids culling a
     # shoot mid-copy). Skipped this poll; the next one sees it again.
     if [ $((now - dirm)) -lt "$window" ] || [ $((now - anynewest)) -lt "$window" ]; then
+        waiting_folder=${waiting_folder:-${folder##*/}}
         continue
     fi
     cur="v2 $dirm $newest $count $bytes"
@@ -302,9 +320,13 @@ settle() {
     batch_retry=$((batch_retry + st_pending + st_retry))
     batch_unreadable=$((batch_unreadable + st_unreadable))
     if [ "$st_pending" -eq 0 ] && [ "$st_retry" -eq 0 ]; then
-        printf '%s\n' "$cur" > "$marker"
+        if ! printf '%s\n' "$cur" > "$marker"; then
+            log "could not write the finished marker for $folder"
+            return
+        fi
         rm -f "$MARKERS/$name.visited"
         done_folders+=("$name")
+        "$PY" "$STATUS_HELPER" "$STATUS" finished "$name" "$count" >> "$LOG" 2>&1
         log "done: $folder -> $tsv"
     else
         printf '%s\n' "$cur" > "$MARKERS/$name.visited"
@@ -331,6 +353,7 @@ for folder in "${todo[@]}"; do
     sig=$(folder_signature "$folder") || continue
     read -r dirm newest count anynewest bytes <<< "$sig"
     if [ $((now - dirm)) -lt "$window" ] || [ $((now - anynewest)) -lt "$window" ]; then
+        waiting_folder=${waiting_folder:-$name}
         continue
     fi
     cur="v2 $dirm $newest $count $bytes"
@@ -343,7 +366,9 @@ for folder in "${todo[@]}"; do
         retry_visit=1
         ok_pre=$((st_rows - st_pending - st_retry - st_unreadable))
     fi
-    "$PY" photo_cull.py run "$folder" --db "$DB" --retry-failed >> "$LOG" 2>&1
+    started_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    step_number=0
+    run_step tagging "$PY" photo_cull.py run "$folder" --db "$DB" --retry-failed
     rc=$?
     if [ "$rc" -eq 3 ]; then
         # Ollama isn't answering (see photo_cull.py EXIT_OLLAMA_DOWN). Nothing was lost and every
@@ -364,52 +389,52 @@ for folder in "${todo[@]}"; do
 
     # Best-effort semantic-search indexing. Not fatal -- the shoot still exports/marks done even
     # if this fails (e.g. the embedding model isn't loaded); a later `embed` backfill catches it.
-    if ! "$PY" photo_cull.py embed --db "$DB" --folder "$folder" >> "$LOG" 2>&1; then
+    if ! run_step embeddings "$PY" photo_cull.py embed --db "$DB" --folder "$folder"; then
         log "embed FAILED for $folder (non-fatal, continuing)"
     fi
 
     # Best-effort picture embeddings (CLIP, CPU), for Culling Bay's More like this and searches
     # by what is in a picture. Not fatal; `embed-images` with no --folder backfills.
-    if ! "$PY" photo_cull.py embed-images --db "$DB" --folder "$folder" >> "$LOG" 2>&1; then
+    if ! run_step 'picture embeddings' "$PY" photo_cull.py embed-images --db "$DB" --folder "$folder"; then
         log "embed-images FAILED for $folder (non-fatal, continuing)"
     fi
 
     # Best-effort face finding (SCRFD + ArcFace, CPU), so a later phase can group faces into people.
     # Not fatal; `faces` with no --folder backfills.
-    if ! "$PY" photo_cull.py faces --db "$DB" --folder "$folder" >> "$LOG" 2>&1; then
+    if ! run_step faces "$PY" photo_cull.py faces --db "$DB" --folder "$folder"; then
         log "faces FAILED for $folder (non-fatal, continuing)"
     fi
 
     # Best-effort grouping of faces into people-to-be. It looks at the whole library, not this folder
     # (a new shoot can join an old group), and does nothing when no face was added. Not fatal.
-    if ! "$PY" photo_cull.py faces-group --db "$DB" >> "$LOG" 2>&1; then
+    if ! run_step 'face groups' "$PY" photo_cull.py faces-group --db "$DB"; then
         log "faces-group FAILED for $folder (non-fatal, continuing)"
     fi
 
     # Best-effort GPS + nearest town, for Culling Bay Mobile's places. Not fatal either.
-    if ! "$PY" photo_cull.py geotag --db "$DB" --folder "$folder" >> "$LOG" 2>&1; then
+    if ! run_step places "$PY" photo_cull.py geotag --db "$DB" --folder "$folder"; then
         log "geotag FAILED for $folder (non-fatal, continuing)"
     fi
 
     # Best-effort drive mode, sequence and AF point from the camera's tags, for Culling Bay's
     # exact bursts and brackets and its focus check. Not fatal either.
-    if ! "$PY" photo_cull.py shotinfo --db "$DB" --folder "$folder" >> "$LOG" 2>&1; then
+    if ! run_step 'shot info' "$PY" photo_cull.py shotinfo --db "$DB" --folder "$folder"; then
         log "shotinfo FAILED for $folder (non-fatal, continuing)"
     fi
 
     # Best-effort two-line day summary from the annotations (local text model). Not fatal.
-    if ! "$PY" photo_cull.py daysum --db "$DB" --folder "$folder" >> "$LOG" 2>&1; then
+    if ! run_step 'day summary' "$PY" photo_cull.py daysum --db "$DB" --folder "$folder"; then
         log "daysum FAILED for $folder (non-fatal, continuing)"
     fi
 
     # Best-effort phone previews (320 px thumbnail, 1616 px view) into review/cache on this PC, so
     # the phone's grids never wait on the NAS. Not fatal; review/previews.py with no --folder backfills.
-    if ! "$PY" review/previews.py --db "$DB" --folder "$folder" --workers 4 >> "$LOG" 2>&1; then
+    if ! run_step previews "$PY" review/previews.py --db "$DB" --folder "$folder" --workers 4; then
         log "previews FAILED for $folder (non-fatal, continuing)"
     fi
 
-    if ! "$PY" photo_cull.py export --plugin-data "$tsv" --plugin-data-append --folder "$folder" \
-            --db "$DB" --csv "$PROJ/trial_out/report.csv" >> "$LOG" 2>&1; then
+    if ! run_step export "$PY" photo_cull.py export --plugin-data "$tsv" --plugin-data-append --folder "$folder" \
+            --db "$DB" --csv "$PROJ/trial_out/report.csv"; then
         log "export FAILED for $folder -- leaving unmarked, will retry next poll"
         continue
     fi
@@ -420,6 +445,8 @@ for folder in "${todo[@]}"; do
         log "retry pending for $folder: could not read the folder's state; will look again next poll"
     fi
 done
+
+[ "$DRY_RUN" = 1 ] || write_resting_status
 
 # Batch-complete email: one per poll that finished at least one folder and left nothing pending
 # in the DB (a poll that stopped early, with Ollama down, leaves rows pending and stays silent; the

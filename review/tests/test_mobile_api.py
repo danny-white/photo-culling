@@ -5,7 +5,9 @@ annotations.db, cache and state dir. Skipped when trial.db is missing. Run from 
 import io
 import json
 import os
+import shutil
 import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
@@ -14,6 +16,7 @@ import time
 import unittest
 import uuid
 from contextlib import closing
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -1390,6 +1393,78 @@ class DecodeAhead(unittest.TestCase):
         self.assertEqual((len(self.calls), len(self.regions)), (1, 2))
 
 
+class ImportStatusContract(unittest.TestCase):
+    idle = dict(state="idle", folder=None, step=None, step_number=None, step_total=None,
+                done=None, total=None, started_at=None, updated_at=None, last=None)
+    last = dict(folder="2026-11-26", finished_at="2026-11-30T03:19:00+00:00", photo_count=400)
+    now = datetime(2026, 11, 30, 23, 30, tzinfo=timezone.utc)
+
+    def setUp(self):
+        from flask import Flask
+        import mobile
+        import photo_cull as pc
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.path = root / "ingest-status.json"
+        app = Flask(__name__)
+        app.register_blueprint(mobile.make_blueprint(
+            db_ro=None, anno=None, pc=pc, cache_dir=root, static_dir=root,
+            state_dir=root / "mobile", inbox=root / "inbox", check_mount=False))
+        self.client = app.test_client()
+        clock = self.enterContext(patch("mobile.datetime", wraps=datetime))
+        clock.now.return_value = self.now
+        self.clock = clock
+
+    def get(self, **kwargs):
+        return self.client.get("/m/api/ingest-status", **kwargs)
+
+    def save_running(self):
+        status = dict(self.idle, state="running", folder="2026-11-30", step="faces",
+                      step_number=4, step_total=10, done=120, total=400, last=self.last,
+                      started_at=(self.now - timedelta(minutes=5)).isoformat(), updated_at=self.now.isoformat())
+        self.path.write_text(json.dumps(status))
+        return status
+
+    def test_contract_ingest_status_running(self):
+        status = self.save_running()
+        response = self.get()
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json(), status)
+        self.assertEqual(response.headers["Cache-Control"], "no-cache")
+        self.assertEqual(self.get(headers={"If-None-Match": response.headers["ETag"]}).status_code, 304)
+
+    def test_contract_ingest_status_stalled_invalidates_the_running_etag(self):
+        status = self.save_running()
+        running = self.get()
+        self.clock.now.return_value = self.now + timedelta(minutes=21)
+        response = self.get(headers={"If-None-Match": running.headers["ETag"]})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json(), dict(status, state="stalled"))
+        self.assertNotEqual(response.headers["ETag"], running.headers["ETag"])
+
+    def test_contract_ingest_status_idle(self):
+        status = dict(self.idle, last=self.last, updated_at=self.now.isoformat())
+        self.path.write_text(json.dumps(status))
+        self.assertEqual(self.get().get_json(), status)
+
+    def test_contract_ingest_status_waiting_copy(self):
+        status = dict(self.idle, state="waiting_copy", folder="2026-11-30", last=self.last,
+                      updated_at=(self.now - timedelta(hours=1)).isoformat())
+        self.path.write_text(json.dumps(status))
+        self.assertEqual(self.get().get_json(), status)
+
+    def test_contract_ingest_status_missing(self):
+        response = self.get()
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json(), self.idle)
+
+    def test_contract_ingest_status_unreadable(self):
+        self.path.write_text("{")
+        self.assertEqual(self.get().get_json(), self.idle)
+
+
 class HealthFixture(unittest.TestCase):
     """A blueprint over a small temp DB, a temp ingest log and a temp known-unreadable list, so the
     real snapshot's counts don't matter."""
@@ -2043,6 +2118,160 @@ class PressPanos(unittest.TestCase):
         day = next(d for d in self.client.get("/m/api/days").get_json()["days"] if d["day"] == self.DAY)
         body = self.client.get(f"/m/api/day/{self.DAY}").get_json()
         self.assertEqual(day["stacks"], len(body["stacks"]))
+
+
+@unittest.skipUnless(shutil.which("exiftool"), "needs ExifTool")
+class ExportContract(unittest.TestCase):
+    TAKEN = "2026:09:29 15:35:35"
+
+    def setUp(self):
+        from flask import Flask
+        from PIL import Image
+        import mobile
+        import photo_cull as pc
+
+        self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        db = self.tmp / "images.db"
+        self.raw = self.tmp / "camera.arw"
+        Image.new("RGB", (80, 60)).save(self.raw, format="TIFF")
+        self.jpeg = self.tagged_photo("camera.jpg", "JPEG")
+        self.heic = self.tagged_photo("phone.heic", "HEIF")
+        # A HEIC can carry ISO 6709 coordinates in the QuickTime container as well as in EXIF.
+        def box(name, payload):
+            return struct.pack(">I4s", len(payload) + 8, name) + payload
+
+        coordinates = b"+47.1234-122.1234/"
+        user_data = box(b"\xa9xyz", struct.pack(">HH", len(coordinates), 0) + coordinates)
+        with self.heic.open("ab") as file:
+            file.write(box(b"moov", box(b"mvhd", bytes(100)) + box(b"udta", user_data)))
+
+        ts = datetime.strptime(self.TAKEN, "%Y:%m:%d %H:%M:%S").timestamp()
+        with closing(sqlite3.connect(db)) as con, con:
+            con.execute("CREATE TABLE images (path, filename, capture_ts, gps_lat, gps_lon)")
+            con.executemany("INSERT INTO images VALUES (?, ?, ?, ?, ?)", [
+                (str(path), path.name, ts, 47.1234, -122.1234)
+                for path in (self.raw, self.jpeg, self.heic)
+            ])
+
+        def db_ro():
+            con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+            con.row_factory = sqlite3.Row
+            return con
+
+        def raw_decode(path):
+            self.assertEqual(path, self.raw)
+            return Image.new("RGB", (3200, 120))
+
+        app = Flask(__name__)
+        app.register_blueprint(mobile.make_blueprint(
+            db_ro=db_ro, anno=lambda: anno_connection(self.tmp / "annotations.db"), pc=pc,
+            cache_dir=self.tmp, static_dir=self.tmp, state_dir=self.tmp / "state",
+            inbox=self.tmp / "inbox", check_mount=False, raw_decoder=raw_decode))
+        self.client = app.test_client()
+
+    def tagged_photo(self, name, format):
+        from PIL import Image
+
+        path = self.tmp / name
+        Image.new("RGB", (80, 60), "red").save(path, format=format)
+        tags = [
+            f"-EXIF:DateTimeOriginal={self.TAKEN}", "-EXIF:OffsetTimeOriginal=-07:00",
+            "-EXIF:SubSecTimeOriginal=25", "-EXIF:Orientation#=6",
+            "-EXIF:GPSLatitude=47.1234", "-EXIF:GPSLatitudeRef=N",
+            "-EXIF:GPSLongitude=122.1234", "-EXIF:GPSLongitudeRef=W",
+            "-EXIF:GPSAltitude=54", "-XMP-exif:GPSDestLatitude=20",
+            "-XMP-iptcExt:LocationShownCity=FixtureCity",
+            "-XMP-photoshop:City=FixtureCity",
+        ]
+        if format == "JPEG":
+            tags += ["-IPTC:Sub-location=FixturePlace", "-IPTC:Country-PrimaryLocationName=FixtureCountry",
+                     "-Comment=FixturePlace"]
+        subprocess.run(["exiftool", "-overwrite_original", *tags, str(path)],
+                       check=True, capture_output=True)
+        return path
+
+    def read_tags(self, file):
+        out = subprocess.check_output(["exiftool", "-j", "-G1:2:4", "-a", "-s", "-ee3", str(file)])
+        return json.loads(out)[0]
+
+    def assert_clean(self, response, kind, filename, *, attachment=False):
+        from PIL import Image
+
+        self.assertEqual(response.status_code, 200, response.get_json(silent=True))
+        self.assertEqual(response.mimetype, kind)
+        self.assertEqual(response.headers["X-Culling-Bay-Location"], "removed")
+        self.assertEqual(response.headers["Cache-Control"], "no-store")
+        self.assertTrue(response.headers["Content-Disposition"].startswith(
+            "attachment;" if attachment else "inline;"))
+        self.assertIn(filename, response.headers["Content-Disposition"])
+        self.assertEqual(response.content_length, len(response.data))
+        output = self.tmp / ("export-" + filename)
+        output.write_bytes(response.data)
+        tags = self.read_tags(output)
+        locations = [tag for tag in tags if ":Location:" in tag or
+                     any(word in tag.lower() for word in ("gps", "latitude", "longitude", "location", "city"))]
+        self.assertEqual(locations, [])
+        self.assertIn(self.TAKEN, [value for key, value in tags.items() if key.endswith(":DateTimeOriginal")])
+        self.assertNotIn(b"Fixture", response.data)
+        self.assertNotIn(b"+47.1234-122.1234/", response.data)
+        with Image.open(output) as image:
+            image.load()
+            return image.size, {key.rsplit(":", 1)[-1]: value for key, value in tags.items()}
+
+    def test_contract_export_without_location_rendered_raw(self):
+        for query in ("gps=0", "s=large&gps=0&dl=1"):
+            with self.subTest(query=query), self.client.get(f"/m/api/export/1?{query}") as response:
+                size, _ = self.assert_clean(response, "image/jpeg", "camera.jpg", attachment="dl=" in query)
+                self.assertEqual(max(size), 3000 if "s=large" in query else 3200)
+        with self.client.get("/m/api/export/1?s=large") as response:
+            self.assertEqual(response.status_code, 200)
+            self.assertNotIn("X-Culling-Bay-Location", response.headers)
+            output = self.tmp / "unstripped.jpg"
+            output.write_bytes(response.data)
+            self.assertTrue(any(tag.endswith(":GPSLongitude") for tag in self.read_tags(output)))
+
+    def test_contract_export_without_location_original_jpeg_and_heic(self):
+        for photo_id, source, kind in ((2, self.jpeg, "image/jpeg"), (3, self.heic, "image/heic")):
+            original = source.read_bytes()
+            tags = self.read_tags(source)
+            self.assertTrue(any(tag.endswith(":GPSAltitude") for tag in tags))
+            self.assertTrue(any(tag.endswith(":LocationShownCity") for tag in tags))
+            extra = ":Sub-location" if kind == "image/jpeg" else ":GPSCoordinates"
+            self.assertTrue(any(tag.endswith(extra) for tag in tags))
+            for query in ("gps=0", "s=original&gps=0"):
+                with self.subTest(source=source.name, query=query), self.client.get(
+                        f"/m/api/export/{photo_id}?{query}") as response:
+                    _, tags = self.assert_clean(response, kind, source.name, attachment="original" in query)
+                    self.assertEqual(tags["Orientation"], "Rotate 90 CW")
+                    self.assertEqual(tags["OffsetTimeOriginal"], "-07:00")
+                    self.assertEqual(str(tags["SubSecTimeOriginal"]), "25")
+            for query in ("", "?gps=1", "?s=original"):
+                with self.client.get(f"/m/api/export/{photo_id}{query}") as response:
+                    self.assertEqual(response.data, original)
+                    self.assertNotIn("X-Culling-Bay-Location", response.headers)
+            self.assertEqual(source.read_bytes(), original)
+
+    def test_contract_export_without_location_large_jpeg_and_heic(self):
+        for photo_id, name in ((2, "camera.jpg"), (3, "phone.jpg")):
+            with self.subTest(name=name), self.client.get(f"/m/api/export/{photo_id}?s=large&gps=0") as response:
+                self.assert_clean(response, "image/jpeg", name)
+
+    def test_contract_export_without_location_refuses_unsafe_originals(self):
+        with self.client.get("/m/api/export/1?s=original&gps=0") as response:
+            self.assertEqual(response.status_code, 415)
+            self.assertIn("error", response.get_json())
+            self.assertNotIn("X-Culling-Bay-Location", response.headers)
+        with self.client.get("/m/api/export/1?s=original") as response:
+            self.assertEqual(response.data, self.raw.read_bytes())
+        with self.client.get("/m/api/export/999?s=original&gps=0") as response:
+            self.assertEqual(response.status_code, 404)
+
+    def test_contract_export_without_location_refuses_failed_stripping(self):
+        with patch("mobile.subprocess.run", side_effect=FileNotFoundError("exiftool")), self.client.get(
+                "/m/api/export/2?gps=0") as response:
+            self.assertEqual(response.status_code, 415)
+            self.assertIn("error", response.get_json())
+            self.assertNotIn("X-Culling-Bay-Location", response.headers)
 
 
 @unittest.skipUnless(TRIAL_DB.exists(), "needs trial_out/trial.db")

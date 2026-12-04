@@ -19,6 +19,7 @@ import os
 import re
 import sqlite3
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.request
@@ -56,6 +57,14 @@ FACE_EDGE = {"small": 160, "large": 480}  # a face's square picture, in px
 FACE_PAD = 1.3           # a face's picture is its box enlarged by this much, so a little hair and chin show
 DAYS_TTL_S = 30
 AS_IS = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".heic": "image/heic", ".heif": "image/heif"}
+EXPORT_DATE_TAGS = (
+    "EXIF:DateTimeOriginal", "EXIF:CreateDate", "EXIF:ModifyDate", "EXIF:SubSecTime*",
+    "EXIF:OffsetTime*", "XMP-exif:DateTimeOriginal", "XMP-xmp:CreateDate",
+    "XMP-photoshop:DateCreated", "IPTC:DateCreated", "IPTC:TimeCreated",
+    "Keys:CreationDate", "ItemList:ContentCreateDate", "UserData:DateTimeOriginal",
+)
+LOCATION_TAG = re.compile(r"gps|location|latitude|longitude|geotag|geoposition|^city$|province|"
+                          r"country|postal|street|^state$|motionphotovideo", re.I)
 CROP_MAX = 2400          # longest side of a crop, in source pixels
 FULL_CACHE_FRAMES = 16   # full decodes kept in memory (~127 MB each for 42 MP, ~2 GB in all)
 DECODES_AT_ONCE = 2      # decodes someone is waiting for (a 1:1 check, an HD zoom, a save)
@@ -205,6 +214,46 @@ def decode_failed(pc, rowid: int, path: str | None, e: Exception):
                 reason, exc_info=e if unexpected else None)
     perf.note(error=reason)
     return jsonify({"error": f"decode failed: {pc._exc_text(e)[:120]}"}), 415
+
+
+def confirm_location_removed(response: Response) -> Response:
+    response.headers["X-Culling-Bay-Location"] = "removed"
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+def location_free_export(path: str, filename: str, kind: str, attachment: bool) -> Response:
+    """Send a stripped JPEG or HEIF copy."""
+    with tempfile.TemporaryDirectory() as tmp:
+        copy = Path(tmp) / ("photo" + Path(path).suffix.lower())
+        # Copy only dates and display metadata back. Location can also be in XMP, IPTC or HEIF keys.
+        subprocess.run(
+            ["exiftool", "-config", "", "-all=", "-trailer:all=", "-MotionPhotoVideo=",
+             "-UserData:all=", "-ItemList:all=", "-Keys:all=",
+             "-QuickTime:GPS*=", "-QuickTime:Location*=",
+             "-tagsFromFile", "@", "-EXIF:Orientation", "-EXIF:ColorSpace", "-ICC_Profile",
+             *[f"-{tag}" for tag in EXPORT_DATE_TAGS], "-o", str(copy), path],
+            capture_output=True, timeout=30, check=True)
+        scanned = subprocess.run(
+            ["exiftool", "-config", "", "-j", "-G1:2:4", "-s", "-a", "-ee3", str(copy)],
+            capture_output=True, timeout=15, check=True)
+        tags, = json.loads(scanned.stdout)
+        expected = {"JPEG"} if kind == "image/jpeg" else {"HEIC", "HEIF"}
+        file_type = next((value for key, value in tags.items()
+                          if key.startswith("File:") and key.endswith(":FileType")), None)
+        if (file_type not in expected or any(
+                ":Location:" in key or LOCATION_TAG.search(key.rsplit(":", 1)[-1]) for key in tags)):
+            raise ValueError("location metadata could not be removed")
+        # The descriptor stays readable after the temporary copy is unlinked.
+        stream = copy.open("rb")
+        try:
+            response = send_file(stream, mimetype=kind, as_attachment=attachment, download_name=filename,
+                                 conditional=False)
+            response.content_length = os.fstat(stream.fileno()).st_size
+        except Exception:
+            stream.close()
+            raise
+    return confirm_location_removed(response)
 
 
 def face_square(box, width: int, height: int) -> tuple[int, int, int]:
@@ -1429,6 +1478,28 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
                       "Location Information Link, with the phone's Bluetooth on.",
         })
 
+    @bp.get("/api/ingest-status")
+    def api_ingest_status():
+        path = state_dir.parent / "ingest-status.json"
+        idle = dict(state="idle", folder=None, step=None, step_number=None, step_total=None,
+                    done=None, total=None, started_at=None, updated_at=None, last=None)
+        try:
+            saved = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return jsonify(idle)
+        if not isinstance(saved, dict) or saved.get("state") not in ("idle", "running", "waiting_copy"):
+            return jsonify(idle)
+        status = {key: saved.get(key) for key in idle}
+        if status["state"] == "running":
+            try:
+                updated = datetime.fromisoformat(status["updated_at"])
+                stale = updated < datetime.now(timezone.utc) - timedelta(minutes=20)
+            except (TypeError, ValueError):
+                stale = True
+            if stale:
+                status["state"] = "stalled"
+        return jsonify(status)
+
     @bp.route("/api/pipeline-health")
     def api_pipeline_health():
         """For the Pi status page: problems in the photo pipeline that don't stop the ingest, so
@@ -1900,9 +1971,8 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
         except Exception:  # noqa: BLE001 - the log line is a courtesy
             return None
 
-    def export_jpeg(rowid: int, edge: int | None) -> tuple[bytes, str] | None:
-        """A JPEG of the whole frame for the camera roll, carrying the capture time and
-        place so it lands on the right day in Photos. edge: longest side, None = full size."""
+    def export_jpeg(rowid: int, edge: int | None, keep_gps: bool = True) -> tuple[bytes, str] | None:
+        """A JPEG with the capture time and optional GPS. edge: longest side, None = full size."""
         con = db_ro()
         try:
             r = con.execute("SELECT path, filename, capture_ts, gps_lat, gps_lon FROM images WHERE rowid=?",
@@ -1922,7 +1992,7 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
             exif[306] = stamp                               # DateTime
             exif.get_ifd(0x8769)[36867] = stamp             # DateTimeOriginal
             exif.get_ifd(0x8769)[36868] = stamp             # DateTimeDigitized
-        if r["gps_lat"] is not None and r["gps_lon"] is not None:
+        if keep_gps and r["gps_lat"] is not None and r["gps_lon"] is not None:
             def dms(v):
                 v = abs(v)
                 d = int(v)
@@ -1933,7 +2003,8 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
             gps[3], gps[4] = ("E" if r["gps_lon"] >= 0 else "W"), dms(r["gps_lon"])
         buf = io.BytesIO()
         with perf.stage("encode"):
-            im.save(buf, "JPEG", quality=92, exif=exif)
+            options = {} if keep_gps else {"comment": b""}
+            im.save(buf, "JPEG", quality=92, exif=exif, **options)
         return buf.getvalue(), Path(r["filename"]).stem + ".jpg"
 
     @bp.route("/api/export/<int:rowid>")
@@ -1943,12 +2014,24 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
         size = request.args.get("s", "full")
         edge = {"full": None, "large": 3000}.get(size, None)
         how = "attachment" if request.args.get("dl") == "1" else "inline"
+        keep_gps = request.args.get("gps") != "0"
         if edge is None:
             con = db_ro()
             try:
                 r = con.execute("SELECT path, filename FROM images WHERE rowid=?", (rowid,)).fetchone()
             finally:
                 con.close()
+            if r and not keep_gps:
+                kind = AS_IS.get(Path(r["path"]).suffix.lower())
+                if kind:
+                    try:
+                        return location_free_export(
+                            r["path"], r["filename"], kind, size == "original" or how == "attachment")
+                    except (OSError, ValueError, subprocess.SubprocessError) as e:
+                        log.warning("location removal failed for photo %s (%s)", rowid, type(e).__name__)
+                        return jsonify(error="location could not be removed"), 415
+                if size == "original":
+                    return jsonify(error="location removal is unavailable for this original format"), 415
             if r and size == "original":   # e.g. a RAW to edit in Lightroom or Darkroom on the phone
                 perf.note(served="original")
                 kind = AS_IS.get(Path(r["path"]).suffix.lower(), "application/octet-stream")
@@ -1960,7 +2043,7 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
                 return send_file(r["path"], mimetype=AS_IS[Path(r["path"]).suffix.lower()], max_age=3600,
                                  as_attachment=how == "attachment", download_name=r["filename"])
         try:
-            made = export_jpeg(rowid, edge)
+            made = export_jpeg(rowid, edge, keep_gps=keep_gps)
         except Exception as e:
             return decode_failed(pc, rowid, photo_path(rowid), e)
         if made is None:
@@ -1969,7 +2052,7 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
         resp = Response(data, mimetype="image/jpeg")
         resp.headers["Content-Disposition"] = f'{how}; filename="{name}"'
         resp.headers["Cache-Control"] = "max-age=3600"
-        return resp
+        return resp if keep_gps else confirm_location_removed(resp)
 
     info_cache: collections.OrderedDict[int, dict] = collections.OrderedDict()
     info_lock = threading.Lock()
