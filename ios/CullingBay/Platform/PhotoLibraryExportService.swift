@@ -6,6 +6,12 @@ import Photos
 /// calls are here.
 @MainActor
 final class PhotoLibraryExportService: PhotoExportService {
+    private let gate: ServerLinkGate?
+
+    init(gate: ServerLinkGate? = nil) {
+        self.gate = gate
+    }
+
     func requestAddPermission() async -> Bool {
         let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
         return status == .authorized || status == .limited
@@ -14,7 +20,15 @@ final class PhotoLibraryExportService: PhotoExportService {
     func download(_ item: SaveItem) async throws -> (file: URL, response: HTTPURLResponse) {
         var request = URLRequest(url: item.url)
         request.cachePolicy = .reloadIgnoringLocalCacheData
-        let (downloaded, response) = try await URLSession.shared.download(for: request)
+        let (downloaded, response): (URL, URLResponse)
+        if let gate {
+            let downloadRequest = request
+            (downloaded, response) = try await gate.perform {
+                try await URLSession.shared.download(for: downloadRequest)
+            }
+        } else {
+            (downloaded, response) = try await URLSession.shared.download(for: request)
+        }
         let fileManager = FileManager.default
         defer { try? fileManager.removeItem(at: downloaded) }
         try Task.checkCancellation()
@@ -34,7 +48,11 @@ final class PhotoLibraryExportService: PhotoExportService {
     }
 
     func addPhoto(file: URL, filename: String) async throws {
-        try await Self.add(file: file, filename: filename)
+        try await Self.add([(file, filename)])
+    }
+
+    func addPhotos(_ files: [(file: URL, filename: String)]) async throws {
+        try await Self.add(files)
     }
 
     func remove(file: URL) {
@@ -47,12 +65,14 @@ final class PhotoLibraryExportService: PhotoExportService {
     }
 
     /// Not main-actor isolated: PhotoKit runs the change block on its own queue.
-    private nonisolated static func add(file: URL, filename: String) async throws {
+    private nonisolated static func add(_ files: [(file: URL, filename: String)]) async throws {
         try await PHPhotoLibrary.shared().performChanges {
-            let options = PHAssetResourceCreationOptions()
-            options.originalFilename = filename
-            let request = PHAssetCreationRequest.forAsset()
-            request.addResource(with: .photo, fileURL: file, options: options)
+            for (file, filename) in files {
+                let options = PHAssetResourceCreationOptions()
+                options.originalFilename = filename
+                let request = PHAssetCreationRequest.forAsset()
+                request.addResource(with: .photo, fileURL: file, options: options)
+            }
         }
     }
 }

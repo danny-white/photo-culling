@@ -8,6 +8,7 @@ import SwiftUI
 struct SettingsView: View {
     @Environment(AppServices.self) private var services
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     @AppStorage(CullPreferences.showAFPoint) private var showAF = false
     @AppStorage(OfflinePreferences.enabled) private var offlineEnabled = false
     @AppStorage(OfflinePreferences.limitGB) private var offlineLimit = OfflinePreferences.defaultLimitGB
@@ -33,6 +34,13 @@ struct SettingsView: View {
                 } footer: {
                     Text("A yellow box where the camera focused, on the card, in the burst picker and in the 1:1 check. Changes at once.")
                 }
+                Section {
+                    NavigationLink {
+                        FromLightroomView()
+                    } label: {
+                        LabeledContent("From Lightroom", value: "\(services.fromLightroom.readyCount) ready")
+                    }
+                }
                 offlineSection
                 if let version = AppVersion.label(info: Bundle.main.infoDictionary) {
                     Section {
@@ -46,6 +54,10 @@ struct SettingsView: View {
             .onChange(of: offlineEnabled) { services.offline.settingsChanged() }
             .onChange(of: offlineLimit) { services.offline.settingsChanged() }
             .onChange(of: offlineCrops) { services.offline.settingsChanged() }
+            .task(id: scenePhase == .active ? services.link.recoveries : nil) {
+                guard scenePhase == .active else { return }
+                await services.fromLightroom.refresh()
+            }
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

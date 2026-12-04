@@ -38,6 +38,12 @@ private final class FakeExportService: PhotoExportService {
         added.append(filename)
     }
 
+    func addPhotos(_ files: [(file: URL, filename: String)]) async throws {
+        let filenames = files.map(\.filename)
+        if filenames.contains(where: failAddFor.contains) { throw TestFailure() }
+        added.append(contentsOf: filenames)
+    }
+
     func remove(file: URL) { removed.append(file) }
 }
 
@@ -60,6 +66,67 @@ struct ExportModelTests {
         return (ExportModel(
             photos: photos, action: action, client: client, perf: perf, service: service,
             rawChoice: rawChoice, onSuccess: onSuccess), perf)
+    }
+
+    @Test func lightroomSaveUsesRenderedJPEGsAndCleansUp() async {
+        let service = FakeExportService(transport: fixedTransport())
+        let item = SaveItem(photoID: 1, url: testBaseURL.appendingPathComponent("001.jpg"),
+                            filename: "001.jpg", kind: .picture)
+        var pickups = 0
+        let model = ExportModel(
+            lightroomJPEGs: [item], action: .save, client: client,
+            perf: PerfReporter(client: testBaseURL, transport: perfTransport), service: service,
+            onSuccess: { pickups += 1 })
+        await model.run()
+        #expect(service.downloads == [item] && service.added == ["001.jpg"])
+        #expect(service.removed.count == 1 && pickups == 1)
+    }
+
+    @Test(arguments: [true, false])
+    func failedLightroomBatchDoesNotAddPhotosAndCleansUp(downloadFails: Bool) async {
+        let service = FakeExportService(transport: fixedTransport())
+        let items = (1...2).map { id in
+            SaveItem(photoID: id, url: testBaseURL.appendingPathComponent("\(id).jpg"),
+                     filename: "\(id).jpg", kind: .picture)
+        }
+        if downloadFails {
+            service.failDownloadFor = [2]
+        } else {
+            service.failAddFor = ["2.jpg"]
+        }
+        var pickups = 0
+        let model = ExportModel(
+            lightroomJPEGs: items, action: .save, client: client,
+            perf: PerfReporter(client: testBaseURL, transport: perfTransport), service: service,
+            onSuccess: { pickups += 1 })
+        await model.run()
+        #expect(service.added.isEmpty && pickups == 0 && model.progress.done == 0)
+        #expect(service.removed.count == (downloadFails ? 1 : 2))
+        #expect(model.message == (downloadFails
+                ? "Couldn't download the Lightroom photos. Try again."
+                : "Couldn't save the Lightroom photos. Try again."))
+    }
+
+    @Test(arguments: [true, false])
+    func lightroomShareHandlesFullBatchWithoutLocationHeaderAndCountsOnlyCompletedShares(completed: Bool) async {
+        let service = FakeExportService(transport: fixedTransport())
+        let items = (1...50).map { id in
+            SaveItem(photoID: id, url: testBaseURL.appendingPathComponent("\(id).jpg"),
+                     filename: "\(id).jpg", kind: .picture)
+        }
+        var pickups = 0
+        let model = ExportModel(
+            lightroomJPEGs: items, action: .share, client: client,
+            perf: PerfReporter(client: testBaseURL, transport: perfTransport), service: service,
+            onSuccess: { pickups += 1 })
+        await model.run()
+        #expect(model.shareFiles.count == 50 && model.shareLimitMessage == nil)
+        #expect(service.downloads == items && pickups == 0)
+        model.shareCompleted(completed)
+        model.shareCompleted(true)
+        model.finishSharing()
+        #expect(pickups == (completed ? 1 : 0))
+        #expect(model.shareFiles.isEmpty && service.removed.count == 50)
     }
 
     @Test func aRawAsksForAChoiceFirst() {
