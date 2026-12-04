@@ -14,6 +14,7 @@ struct ExportSheet: View {
     let model: ExportModel
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
+    @AppStorage("exportAutoLook") private var autoLook = ExportModel.defaultAutoLook
     @State private var choice: RawChoice?
     @State private var shareRequested = false
     @State private var showsShareSheet = false
@@ -30,18 +31,25 @@ struct ExportSheet: View {
 
     var body: some View {
         NavigationStack {
-            VStack(alignment: .leading, spacing: 20) {
-                if model.action == .share && !model.hasStarted {
-                    shareOptions
-                } else if model.needsChoice {
-                    rawChoice
-                } else {
-                    progress
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    if model.action == .share && !model.hasStarted {
+                        shareOptions
+                    } else if model.needsChoice {
+                        rawChoice
+                    } else {
+                        progress
+                        if model.isRunning, autoLook, model.action == .share || choice == .jpeg,
+                           model.photos.contains(where: \.raw) {
+                            Text("Auto look can take a few seconds per RAW photo.")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                 }
-                Spacer(minLength: 0)
+                .padding()
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .padding()
-            .frame(maxWidth: .infinity, alignment: .leading)
             .navigationTitle(model.action == .save ? "Save to phone" : "Share")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -56,14 +64,14 @@ struct ExportSheet: View {
             guard model.action != .share, !model.hasStarted else { return }
             if model.needsChoice {
                 guard let choice else { return }
-                await model.run(choice: choice)
+                await model.run(choice: choice, autoLook: autoLook)
             } else {
-                await model.run()
+                await model.run(autoLook: autoLook)
             }
         }
         .task(id: shareRequested) {
             guard shareRequested else { return }
-            await model.run()
+            await model.run(autoLook: autoLook)
         }
         .onChange(of: model.shareFiles.isEmpty) { _, isEmpty in
             showsShareSheet = !isEmpty
@@ -82,6 +90,7 @@ struct ExportSheet: View {
         @Bindable var model = model
         return VStack(alignment: .leading, spacing: 16) {
             Toggle("Remove location", isOn: $model.removeLocation)
+            autoLookOption
             if let message = model.shareLimitMessage {
                 Text(message)
                     .foregroundStyle(.secondary)
@@ -96,10 +105,20 @@ struct ExportSheet: View {
         }
     }
 
+    private var autoLookOption: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Toggle("Auto look (like Lightroom)", isOn: $autoLook)
+            Text("For RAW photos. Phone photos are saved as they are.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        }
+    }
+
     // MARK: RAW or JPEG
 
     private var rawChoice: some View {
         VStack(alignment: .leading, spacing: 12) {
+            autoLookOption
             Text("Save RAWs as:")
                 .font(.headline)
             Button { choice = .jpeg } label: {
@@ -107,11 +126,6 @@ struct ExportSheet: View {
             }
             Button { choice = .raw } label: {
                 choiceLabel("RAW", rawDetail)
-            }
-            if model.photos.contains(where: { !$0.raw }) {
-                Text("Photos that are not RAW are saved as they are.")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
             }
         }
     }

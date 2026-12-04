@@ -372,19 +372,21 @@ public actor CullingBayClient {
             ])
     }
 
-    public nonisolated func saveURL(for photo: Photo, kind: SaveKind) -> URL {
+    public nonisolated func saveURL(for photo: Photo, kind: SaveKind, autoLook: Bool = false) -> URL {
         switch kind {
         case .picture:
-            return URLBuilding.url(base: baseURL, path: "/m/api/export/\(photo.id)")
+            let query = autoLook && photo.raw ? [("look", "auto")] : []
+            return URLBuilding.url(base: baseURL, path: "/m/api/export/\(photo.id)", query: query)
         case .raw:
             return URLBuilding.url(
                 base: baseURL, path: "/m/api/export/\(photo.id)", query: [("s", "original")])
         }
     }
 
-    public nonisolated func shareURL(id: Int, removeLocation: Bool) -> URL {
+    public nonisolated func shareURL(id: Int, removeLocation: Bool, autoLook: Bool = false) -> URL {
         var query = [("s", "large")]
         if removeLocation { query.append(("gps", "0")) }
+        if autoLook { query.append(("look", "auto")) }
         return URLBuilding.url(base: baseURL, path: "/m/api/export/\(id)", query: query)
     }
 

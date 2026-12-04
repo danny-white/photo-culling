@@ -37,19 +37,19 @@ public enum SavePlan {
     /// One item per photo, in order. A photo that is not a RAW always gives its picture;
     /// `rawChoice` decides for the RAWs.
     public static func items(
-        for photos: [Photo], rawChoice: RawChoice, client: CullingBayClient
+        for photos: [Photo], rawChoice: RawChoice, autoLook: Bool = false, client: CullingBayClient
     ) -> [SaveItem] {
         photos.map { photo in
             let kind: SaveKind = photo.raw && rawChoice == .raw ? .raw : .picture
             return SaveItem(
-                photoID: photo.id, url: client.saveURL(for: photo, kind: kind),
+                photoID: photo.id, url: client.saveURL(for: photo, kind: kind, autoLook: autoLook),
                 filename: photo.saveFilename(kind), kind: kind,
                 expectedBytes: kind == .raw ? photo.bytes : nil)
         }
     }
 
     static func shareItems(
-        for photos: [Photo], removeLocation: Bool, client: CullingBayClient
+        for photos: [Photo], removeLocation: Bool, autoLook: Bool, client: CullingBayClient
     ) -> [SaveItem] {
         var usedNames: Set<String> = []
         return photos.map { photo in
@@ -60,8 +60,8 @@ public enum SavePlan {
                 name = "\(jpeg.dropLast(4))-\(suffix).jpg"
                 suffix += 1
             }
-            return SaveItem(photoID: photo.id, url: client.shareURL(id: photo.id, removeLocation: removeLocation),
-                            filename: name, kind: .picture)
+            let url = client.shareURL(id: photo.id, removeLocation: removeLocation, autoLook: autoLook)
+            return SaveItem(photoID: photo.id, url: url, filename: name, kind: .picture)
         }
     }
 }

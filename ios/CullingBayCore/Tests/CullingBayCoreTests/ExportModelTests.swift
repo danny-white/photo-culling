@@ -70,11 +70,12 @@ struct ExportModelTests {
     }
 
     @Test func savingAsJpegAddsEveryPhotoAndRemovesItsFiles() async {
-        let service = FakeExportService()
+        let transport = fixedTransport()
+        let service = FakeExportService(transport: transport)
         let (model, perf) = make(photos, .save, service: service)
         await model.run(choice: .jpeg)
         #expect(service.added == ["DSC00001.jpg", "IMG_0002.JPG"])
-        #expect(service.downloads.map(\.url.query) == [nil, nil])
+        #expect(await transport.requests.map { $0.url?.query } == ["look=auto", nil])
         #expect(service.removed.count == 2)
         #expect(model.progress.done == 2 && model.progress.isFinished)
         #expect(model.message == "Saved 2 photos")
@@ -83,12 +84,22 @@ struct ExportModelTests {
         #expect(marks == 1)
     }
 
+    @Test func turningOffAutoLookSavesThePlainJpeg() async {
+        let transport = fixedTransport()
+        let (model, _) = make([photos[0]], .save, service: FakeExportService(transport: transport))
+        await model.run(choice: .jpeg, autoLook: false)
+        let requests = await transport.requests
+        #expect(requests.map { $0.url?.path } == ["/m/api/export/1"])
+        #expect(requests.map { $0.url?.query } == [nil])
+    }
+
     @Test func savingTheRawDownloadsOnlyTheRaw() async {
-        let service = FakeExportService()
+        let transport = fixedTransport()
+        let service = FakeExportService(transport: transport)
         let (model, _) = make(photos, .save, service: service)
-        await model.run(choice: .raw)
+        await model.run(choice: .raw, autoLook: true)
         #expect(service.downloads.map(\.kind) == [.raw, .picture])
-        #expect(service.downloads.map(\.url.query) == ["s=original", nil])
+        #expect(await transport.requests.map { $0.url?.query } == ["s=original", nil])
         #expect(service.added == ["DSC00001.ARW", "IMG_0002.JPG"])
     }
 
@@ -140,7 +151,7 @@ struct ExportModelTests {
         await model.run()
         let requests = await transport.requests
         #expect(requests.map { $0.url?.path } == selected.map { "/m/api/export/\($0.id)" })
-        #expect(requests.map { $0.url?.query } == Array(repeating: "s=large&gps=0", count: selected.count))
+        #expect(requests.map { $0.url?.query } == Array(repeating: "s=large&gps=0&look=auto", count: selected.count))
         #expect(service.permissionRequests == 0)
         #expect(service.added.isEmpty && service.removed.isEmpty)
         #expect(model.progress.done == selected.count)
@@ -160,8 +171,16 @@ struct ExportModelTests {
         let (model, _) = make([photos[0]], .share, service: service)
         model.removeLocation = false
         await model.run(choice: .raw)
-        #expect(await transport.requests.first?.url?.query == "s=large")
+        #expect(await transport.requests.first?.url?.query == "s=large&look=auto")
         #expect(model.shareFiles.first?.lastPathComponent == "cb-1-DSC00001.jpg")
+    }
+
+    @Test func turningOffAutoLookSharesThePlainJpegAndStillRemovesLocation() async {
+        let transport = fixedTransport(headers: ["X-Culling-Bay-Location": "removed"])
+        let (model, _) = make([photos[0]], .share, service: FakeExportService(transport: transport))
+        await model.run(autoLook: false)
+        #expect(await transport.requests.map { $0.url?.query } == ["s=large&gps=0"])
+        #expect(model.shareFiles.count == 1)
     }
 
     @Test func anOlderServerCannotShareAFileWithoutConfirmingRemoval() async {
@@ -233,10 +252,12 @@ struct ExportModelTests {
     }
 
     @Test func aPresetRawChoicePlansTheRaw() async {
-        let service = FakeExportService()
+        let transport = fixedTransport()
+        let service = FakeExportService(transport: transport)
         let (model, _) = make([photos[0]], .save, service: service, rawChoice: .raw)
         await model.run()                                       // the sheet runs it without a choice
         #expect(service.downloads.map(\.kind) == [.raw])
+        #expect(await transport.requests.map { $0.url?.query } == ["s=original"])
         #expect(service.added == ["DSC00001.ARW"])
         #expect(model.progress.done == 1 && model.message == "Saved 1 photo")
     }

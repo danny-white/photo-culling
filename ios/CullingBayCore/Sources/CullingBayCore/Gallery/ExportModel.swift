@@ -18,6 +18,7 @@ public protocol PhotoExportService: AnyObject {
 public final class ExportModel {
     public enum Action: Sendable { case save, share, shareOriginal }
     public static let shareLimit = 20
+    public nonisolated static let defaultAutoLook = true
     public let action: Action
     public let photos: [Photo]
     public private(set) var needsChoice: Bool
@@ -56,7 +57,7 @@ public final class ExportModel {
         return "You can share up to \(Self.shareLimit) photos at once. Select fewer photos and try again."
     }
 
-    public func run(choice: RawChoice = .jpeg) async {
+    public func run(choice: RawChoice = .jpeg, autoLook: Bool = defaultAutoLook) async {
         guard !hasStarted else { return }
         hasStarted = true
         needsChoice = false
@@ -84,9 +85,9 @@ public final class ExportModel {
         let items: [SaveItem]
         switch action {
         case .save:
-            items = SavePlan.items(for: photos, rawChoice: presetChoice ?? choice, client: client)
+            items = SavePlan.items(for: photos, rawChoice: presetChoice ?? choice, autoLook: autoLook, client: client)
         case .share:
-            items = SavePlan.shareItems(for: photos, removeLocation: strip, client: client)
+            items = SavePlan.shareItems(for: photos, removeLocation: strip, autoLook: autoLook, client: client)
         case .shareOriginal:
             items = SavePlan.items(for: photos, rawChoice: .raw, client: client)
         }
