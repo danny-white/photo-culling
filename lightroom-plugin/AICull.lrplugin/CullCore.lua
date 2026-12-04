@@ -1,17 +1,20 @@
 --[[
-  Pure logic for AI Cull Sync: parsing the three inbox files, merging Caption, deciding whether
-  a flag or star rating may be written, and which People keywords to add or remove. No Lightroom
-  imports, so it also runs under plain Lua 5.1 for the tests in
-  lightroom-plugin/tests/test_cullcore.lua.
+  AI Cull Sync 2.4 rules for inbox rows, Passport addresses, and photo matching.
+  Caption, flag, rating, and People keyword changes are also decided here.
+  The rules run under Lua 5.1 without Lightroom.
 ]]
 
 local M = {}
 
 M.AI_FILE          = 'pending.tsv'
+M.WAITING_FILE     = 'pending-waiting.tsv'
 M.DECISIONS_FILE   = 'cull-decisions.tsv'
 M.DECISIONS_HEADER = '#cull-decisions v1'
 M.RECEIPT_HEADER   = '#cull-receipt v1'
 M.CATALOG_HEADER   = '#cull-catalog v1'
+M.REPAIR_FILE      = 'caption-repair.tsv'
+M.REPAIR_HEADER    = '#caption-repair v1'
+M.YOURS_1DEC       = 'yours-1dec'
 M.PEOPLE_FILE      = 'people.tsv'
 M.PEOPLE_HEADER    = '#people v1'
 M.PEOPLE_PARENT    = 'People'                       -- the keyword the named people go under
@@ -35,12 +38,65 @@ function M.parseAILine(line)
     line = chomp(line)
     if line == '' or line:sub(1, 1) == '#' then return nil end
     local folder, fname, label, kwstr, caption =
-        line:match('^([^\t]*)\t([^\t]*)\t([^\t]*)\t([^\t]*)\t?(.*)$')
-    if not folder or fname == '' then return nil end
+        line:match('^([^\t]+)\t([^\t]+)\t([^\t]*)\t([^\t]*)\t([^\t]*)$')
+    if not folder then return nil end
     local kws = {}
     for kw in kwstr:gmatch('[^|]+') do kws[#kws + 1] = kw end
     return folder .. '/' .. fname,
         { folder = folder, fname = fname, label = label, keywords = kws, caption = caption or '' }
+end
+
+function M.isOtherInboxHeader(line)
+    return line ~= nil and (line:match('^#cull%-') or line:match('^#people') or line:match('^#caption%-repair')) ~= nil
+end
+
+function M.isRepairHeader(line)
+    return line ~= nil and chomp(line) == M.REPAIR_HEADER
+end
+
+function M.parseRepairLine(line)
+    line = chomp(line)
+    if line:sub(1, 1) == '#' then return nil end
+    -- An optional 4th field, `yours-1dec`, marks a photo whose 29 Nov junk the 1 Dec sync took for
+    -- Danny's edit (2.3 stored [yours] over the junk marker). The PC knows these from the receipts.
+    local folder, fname, caption, rest = line:match('^([^\t]+)\t([^\t]+)\t([^\t]+)(.*)$')
+    if not folder or not caption:find('%S') then return nil end
+    if rest ~= '' and rest ~= '\t' .. M.YOURS_1DEC then return nil end
+    return folder .. '/' .. fname, { caption = caption, yoursJunk = rest ~= '' }
+end
+
+-- Return the host only for a credential-free SMB URL. Brackets are URL syntax for IPv6.
+function M.passportHost(url)
+    if type(url) ~= 'string' then return nil end
+    local authority = url:match('^smb://([^/]+)/[%w._~%%%-]+$')
+    if not authority then return nil end
+    local ipv6 = authority:match('^%[([%x:%.]+)%]$')
+    if ipv6 and ipv6:find(':', 1, true) then return ipv6 end
+    return authority:match('^[%w_][%w_.%-]*$')
+end
+
+-- The name to test with nc before mounting. Finder often mounts through a Bonjour service name
+-- (MyCloudEX2Ultra._smb._tcp.local), which only Finder can resolve; the NAS answers on the
+-- plain mDNS name (MyCloudEX2Ultra.local). Checked on Danny's Mac, 2 Dec 2026.
+function M.reachableHost(host)
+    if type(host) ~= 'string' then return nil end
+    local instance = host:match('^(.+)%._[%w%-]+%._tcp%.local%.?$')
+    return instance and (instance .. '.local') or host
+end
+
+function M.parsePassportMount(mounts)
+    for line in mounts:gmatch('[^\n]+') do
+        local source, fs = line:match('^(.-) on /Volumes/Passport %(([^,)]+)')
+        if fs == 'smbfs' then
+            local authority, share = source:match('^//([^/]+)/([^/]+)$')
+            if authority then
+                authority = authority:gsub('^.*@', '')
+                share = share:gsub('[^%w._~%%%-]', function(c) return string.format('%%%02X', c:byte()) end)
+                local url = 'smb://' .. authority .. '/' .. share
+                if M.passportHost(url) then return url end
+            end
+        end
+    end
 end
 
 -- Phone rows (Culling Bay Mobile's Send):
@@ -104,6 +160,41 @@ function M.parsePeopleLine(line)
     if not folder or fname == '' then return nil end
     return folder .. '/' .. fname,
         { folder = folder, fname = fname, names = M.parsePeopleSet(namestr) }
+end
+
+-- A fallback needs exactly one catalog photo with this folder and stem.
+-- An exact People row always takes precedence.
+function M.peopleTwins(peopleByKey, catalogKeys)
+    local function stem(key)
+        local folder, file = key:match('^([^/]+)/(.+)$')
+        local base = file and file:match('^(.+)%.[^.]+$')
+        return base and (folder .. '/' .. base:lower())
+    end
+
+    local exact, byStem = {}, {}
+    for _, key in ipairs(catalogKeys) do
+        exact[key] = true
+        local base = stem(key)
+        if base then
+            if byStem[base] == nil then byStem[base] = key else byStem[base] = false end
+        end
+    end
+
+    local sources = {}
+    for key in pairs(peopleByKey) do
+        if not exact[key] then sources[#sources + 1] = key end
+    end
+    table.sort(sources)
+    local twins = {}
+    for _, key in ipairs(sources) do
+        local twin = byStem[stem(key)]
+        if twin and not peopleByKey[twin] then
+            local names = twins[twin] or {}
+            for _, name in ipairs(peopleByKey[key].names) do names[#names + 1] = name end
+            twins[twin] = names
+        end
+    end
+    return twins
 end
 
 local function lowerSet(names)
@@ -176,9 +267,70 @@ end
 local function splitNote(caption)
     local first, rest = caption:match('^([^\n]*)\n(.*)$')
     if not first then first, rest = caption, '' end
-    first = chomp(first)
-    if first:sub(1, #M.NOTE_PREFIX) == M.NOTE_PREFIX then return first, rest end
+    if first:sub(1, #M.NOTE_PREFIX) == M.NOTE_PREFIX then
+        return chomp(first), rest, first:sub(-1) == '\r' and '\r\n' or '\n'
+    end
     return nil, caption
+end
+
+local function trim(text)
+    return text:match('^%s*(.-)%s*$')
+end
+
+function M.isJunkCaption(stored)
+    return type(stored) == 'string' and stored:find('\t', 1, true) ~= nil
+end
+
+-- What the 29 Nov junk (\t, you\t, you\tyou, \tyou, phone\t) looks like after Lightroom trims it.
+M.JUNK_LEFTOVERS = { [''] = true, you = true, phone = true, ['you\tyou'] = true, ['you you'] = true }
+
+-- A photo the 1 Dec sync marked [yours] while its caption was still only junk. Only rows the PC
+-- flags yours-1dec are asked, so a caption Danny wrote himself is never in question.
+function M.isMarkedYoursJunk(caption, stored)
+    if stored ~= M.YOURS then return false end
+    local _, body = splitNote(caption or '')
+    return M.JUNK_LEFTOVERS[trim(body)] == true
+end
+
+-- Returns the caption to write (nil to leave it), the new hidden field, and a receipt reason.
+-- yoursJunk: the repair row is flagged yours-1dec (see parseRepairLine).
+function M.repairCaption(caption, junk, sentence, yoursJunk)
+    if junk == M.YOURS and yoursJunk then
+        if not sentence or not sentence:find('%S') then return nil, junk, 'no AI sentence' end
+        if not M.isMarkedYoursJunk(caption, junk) then return nil, junk, 'caption no longer matches the junk text' end
+        local note, _, separator = splitNote(caption or '')
+        return (note and (note .. separator) or '') .. sentence, sentence, 'restored AI sentence (marked yours on 1 Dec)'
+    end
+    if not M.isJunkCaption(junk) then return nil, junk, 'no junk AI caption' end
+    if not sentence or not sentence:find('%S') then return nil, junk, 'no AI sentence' end
+    local note, body, separator = splitNote(caption or '')
+    local trimmedBody, trimmedJunk = trim(body), trim(junk)
+    local prefix = note and (note .. separator) or ''
+    if trimmedBody == '' or trimmedBody == trimmedJunk then
+        return prefix .. sentence, sentence, 'restored AI sentence'
+    end
+
+    local startAt, endAt = body:find(junk, 1, true)
+    if startAt and body:find(junk, startAt + 1, true) then
+        return nil, nil, 'more than one possible match'
+    end
+
+    -- Trimming can remove a tab at the edge of the caption. Match the surviving word
+    -- at that edge only. A tab that vanished entirely gives no position to replace.
+    if not startAt and trimmedJunk ~= '' then
+        local first = body:find('%S')
+        local last = #body - #body:match('%s*$')
+        local headEnd, tailStart = first + #trimmedJunk - 1, last - #trimmedJunk + 1
+        if junk:match('^%s') and body:sub(first, headEnd) == trimmedJunk
+            and body:sub(headEnd + 1, headEnd + 1):match('[%s%p]') then
+            startAt, endAt = first, headEnd
+        elseif junk:match('%s$') and body:sub(tailStart, last) == trimmedJunk
+            and body:sub(tailStart - 1, tailStart - 1):match('[%s%p]') then
+            startAt, endAt = tailStart, last
+        end
+    end
+    if not startAt then return nil, nil, 'caption no longer matches the junk text' end
+    return prefix .. body:sub(1, startAt - 1) .. sentence .. body:sub(endAt + 1), sentence, 'restored AI sentence'
 end
 
 --[[
@@ -281,47 +433,6 @@ function M.catalogLine(folder, fname, pick, rating, mineFlag, mineStars)
     local flagBy = pick ~= 0 and (mineFlag == pick and 'phone' or 'you') or ''
     local starsBy = rating ~= 0 and (mineStars == rating and 'phone' or 'you') or ''
     return table.concat({ folder, fname, tostring(pick), tostring(rating), flagBy, starsBy }, '\t')
-end
-
--- The launch offer (Startup.lua): which shoot folders the waiting rows name, and what to ask.
-function M.foldersOf(byKey)
-    local seen, list = {}, {}
-    for key in pairs(byKey) do
-        local folder = key:match('^([^/]*)/')
-        if folder and folder ~= '' and not seen[folder] then
-            seen[folder] = true
-            list[#list + 1] = folder
-        end
-    end
-    table.sort(list)
-    return list, seen
-end
-
--- nPeople (optional): photos with People keywords waiting (Culling Bay's people.tsv).
-function M.offerText(decRows, folders, nPhotos, nPeople)
-    nPeople = nPeople or 0
-    local tail = '\n\nApply them now? Nothing changes unless you say so; '
-    local title, info
-    if decRows > 0 then
-        local shoots = #folders == 1 and folders[1]
-            or (#folders <= 3 and table.concat(folders, ', ') or (folders[1] .. ' to ' .. folders[#folders]))
-        title = string.format('%d phone cull%s waiting from Culling Bay', decRows, decRows == 1 and ' is' or 's are')
-        info = string.format('From %s (%d photo%s in this catalog).', shoots, nPhotos, nPhotos == 1 and '' or 's')
-        if nPeople > 0 then
-            info = info .. string.format('\n\nAlso waiting: People keywords for %d photo%s.',
-                nPeople, nPeople == 1 and '' or 's')
-        end
-        info = info .. tail .. 'your own flags and stars are kept, as in Sync AI Cull Data. '
-    else
-        title = string.format('People keywords are waiting from Culling Bay for %d photo%s',
-            nPeople, nPeople == 1 and '' or 's')
-        info = 'The names you gave people in Culling Bay become People keywords on those photos, and a '
-            .. 'name you took off a photo loses its keyword.' .. tail
-            .. 'keywords you added yourself are kept, as in Sync AI Cull Data. '
-    end
-    info = info .. 'Not now leaves them waiting for next time. The AI\'s labels and captions wait for '
-        .. 'Sync AI Cull Data.'
-    return title, info
 end
 
 return M

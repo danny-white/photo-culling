@@ -1,3 +1,74 @@
+# AI Cull Sync 2.4.0 scratch-catalog checklist
+
+About 15 minutes at the Mac. The test copy of the plug-in reads its own inbox, so your real
+culls and captions are never touched. Both are staged on Passport:
+
+- `AICullInbox/plugin-v2.4-test/AICull.lrplugin`: 2.4 reading `plugin-v2.4-test/inbox/`.
+- `AICullInbox/plugin-v2.4-test/inbox/`: test rows for two small shoots, **2024-06-28** (5 photos)
+  and **2024-04-27** (3 photos).
+- `AICullInbox/plugin-v2.4/AICull.lrplugin`: the real 2.4, for after the test.
+
+## Set up
+
+1. **Quit Lightroom (⌘Q).** Move your current `AICull.lrplugin` folder somewhere safe (it is 2.3,
+   to roll back to). Plug-in Manager shows where it loads from. Copy the **test** folder into its
+   place.
+2. Open Lightroom. **File → New Catalog**, `AI Cull 2.4 test`.
+3. **Library → Import**, choose **Add**, and add only `Pictures/2024/2024-06-28` from Passport.
+
+## Test
+
+1. **Learning the address.** With Passport connected, run **Library → Plug-in Extras → Sync with
+   Culling Bay…**. It asks once: *Culling Bay has 3 phone culls, AI captions and keywords for 2
+   photos, and names for 2 photos waiting. Apply now?* Click **Not now**. Nothing changes.
+2. **Mounting.** Quit Lightroom. Eject Passport in Finder. Open Lightroom again (the test
+   catalog). Within about 15 seconds Passport reappears in Finder and the same question comes up.
+   Click **Not now** again.
+3. **Apply.** Run the menu item and click **Apply**. Check in the Library:
+   - DSC03788: **Pick**, keywords `Test-AI` and `Scratch test`, caption *Test caption: the AI
+     sentence for DSC03788.*
+   - DSC03789: **Rejected**, caption starts *Burst reject · kept DSC03788*.
+   - DSC03790: **3 stars**, keyword `People › Test Person`.
+   - DSC03791: the AI keywords and its test caption.
+   - DSC03792: keyword `People › Twin Test`. The inbox names `DSC03792.jpg`, which isn't in the
+     catalog, so the name goes to its RAW twin.
+   - In `plugin-v2.4-test/inbox/`: `pending.tsv` and `cull-decisions.tsv` have moved to
+     `applied/`, and `pending-waiting.tsv` holds the one row for 2024-04-27.
+4. **Nothing waiting.** Run the menu again. It says *Nothing is waiting from Culling Bay.*
+   Quit and reopen Lightroom: no question at launch.
+5. **A shoot imported later.** Add `Pictures/2024/2024-04-27`. Run the menu. It offers *AI
+   captions and keywords for 1 photo*. Apply. DSC00118 gets its test caption, and
+   `pending-waiting.tsv` is now empty.
+6. **A wrong file.** Copy `applied/<time>-catalog.tsv` to `inbox/pending.tsv`. Run the menu. It
+   says nothing is waiting and names `pending.tsv` as skipped. No photo changes.
+
+## Then use the real one
+
+Quit Lightroom. Put the **real** `plugin-v2.4/AICull.lrplugin` in place of the test one, and open
+your own catalog. If anything is waiting it asks once; otherwise it says nothing. Delete keywords
+0–5 first (DAN-203) if you haven't yet.
+
+### 2.4.1 caption repair on the real catalog
+
+Claude puts `caption-repair.tsv` in the inbox. It holds an AI sentence for every photo Culling Bay
+knows; the plug-in only uses a row where the 29 Nov sync left its marker, or where the row is
+flagged `yours-1dec` and the caption is still just the junk (`you`, `phone`, empty).
+
+1. **Back up the catalog first:** quit Lightroom and let it back up, or copy the `.lrcat`.
+2. Install 2.4.1 (same folder swap as 2.4) and open your own catalog. The question should include
+   *repairs for about 1,100–1,400 captions from the 29 Nov sync*. If the number is far outside
+   that, click **Not now** and tell Claude.
+3. Click **Apply**. Afterwards, spot-check two photos:
+   - one from 25 Nov 2026 that showed the caption `you`: it now has a real sentence;
+   - any photo whose caption you wrote yourself: unchanged.
+4. The summary gives how many were repaired, left as yours, and had no AI sentence.
+   `caption-repair.tsv` moves to `applied/`, and the receipt lists each photo as
+   `caption_repaired` or `caption_repair_left`.
+
+---
+
+The checklists below record the workflows for older versions.
+
 # AI Cull Sync v2.3 — People keywords
 
 About 20 minutes at the Mac, in a **scratch catalog**. v2.3 turns the people you name in Culling

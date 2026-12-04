@@ -133,9 +133,24 @@ function Folder:getChildren() return self.children end
 function Folder:getPhotos(includeChildren) assert(includeChildren == false, 'fake: only direct photos'); return self.photos end
 
 -- catalog ----------------------------------------------------------------------------------
-local catalog = { photos = {}, keywords = {}, collections = {}, folders = {} }
-function catalog:getTargetPhotos() return self.photos end
-function catalog:getFolders() return self.folders end
+local catalog = { photos = {}, keywords = {}, collections = {} }
+function catalog:getAllPhotos() return self.photos end
+function catalog:getFolders()
+    if self.folders then return self.folders end
+    local byName, folders = {}, {}
+    for _, photo in ipairs(self.photos) do
+        local name = photo.path:match('([^/]+)/[^/]+$')
+        if name then
+            if not byName[name] then
+                byName[name] = F.folder(name)
+                folders[#folders + 1] = byName[name]
+            end
+            local photos = byName[name].photos
+            photos[#photos + 1] = photo
+        end
+    end
+    return folders
+end
 function catalog:batchGetRawMetadata(photos, keys)
     local out = {}
     for _, p in ipairs(photos) do
@@ -185,25 +200,66 @@ end
 F.catalog = catalog
 
 -- the rest of the SDK ----------------------------------------------------------------------
-F.dialog = { answers = {}, messages = {}, confirms = {}, openPath = nil }
+F.dialog = { answers = {}, messages = {}, confirms = {}, details = {} }
+F.drive = { mounted = true, reachable = false, mountStatus = 1, mounts = '' }
+F.commands, F.sleeps, F.prefs, F.prefWrites = {}, {}, {}, {}
+local prefs = setmetatable({}, {
+    __index = F.prefs,
+    __newindex = function(_, key, value)
+        F.prefWrites[#F.prefWrites + 1] = { key = key, value = value }
+        F.prefs[key] = value
+    end,
+})
+local function execute(command)
+    assert(not inWrite, 'execute inside write access')
+    F.commands[#F.commands + 1] = command
+    if command:find("'/sbin/mount'", 1, true) then
+        local path = assert(command:match(" > '([^']+)'$"))
+        local out = assert(io.open(path, 'wb'))
+        assert(out:write(F.drive.mounts))
+        assert(out:close())
+        return 0
+    elseif command:find("'/usr/bin/nc'", 1, true) == 1 then
+        return F.drive.reachable and 0 or 1
+    elseif command:find("'/usr/bin/osascript'", 1, true) == 1 then
+        F.drive.mountRequested = true
+        return F.drive.mountStatus
+    elseif command:find("'/bin/mv'", 1, true) == 1 then
+        return F.failRename and 1 or os.execute(command)
+    end
+    error('fake: unknown command ' .. command)
+end
+
 local modules = {
     LrApplication = { activeCatalog = function() return catalog end },
     LrDate = {
         currentTime = function() return 0 end,
-        timeToUserFormat = function() F.stampN = (F.stampN or 0) + 1; return string.format('20261010-12000%d', F.stampN) end,
+        timeToUserFormat = function()
+            F.stampN = (F.stampN or 0) + 1
+            return string.format('20261010-12%02d%02d', math.floor(F.stampN / 60), F.stampN % 60)
+        end,
     },
     LrDialogs = {
         message = function(title, msg) F.dialog.messages[#F.dialog.messages + 1] = title .. ': ' .. (msg or '') end,
-        confirm = function(title, msg)
+        confirm = function(title, msg, action, cancel)
             F.dialog.confirms[#F.dialog.confirms + 1] = title
+            F.dialog.details[#F.dialog.details + 1] = { text = msg, action = action, cancel = cancel }
+            if F.dialog.onConfirm then F.dialog.onConfirm() end
             return table.remove(F.dialog.answers, 1) or 'ok'
         end,
-        runOpenPanel = function() return { F.dialog.openPath } end,
     },
     LrTasks = {
         pcall = pcall,
         yield = function() if inWrite then error('yield inside write access') end end,
-        sleep = function() if inWrite then error('sleep inside write access') end end,
+        execute = execute,
+        sleep = function(seconds)
+            assert(not inWrite, 'sleep inside write access')
+            F.sleeps[#F.sleeps + 1] = seconds
+            if F.drive.mountRequested and F.drive.mountDelay then
+                F.drive.mountDelay = F.drive.mountDelay - seconds
+                if F.drive.mountDelay <= 0 then F.drive.mounted = true end
+            end
+        end,
     },
     LrFunctionContext = { postAsyncTaskWithContext = function(_, fn) fn({}) end },
     LrProgressScope = setmetatable({}, { __call = function()
@@ -212,7 +268,14 @@ local modules = {
                  done = function() end }
     end }),
     LrFileUtils = {
-        exists = function(p) local f = io.open(p, 'r'); if f then f:close(); return 'file' end; return false end,
+        exists = function(p)
+            if p == F.drive.inbox and not F.drive.mounted then return false end
+            local dir = io.open(p .. '/.', 'r')
+            if dir then dir:close(); return 'directory' end
+            local file = io.open(p, 'r')
+            if file then file:close(); return 'file' end
+            return false
+        end,
         createDirectory = function(p) os.execute('mkdir -p "' .. p .. '"') end,
         delete = function(p) return os.remove(p) ~= nil end,
     },
@@ -220,7 +283,14 @@ local modules = {
         parent = function(p) return (p:gsub('/[^/]*$', '')) end,
         child = function(p, c) return p .. '/' .. c end,
         leafName = function(p) return p:match('([^/]+)$') end,
+        getStandardFilePath = function(name) assert(name == 'temp'); return '/tmp' end,
     },
+    LrPrefs = { prefsForPlugin = function() return prefs end },
+    LrUUID = { generateUUID = function()
+        local temp = os.tmpname()
+        os.remove(temp)
+        return temp:match('([^/]+)$')
+    end },
 }
 function import(name) return assert(modules[name], 'fake: no module ' .. name) end
 _PLUGIN = { id = 'com.dannywhite.photocull.aicull' }

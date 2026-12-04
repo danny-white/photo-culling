@@ -1,55 +1,58 @@
+import unittest
+
 import numpy as np
 
 from review.autolook import auto_look
 
 
-def ramp(dark, bright):
-    gray = np.tile(np.linspace(dark, bright, 256).round().astype(np.uint8), (130, 1))
-    return np.repeat(gray[..., None], 3, axis=-1)
+def linear_rgb(srgb):
+    linear = np.where(srgb <= 0.04045, srgb / 12.92, ((srgb + 0.055) / 1.055) ** 2.4)
+    return np.rint(linear * 65535).astype(np.uint16)
 
 
-def test_dark_frame_moves_toward_midtone():
-    dark = ramp(12, 75)
-    assert np.median(auto_look(dark)) > np.median(dark) + 20
+def gray_frame(values):
+    gray = np.tile(values, (130, 1))
+    return linear_rgb(np.repeat(gray[..., None], 3, axis=-1))
 
 
-def test_bright_frame_moves_toward_midtone():
-    bright = ramp(185, 240)
-    assert np.median(auto_look(bright)) < np.median(bright) - 8
+class AutoLookTests(unittest.TestCase):
+    def test_low_key_frame_stays_dark(self):
+        values = np.r_[np.linspace(0.008, 0.14, 250), np.linspace(0.26, 0.48, 6)]
+        toned = auto_look(gray_frame(values))
+        self.assertLess(np.median(toned) / 255, 0.23)
 
+    def test_bright_flat_frame_keeps_brightness_and_contrast(self):
+        values = np.linspace(0.80, 0.89, 256)
+        toned = auto_look(gray_frame(values)) / 255
+        self.assertGreaterEqual(toned.mean(), values.mean() - 1 / 255)
+        self.assertLessEqual(toned.std(), values.std() + 1 / 255)
 
-def test_low_contrast_frame_gains_contrast():
-    flat = ramp(110, 135)
-    toned = auto_look(flat)
-    assert np.ptp(toned) > np.ptp(flat) + 8
-    assert abs(np.median(toned) - np.median(flat)) < 8
+    def test_backlit_frame_lifts_shadows_and_retains_highlight_detail(self):
+        values = np.r_[np.linspace(0.10, 0.17, 230), np.linspace(0.54, 1, 26)]
+        toned = auto_look(gray_frame(values)) / 255
+        self.assertGreater(np.median(toned), np.median(values) + 0.02)
+        self.assertGreater(np.ptp(toned[:, -26:]), 0.04)
+        self.assertLess(toned.max(), 1)
 
+    def test_neutrals_stay_neutral_and_tones_keep_their_order(self):
+        toned = auto_look(gray_frame(np.linspace(0.02, 0.98, 256)))
+        np.testing.assert_array_equal(toned[..., 0], toned[..., 1])
+        np.testing.assert_array_equal(toned[..., 1], toned[..., 2])
+        self.assertTrue(np.all(np.diff(toned[0, :, 0].astype(np.int16)) >= 0))
 
-def test_balanced_frame_changes_little_and_keeps_neutrals():
-    balanced = ramp(6, 249)
-    toned = auto_look(balanced)
-    assert np.abs(toned.astype(np.int16) - balanced).mean() < 6
-    np.testing.assert_array_equal(toned[..., 0], toned[..., 1])
-    np.testing.assert_array_equal(toned[..., 1], toned[..., 2])
-    assert np.all(np.diff(toned[0, :, 0].astype(np.int16)) >= 0)
+    def test_output_is_repeatable_in_range_and_keeps_input(self):
+        rgb = np.random.default_rng(222).integers(0, 65536, (137, 320, 3), dtype=np.uint16)
+        original = rgb.copy()
+        toned = auto_look(rgb)
+        self.assertEqual(toned.dtype, np.uint8)
+        self.assertEqual(toned.shape, rgb.shape)
+        self.assertTrue(0 <= toned.min() <= toned.max() <= 255)
+        np.testing.assert_array_equal(toned, auto_look(rgb))
+        np.testing.assert_array_equal(rgb, original)
 
-
-def test_output_is_repeatable_in_range_and_keeps_input():
-    rgb = np.random.default_rng(222).integers(0, 256, (137, 320, 3), dtype=np.uint8)
-    original = rgb.copy()
-    toned = auto_look(rgb)
-    assert toned.dtype == np.uint8
-    assert toned.shape == rgb.shape
-    assert 0 <= toned.min() <= toned.max() <= 255
-    np.testing.assert_array_equal(toned, auto_look(rgb))
-    np.testing.assert_array_equal(rgb, original)
-
-
-def test_chroma_keeps_its_direction_under_vibrance():
-    rgb = ramp(80, 170)
-    rgb[..., 0] += 36
-    rgb[..., 1] += 12
-    toned = auto_look(rgb).astype(np.int16)
-    # The same R-G to G-B ratio, within 8-bit rounding.
-    np.testing.assert_allclose(toned[..., 0] - toned[..., 1],
-                               2 * (toned[..., 1] - toned[..., 2]), atol=2)
+    def test_chroma_keeps_its_direction(self):
+        ramp = np.linspace(0.2, 0.65, 256)
+        srgb = np.stack([ramp + 0.12, ramp + 0.04, ramp], axis=-1)[None, ...]
+        toned = auto_look(linear_rgb(srgb)).astype(np.int16)
+        np.testing.assert_allclose(toned[..., 0] - toned[..., 1],
+                                   2 * (toned[..., 1] - toned[..., 2]), atol=2)

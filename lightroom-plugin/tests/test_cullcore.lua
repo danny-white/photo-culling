@@ -23,6 +23,9 @@ do
     eq('ai caption, CRLF stripped', r.caption, 'A caption.')
     eq('ai header skipped', C.parseAILine('#cull-decisions v1'), nil)
     eq('ai blank skipped', C.parseAILine(''), nil)
+    eq('ai: missing caption column', C.parseAILine('f\tx.ARW\tYellow\tkw'), nil)
+    eq('ai: empty folder', C.parseAILine('\tx.ARW\t\tkw\ttext'), nil)
+    eq('ai: a catalog row has too many columns', C.parseAILine('f\tx.ARW\t1\t0\tyou\t'), nil)
     local _, r2 = C.parseAILine('f\tx.ARW\t\t\t')
     eq('ai empty caption', r2.caption, '')
 end
@@ -110,6 +113,83 @@ do
     eq('CRLF after the note', c, 'AI one.')
 end
 
+-- replay the 29 Nov caption writes ---------------------------------------------------------
+do
+    local git = assert(io.popen('git show d4851ee:lightroom-plugin/AICull.lrplugin/CullCore.lua', 'r'))
+    local old = assert(loadstring(git:read('*a')))()
+    git:close()
+    local input = io.open('/mnt/Passport_AICullInbox/applied/20261129-172236-20261129-172022-catalog.tsv', 'r')
+    local examples = {}
+    local function remember(line)
+        local flags = line:match('^[^\t]+\t[^\t]+\t[^\t]+\t[^\t]+\t(.*)$')
+        if flags then examples[flags] = line end
+    end
+    if input then
+        eq('29 Nov input header', input:read('*l'), C.CATALOG_HEADER)
+        for line in input:lines() do remember(line) end
+        input:close()
+    else
+        print('29 Nov input unavailable. Replaying its five ownership combinations.')
+        for _, flags in ipairs({ '\t', 'you\t', 'you\tyou', '\tyou', 'phone\t' }) do
+            remember('test\tphoto.jpg\t0\t0\t' .. flags)
+        end
+    end
+    local cases = 0
+    local before, after = 'Old AI sentence.', 'Restored AI sentence.'
+    local mine = 'My text.  '
+    for flags, line in pairs(examples) do
+        cases = cases + 1
+        local _, parsed = old.parseAILine(line)
+        eq('2.3 read ownership columns as a caption', parsed.caption, flags)
+        for _, state in ipairs({
+            { 'empty', '', nil, after },
+            { 'previous AI', before, before, after },
+            { 'mixed text', mine .. before .. '  My ending.', before, mine .. after .. '  My ending.' },
+            { 'AI after my text', mine .. before, before, mine .. after },
+            { 'AI before my text', before .. '  ' .. mine, before, after .. '  ' .. mine },
+            { 'own text', mine, nil, mine },
+            { 'burst note', NOTE .. '\n' .. before, before, NOTE .. '\n' .. after },
+        }) do
+            local name, original, previous, expected = unpack(state)
+            local broken, junk = old.mergeCaption(original, previous, parsed.caption, nil, 'keep')
+            for _, trims in ipairs({ false, true }) do
+                local label = string.format('%s %q, trim %s', name, flags, tostring(trims))
+                local current = trims and broken:match('^%s*(.-)%s*$') or broken
+                local caption, store = C.repairCaption(current, junk, after)
+                if name == 'own text' then
+                    eq(label .. ' caption write', caption, nil)
+                    eq(label .. ' stored field', store, C.YOURS)
+                elseif trims and flags == '\t' and (name == 'AI after my text' or name == 'AI before my text') then
+                    eq(label .. ' caption write', caption, nil)
+                    eq(label .. ' stored field', store, nil)
+                else
+                    if trims and name == 'AI before my text' then expected = expected:match('^(.-)%s*$') end
+                    eq(label .. ' caption write', caption, expected)
+                    eq(label .. ' stored field', store, after)
+                end
+            end
+        end
+    end
+    eq('all 29 Nov ownership combinations replayed', cases, 5)
+    eq('trimmed trailing junk alongside my text', C.repairCaption(mine .. 'phone', 'phone\t', after), mine .. after)
+    eq('trimmed leading junk alongside my text', C.repairCaption('you  ' .. mine, '\tyou', after), after .. '  ' .. mine)
+    eq('burst note keeps its original line ending', C.repairCaption(NOTE .. '\r\nyou', 'you\t', after), NOTE .. '\r\n' .. after)
+    local left, store, reason = C.repairCaption('You edited this while at the bayou', 'you\t', after)
+    eq('edited caption not written', left, nil)
+    eq('edited caption clears the hidden field', store, nil)
+    eq('edited caption reason', reason, 'caption no longer matches the junk text')
+    eq('ambiguous tabs are left alone', C.repairCaption('My\ttext\t', '\t', after), nil)
+    eq('a vanished tab has no replacement position', C.repairCaption('My text.', '\t', after), nil)
+    eq('trimmed junk inside a sentence is left alone', C.repairCaption('Here is my phone photo.', 'phone\t', after), nil)
+    eq('repair file header', C.isRepairHeader('#caption-repair v1\r'), true)
+    eq('repair file requires its own header', C.isRepairHeader(C.CATALOG_HEADER), false)
+    eq('repair row rejects an empty caption', C.parseRepairLine('f\tx.ARW\t '), nil)
+    eq('repair row rejects a tab in the caption', C.parseRepairLine('f\tx.ARW\tWord\tword'), nil)
+    local key, row = C.parseRepairLine('f\tx.ARW\tThe sentence.\r')
+    eq('repair row key', key, 'f/x.ARW')
+    eq('repair row sentence', row.caption, 'The sentence.')
+end
+
 -- flags and stars --------------------------------------------------------------------------
 do
     local a, m = C.decideFlag(0, nil, -1)
@@ -146,26 +226,69 @@ eq('catalog: you changed a phone flag', C.catalogLine('f', 'x.ARW', 1, 0, -1, ni
 eq('catalog: phone hero', C.catalogLine('f', 'x.ARW', 1, 5, 1, 5), 'f\tx.ARW\t1\t5\tphone\tphone')
 eq('catalog: unflagged, your stars', C.catalogLine('f', 'x.ARW', 0, 3, nil, nil), 'f\tx.ARW\t0\t3\t\tyou')
 
--- the launch offer
+-- Passport's macOS mount table
 do
-    local byKey = { ['2026-10-01/A.ARW'] = {}, ['2026-09-29/B.ARW'] = {}, ['2026-10-01/C.ARW'] = {}, ['/x'] = {} }
-    local folders, set = C.foldersOf(byKey)
-    eq('folders: distinct, sorted', table.concat(folders, ','), '2026-09-29,2026-10-01')
-    eq('folders: as a set', set['2026-10-01'], true)
-    local title, info = C.offerText(26, folders, 32)
-    eq('offer title', title, '26 phone culls are waiting from Culling Bay')
-    eq('offer names the shoots', info:sub(1, 49), 'From 2026-09-29, 2026-10-01 (32 photos in this ca')
-    title, info = C.offerText(1, { 'a', 'b', 'c', 'd' }, 1)
-    eq('offer title, one', title, '1 phone cull is waiting from Culling Bay')
-    eq('offer, many shoots', info:sub(1, 30), 'From a to d (1 photo in this c')
-    eq('offer: no people, no mention', select(2, C.offerText(26, folders, 32, 0)):find('People', 1, true), nil)
-    title, info = C.offerText(26, folders, 32, 5)
-    eq('offer with people: same title', title, '26 phone culls are waiting from Culling Bay')
-    eq('offer with people: says so', info:find('Also waiting: People keywords for 5 photos.', 1, true) ~= nil, true)
-    title, info = C.offerText(0, {}, 0, 1)
-    eq('offer, people only', title, 'People keywords are waiting from Culling Bay for 1 photo')
-    eq('offer, people only: keeps your own', info:find('keywords you added yourself are kept', 1, true) ~= nil, true)
-    eq('offer, people only: asks first', info:find('Nothing changes unless you say so', 1, true) ~= nil, true)
+    local mount = C.parsePassportMount
+    eq('mount: Bonjour name and guest',
+        mount('/dev/disk3s1 on / (apfs, local)\n//guest@SomeHost._smb._tcp.local/Passport on /Volumes/Passport (smbfs, nodev, nosuid, mounted by danny)\n'),
+        'smb://SomeHost._smb._tcp.local/Passport')
+    eq('mount: empty password',
+        mount('//GUEST:@host/Passport on /Volumes/Passport (smbfs, nodev, nosuid)'),
+        'smb://host/Passport')
+    eq('mount: discard domain, username, and password',
+        mount('//WORKGROUP;danny:p%40ss@passport.local/Passport on /Volumes/Passport (smbfs, nodev)'),
+        'smb://passport.local/Passport')
+    eq('mount: anonymous and IPv6',
+        mount('//[fe80::1234]/Passport on /Volumes/Passport (smbfs, nodev)'),
+        'smb://[fe80::1234]/Passport')
+    eq('mount: host for nc has no IPv6 brackets', C.passportHost('smb://[fe80::1234]/Passport'), 'fe80::1234')
+    eq('mount: share spaces are escaped',
+        mount('//guest@host/My Photos on /Volumes/Passport (smbfs, nodev)'),
+        'smb://host/My%20Photos')
+    eq('mount: preserve URL-encoded share',
+        mount('//host/Photo%20Share on /Volumes/Passport (smbfs)'), 'smb://host/Photo%20Share')
+    eq('mount: other mount point ignored',
+        mount('//guest@host/Passport on /Volumes/Passport-1 (smbfs, nodev)'), nil)
+    eq('mount: non-SMB mount ignored',
+        mount('/dev/disk4s1 on /Volumes/Passport (exfat, local)'), nil)
+    eq('mount: a saved URL with credentials is rejected', C.passportHost('smb://user:pass@host/Passport'), nil)
+    eq('mount: a host cannot be an nc option', C.passportHost('smb://-host/Passport'), nil)
+    eq('mount: a saved share cannot inject AppleScript', C.passportHost('smb://host/Pass"port'), nil)
+    eq('mount: nc checks a Bonjour service by its .local name',
+        C.reachableHost(C.passportHost('smb://MyCloudEX2Ultra._smb._tcp.local/Passport')), 'MyCloudEX2Ultra.local')
+    eq('mount: nc keeps a trailing-dot Bonjour name usable',
+        C.reachableHost('MyCloudEX2Ultra._smb._tcp.local.'), 'MyCloudEX2Ultra.local')
+    eq('mount: nc uses a plain host as it is', C.reachableHost('passport.local'), 'passport.local')
+    eq('mount: nc uses an IPv6 address as it is', C.reachableHost('fe80::1234'), 'fe80::1234')
+end
+
+-- People fallback to a unique twin only when there is no exact row.
+do
+    local rows = {
+        ['shoot/IMG_1.JPG'] = { names = { 'Alex' } },
+        ['shoot/IMG_2.JPG'] = { names = { 'Alex' } },
+        ['shoot/IMG_2.ARW'] = { names = {} },
+        ['shoot/IMG_3.JPG'] = { names = { 'Alex' } },
+        ['shoot/IMG_4.JPG'] = { names = { 'Alex' } },
+        ['shoot/IMG_5.JPG'] = { names = { 'Alex' } },
+        ['shoot/IMG_6.JPG'] = { names = { 'Sam' } },
+        ['shoot/IMG_6.JPEG'] = { names = { 'Alex' } },
+        ['shoot/IMG_7.JPG'] = { names = {} },
+    }
+    local twins = C.peopleTwins(rows, {
+        'shoot/img_1.arw', 'other/img_1.arw', 'shoot/IMG_2.ARW',
+        'shoot/IMG_3.ARW', 'shoot/IMG_3.jpg', 'other/IMG_4.ARW',
+        'shoot/IMG_5.JPG', 'shoot/IMG_5.ARW', 'shoot/IMG_6.ARW', 'shoot/IMG_7.ARW',
+    })
+    eq('twin: case-insensitive base name', table.concat(twins['shoot/img_1.arw'], '|'), 'Alex')
+    eq('twin: even an empty exact row wins', twins['shoot/IMG_2.ARW'], nil)
+    eq('twin: ambiguous stem', twins['shoot/IMG_3.ARW'], nil)
+    eq('twin: no match outside the folder', twins['other/IMG_4.ARW'], nil)
+    eq('twin: an exact catalog match stays on that photo', twins['shoot/IMG_5.ARW'], nil)
+    eq('twin: two source rows for one twin combine names', table.concat(twins['shoot/IMG_6.ARW'], '|'), 'Alex|Sam')
+    eq('twin: an empty row can clear the twin', #twins['shoot/IMG_7.ARW'], 0)
+    eq('twin: multiple catalog photos for a key are ambiguous',
+        next(C.peopleTwins(rows, { 'shoot/img_1.arw', 'shoot/img_1.arw' })), nil)
 end
 
 -- people.tsv: the rows ------------------------------------------------------------------------
@@ -271,6 +394,31 @@ do
     p = C.peoplePlan({}, 'Alex', {})
     eq('plan: set by us, gone by hand, no longer wanted: just forget it', #p.add + #p.remove, 0)
     eq('plan: ... forgotten', p.store, nil)
+end
+
+-- The 235 photos the 1 Dec sync marked [yours] while their caption was still 29 Nov junk.
+do
+    local after = 'A dog runs on the beach.'
+    local NOTE = C.NOTE_PREFIX .. 'DSC00001'
+    local key, row = C.parseRepairLine('2026-11-25\tDSC1.ARW\t' .. after .. '\tyours-1dec')
+    eq('1 Dec: flagged repair row parses', key, '2026-11-25/DSC1.ARW')
+    eq('1 Dec: ... and carries the flag', row.yoursJunk, true)
+    eq('1 Dec: a plain repair row has no flag', select(2, C.parseRepairLine('f\tx.ARW\t' .. after)).yoursJunk, false)
+    eq('1 Dec: an unknown 4th field is refused', C.parseRepairLine('f\tx.ARW\t' .. after .. '\tother'), nil)
+    for _, cap in ipairs({ 'you', 'phone', '', '  ', 'you\tyou', 'you you' }) do
+        eq('1 Dec: leftover ' .. string.format('%q', cap) .. ' is restored',
+            C.repairCaption(cap, C.YOURS, after, true), after)
+    end
+    eq('1 Dec: the burst note stays', C.repairCaption(NOTE .. '\nyou', C.YOURS, after, true), NOTE .. '\n' .. after)
+    local left, store, reason = C.repairCaption('Thank you', C.YOURS, after, true)
+    eq('1 Dec: text Danny wrote is left', left, nil)
+    eq('1 Dec: ... and stays his', store, C.YOURS)
+    eq('1 Dec: ... with a reason', reason, 'caption no longer matches the junk text')
+    eq('1 Dec: a [yours] caption without the flag is never touched',
+        C.repairCaption('you', C.YOURS, after, false), nil)
+    eq('1 Dec: isMarkedYoursJunk needs [yours]', C.isMarkedYoursJunk('you', 'An old AI sentence.'), false)
+    local _, _, why = C.repairCaption('you', C.YOURS, '', true)
+    eq('1 Dec: no sentence, no change', why, 'no AI sentence')
 end
 
 print(string.format('%d passed, %d failed', passed, failed))

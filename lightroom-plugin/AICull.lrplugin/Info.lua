@@ -1,13 +1,7 @@
 --[[
-  AI Cull Sync -- Lightroom Classic plugin.
-
-  Applies photo_cull's AI keywords and caption (never a colour label), plus your phone culls from
-  Culling Bay Mobile (pick/reject flags, stars, burst notes) and the people you named there (as
-  People > name keywords), and offers waiting phone culls and people when Lightroom starts. It
-  never overwrites a flag,
-  rating or caption text you set by hand, and never removes a keyword it did not add: hidden
-  plugin fields (AICullMetadata.lua) record what the plugin itself wrote, and only that is ever
-  replaced. No "Read Metadata from File".
+  AI Cull Sync 2.4.1 for Lightroom Classic.
+  Offers waiting Culling Bay data at launch and from the Library menu.
+  The catalog's hidden fields track the metadata the plug-in writes.
 ]]
 return {
     LrSdkVersion        = 12.0,
@@ -15,11 +9,11 @@ return {
     LrToolkitIdentifier = 'com.dannywhite.photocull.aicull',
     LrPluginName        = 'AI Cull Sync',
     LrMetadataProvider  = 'AICullMetadata.lua',
-    LrInitPlugin        = 'Startup.lua',     -- offers waiting phone culls when Lightroom starts
+    LrInitPlugin        = 'Startup.lua',     -- checks for waiting data when Lightroom starts
     LrForceInitPlugin   = true,              -- ...which needs the plugin loaded at launch, not on first use
     LrLibraryMenuItems  = {
         {
-            title = 'Sync AI Cull Data (AI + phone culls)…',
+            title = 'Sync with Culling Bay…',
             file  = 'SyncAICull.lua',
         },
         {
@@ -27,5 +21,5 @@ return {
             file  = 'SemanticSearch.lua',
         },
     },
-    VERSION = { major = 2, minor = 3, revision = 0 },
+    VERSION = { major = 2, minor = 4, revision = 1 },
 }

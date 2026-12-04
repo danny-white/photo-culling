@@ -6,35 +6,31 @@ import Photos
 /// calls are here.
 @MainActor
 final class PhotoLibraryExportService: PhotoExportService {
-    /// A failure with a sentence for the save sheet.
-    private struct Failure: LocalizedError {
-        let errorDescription: String?
-    }
-
     func requestAddPermission() async -> Bool {
         let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
         return status == .authorized || status == .limited
     }
 
-    func download(_ item: SaveItem) async throws -> URL {
+    func download(_ item: SaveItem) async throws -> (file: URL, response: HTTPURLResponse) {
         var request = URLRequest(url: item.url)
         request.cachePolicy = .reloadIgnoringLocalCacheData
         let (downloaded, response) = try await URLSession.shared.download(for: request)
         let fileManager = FileManager.default
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            try? fileManager.removeItem(at: downloaded)
-            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-            throw Failure(errorDescription: status == 404
-                ? "That photo isn’t on the server any more."
-                : "The server couldn’t send that photo (HTTP \(status)).")
-        }
+        defer { try? fileManager.removeItem(at: downloaded) }
+        try Task.checkCancellation()
+        guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
         // A folder of its own, so the file keeps its real name and is easy to clean up.
         let folder = fileManager.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try fileManager.createDirectory(at: folder, withIntermediateDirectories: true)
         let name = URL(fileURLWithPath: item.filename).lastPathComponent
         let file = folder.appendingPathComponent(name.isEmpty ? "photo" : name)
-        try fileManager.moveItem(at: downloaded, to: file)
-        return file
+        do {
+            try fileManager.moveItem(at: downloaded, to: file)
+        } catch {
+            remove(file: file)
+            throw error
+        }
+        return (file, http)
     }
 
     func addPhoto(file: URL, filename: String) async throws {

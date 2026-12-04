@@ -480,12 +480,43 @@ per day. Opening a day, both lay the queued taps for it over what `day/<day>` re
 | `GET /m/api/export/<id>?s=original` | The original file untouched (a RAW for editing), always a download, `Content-Disposition` carries the file name |
 
 Add `look=auto` to apply the PC Auto look to rendered RAW exports, at full or large size.
-The server applies the look after the camera-white-balanced decode and before resizing.
-JPEG quality, EXIF, and download behavior are the same as for the plain render.
+The server decodes with the camera's white balance and extra highlight headroom, then applies
+the look before resizing. Combine it with `gps=0` to keep the capture date and omit location.
 Omit `look` for plain. Other values also give plain. The server ignores `look` for
-`s=original` and for non-RAW files. Full-size JPEG and HEIC exports still return the original bytes.
+`s=original` and for non-RAW files.
+
+Add `gps=0` to any export to remove location metadata and keep the capture date. A rendered JPEG
+omits the GPS IFD. A JPEG, HEIC or HEIF served in its original format is stripped in a temporary
+copy using ExifTool. The copy keeps capture dates, orientation and color metadata. The source file
+stays untouched. `s=original&gps=0` returns `415 {error}` for formats that cannot be stripped safely,
+including RAW. If stripping or verification fails, the route returns `415 {error}`.
+A successful `gps=0` response carries `X-Culling-Bay-Location: removed` and `Cache-Control: no-store`.
+Omitting `gps` or using `gps=1` keeps the usual export metadata.
 
 Unknown ids give `404` JSON `{error}`; a file that won't decode gives `415` JSON `{error}`.
+
+## Import status
+
+`GET /m/api/ingest-status` returns the watcher's current step and most recent finished import.
+It reads `ingest-status.json` beside the photo database. All timestamps are ISO 8601 in UTC.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `state` | string | `running`, `waiting_copy`, `idle`, or `stalled` |
+| `folder` | string? | Shoot folder name, such as `2026-11-30`. Null when idle. |
+| `step` | string? | Current step, such as `faces`. Null when idle or waiting for a copy. |
+| `step_number`, `step_total` | int? | Current step (1-based) and number of steps in a full import. Retry visits may finish after tagging. |
+| `done`, `total` | int? | Photos attempted and queued for the current step when it reports counts. Null until counts are available. |
+| `started_at` | string? | When the current folder's import started. |
+| `updated_at` | string? | When the watcher last wrote status. |
+| `last` | object? | `{folder, finished_at, photo_count}` for the most recent folder the watcher marked finished. The count is the number of photo files in that import's folder. |
+
+The watcher shows one folder at a time and gives an active import priority over folders still
+being copied. It keeps the running state between folders in the same pass. A running step refreshes
+the timestamp about every 10 seconds. The route returns
+`stalled` if a running update is over 20 minutes old and keeps the folder, step and last import in
+the response. A missing or unreadable status file gives `200` with `state: "idle"` and null fields.
+`last` first becomes available when the watcher finishes a folder after this feature is installed.
 
 ## Pipeline health (for the Pi status page, not the app)
 

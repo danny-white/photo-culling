@@ -8,15 +8,14 @@ struct ExportLaunch: Identifiable {
     let model: ExportModel
 }
 
-/// The sheet for saving photos to the library, or sharing one (decision N8). A RAW asks once
-/// whether to use the JPEG or the RAW; then the download runs with its progress, and a denied
-/// Photos permission says so with a button to Settings.
+/// Save photos to the library or prepare files for the system share sheet.
 @MainActor
 struct ExportSheet: View {
     let model: ExportModel
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
     @State private var choice: RawChoice?
+    @State private var shareRequested = false
     @State private var showsShareSheet = false
 
     init(launch: ExportLaunch) {
@@ -32,7 +31,9 @@ struct ExportSheet: View {
     var body: some View {
         NavigationStack {
             VStack(alignment: .leading, spacing: 20) {
-                if model.needsChoice {
+                if model.action == .share && !model.hasStarted {
+                    shareOptions
+                } else if model.needsChoice {
                     rawChoice
                 } else {
                     progress
@@ -52,7 +53,7 @@ struct ExportSheet: View {
         .presentationDetents([.medium, .large])
         // Dismissing the sheet cancels this, and the download stops with it.
         .task(id: choice) {
-            guard !model.hasStarted else { return }
+            guard model.action != .share, !model.hasStarted else { return }
             if model.needsChoice {
                 guard let choice else { return }
                 await model.run(choice: choice)
@@ -60,26 +61,46 @@ struct ExportSheet: View {
                 await model.run()
             }
         }
-        .onChange(of: model.shareFile) { _, file in
-            showsShareSheet = file != nil
+        .task(id: shareRequested) {
+            guard shareRequested else { return }
+            await model.run()
+        }
+        .onChange(of: model.shareFiles.isEmpty) { _, isEmpty in
+            showsShareSheet = !isEmpty
         }
         .sheet(isPresented: $showsShareSheet, onDismiss: {
             model.finishSharing()
             dismiss()
         }) {
-            if let file = model.shareFile {
-                ActivityView(items: [file])
-            }
+            ActivityView(items: model.shareFiles)
         }
         .onDisappear { model.finishSharing() }
         .sensoryFeedback(.success, trigger: succeeded)
+    }
+
+    private var shareOptions: some View {
+        @Bindable var model = model
+        return VStack(alignment: .leading, spacing: 16) {
+            Toggle("Remove location", isOn: $model.removeLocation)
+            if let message = model.shareLimitMessage {
+                Text(message)
+                    .foregroundStyle(.secondary)
+            }
+            Button {
+                shareRequested = true
+            } label: {
+                Text(model.photos.count == 1 ? "Share photo" : "Share \(model.photos.count) photos")
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(model.shareLimitMessage != nil || model.photos.isEmpty)
+        }
     }
 
     // MARK: RAW or JPEG
 
     private var rawChoice: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text(model.action == .save ? "Save RAWs as:" : "Share the RAW as:")
+            Text("Save RAWs as:")
                 .font(.headline)
             Button { choice = .jpeg } label: {
                 choiceLabel("JPEG", "The full-size picture, dated when it was taken.")
@@ -130,8 +151,8 @@ struct ExportSheet: View {
                     .foregroundStyle(.secondary)
             }
         } else if model.isRunning || !model.hasStarted {
-            ProgressView()
-            Text("Preparing the picture…")
+            ProgressView(value: model.progress.fraction)
+            Text("Preparing \(min(model.progress.done + 1, model.progress.total)) of \(model.progress.total)…")
         } else {
             Text(model.message)
         }
