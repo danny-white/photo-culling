@@ -1,4 +1,4 @@
--- AI Cull Sync checks Passport once after Lightroom opens the catalog.
+-- AI Cull Sync 2.4 checks Passport once after Lightroom opens the catalog.
 
 local LrFunctionContext = import 'LrFunctionContext'
 local LrTasks           = import 'LrTasks'

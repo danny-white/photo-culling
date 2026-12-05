@@ -1,6 +1,6 @@
 --[[
-  AI Cull Sync checks the Passport inbox at launch and from the Library menu.
-  One offer covers metadata sync and Lightroom Auto exports.
+  AI Cull Sync 2.4 checks the Passport inbox at launch and from the Library menu.
+  One offer covers phone culls, AI captions and keywords, and People keywords.
   CullCore protects hand-set metadata. A complete sync writes a receipt when needed
   and a whole-catalog read-back. AI rows for absent photos stay in pending-waiting.tsv.
 ]]
@@ -16,7 +16,6 @@ local LrPrefs           = import 'LrPrefs'
 local LrUUID            = import 'LrUUID'
 
 local Core = require 'CullCore'
-local LightroomAuto = require 'LightroomAuto'
 
 local M = {}
 M.INBOX               = '/Volumes/Passport/AICullInbox'
@@ -581,18 +580,10 @@ local function apply(context, work)
     local cok, cinfo = writeCatalog(catalog, work.photos, M.INBOX, stamp)
     notes[#notes + 1] = cok and string.format('Flags and ratings of %d photo(s) sent back to Culling Bay.', cinfo)
         or ('Could not write the catalog file for Culling Bay: ' .. tostring(cinfo))
-    if #work.autoRequests > 0 then
-        -- Keep the selection under plug-in control while Develop Auto runs.
-        local autoProgress = LrDialogs.showModalProgressDialog {
-            title = 'Exporting Lightroom Auto JPEGs', functionContext = context,
-        }
-        notes[#notes + 1] = LightroomAuto.apply(catalog, work.autoRequests, work.autoCount, autoProgress)
-        autoProgress:done()
-    end
     LrDialogs.message('AI Cull Sync complete', summary .. '\n\n' .. table.concat(notes, '\n'))
 end
 
-local function offerText(phone, ai, people, repairs, auto)
+local function offerText(phone, ai, people, repairs)
     local items = {}
     if phone > 0 then items[#items + 1] = string.format('%d phone cull%s', phone, phone == 1 and '' or 's') end
     if ai > 0 then
@@ -602,9 +593,6 @@ local function offerText(phone, ai, people, repairs, auto)
     if repairs > 0 then
         items[#items + 1] = string.format('repairs for %d caption%s from the 29 Nov sync',
             repairs, repairs == 1 and '' or 's')
-    end
-    if auto > 0 then
-        items[#items + 1] = string.format('Lightroom Auto JPEGs for %d photo%s', auto, auto == 1 and '' or 's')
     end
     local last = table.remove(items)
     local text = last
@@ -630,7 +618,6 @@ local function check(context, interactive)
     local waiting = readInbox(Core.WAITING_FILE, Core.parseAILine, aiHeaderOK, skipped, true)
     local people = readInbox(Core.PEOPLE_FILE, Core.parsePeopleLine, Core.isPeopleHeader, skipped)
     local repair = readInbox(Core.REPAIR_FILE, Core.parseRepairLine, Core.isRepairHeader, skipped, true)
-    local autoRequests, autoCount = LightroomAuto.read(M.INBOX, skipped)
     local warning = #skipped > 0 and ('Skipped inbox files: ' .. table.concat(skipped, ', ') .. '.')
     local function nothingWaiting(missingRepairs)
         if interactive then
@@ -641,7 +628,7 @@ local function check(context, interactive)
             LrDialogs.message('AI Cull Sync', warning and (message .. '\n\n' .. warning) or message)
         end
     end
-    if decisions.count + pending.count + waiting.count + people.count + autoCount == 0 and not repair.path then
+    if decisions.count + pending.count + waiting.count + people.count == 0 and not repair.path then
         nothingWaiting()
         return
     end
@@ -655,27 +642,20 @@ local function check(context, interactive)
 
     local catalog = LrApplication.activeCatalog()
     local photos = catalog:getAllPhotos()
-    if #photos == 0 and autoCount == 0 then
+    if #photos == 0 then
         nothingWaiting()
         return
     end
-    local raw = #photos > 0 and catalog:batchGetRawMetadata(photos, { 'path', 'isVirtualCopy' }) or {}
-    local captionProps = #photos > 0 and catalog:batchGetPropertyForPlugin(photos, _PLUGIN, { 'aiCaption' }) or {}
-    local keysByPhoto, catalogKeys, masters = {}, {}, {}
+    local raw = catalog:batchGetRawMetadata(photos, { 'path', 'isVirtualCopy' })
+    local captionProps = catalog:batchGetPropertyForPlugin(photos, _PLUGIN, { 'aiCaption' })
+    local keysByPhoto, catalogKeys = {}, {}
     for _, photo in ipairs(photos) do
-        local meta = raw[photo] or {}
-        local folder, file = (meta.path or ''):match('([^/\\]+)[/\\]([^/\\]+)$')
+        local folder, file = ((raw[photo] or {}).path or ''):match('([^/\\]+)[/\\]([^/\\]+)$')
         if folder then
             local key = folder .. '/' .. file
             keysByPhoto[photo] = key
             catalogKeys[#catalogKeys + 1] = key
-            if autoCount > 0 and not meta.isVirtualCopy then
-                if masters[key] == nil then masters[key] = photo else masters[key] = false end
-            end
         end
-    end
-    for _, request in ipairs(autoRequests) do
-        for _, row in ipairs(request.rows) do row.photo = masters[row.key] end
     end
     local decPhotos, decCount = phonePhotos(catalog, decisions.rows)
     local twins = people.count > 0 and Core.peopleTwins(people.rows, catalogKeys) or {}
@@ -714,11 +694,11 @@ local function check(context, interactive)
     end
 
     local peopleCount = peopleWaiting(catalog, peoplePhotos, namesByPhoto)
-    if decCount + aiCount + peopleCount + repairCount + autoCount == 0 then
+    if decCount + aiCount + peopleCount + repairCount == 0 then
         nothingWaiting(missingRepairs)
         return
     end
-    if LrDialogs.confirm(offerText(decCount, aiCount, peopleCount, repairCount, autoCount), warning or '', 'Apply', 'Not now') ~= 'ok' then
+    if LrDialogs.confirm(offerText(decCount, aiCount, peopleCount, repairCount), warning or '', 'Apply', 'Not now') ~= 'ok' then
         return
     end
 
@@ -728,8 +708,7 @@ local function check(context, interactive)
     end
     apply(context, { catalog = catalog, photos = photos, targets = targets, aiRows = aiRows,
         pending = pending, waiting = waiting, waitingLines = waitingLines, decisions = decisions, people = people,
-        repair = repair, repairCount = repairCount, missingRepairs = missingRepairs,
-        autoRequests = autoRequests, autoCount = autoCount })
+        repair = repair, repairCount = repairCount, missingRepairs = missingRepairs })
 end
 
 local checking = false

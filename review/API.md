@@ -5,8 +5,7 @@ The native app (`ios/`) is a front end over the same `/m/api` routes as the web 
 (`test_contract_*`) fails if one of these shapes changes, so change both together.
 
 Base URL: `http://100.82.57.4:8000` (Tailscale; plain HTTP, allowed in the app's Info.plist).
-Writes need the header `X-Culling-Bay: 1` and a JSON body. Lightroom Auto uses the request
-formats in its section below.
+Writes need the header `X-Culling-Bay: 1` and a JSON body.
 
 **Caching.** JSON GETs carry an `ETag` and `Cache-Control: no-cache`. Send `If-None-Match` and
 a `304` comes back with no body when nothing changed. Pictures (`/m/api/img`) are
@@ -495,31 +494,6 @@ A successful `gps=0` response carries `X-Culling-Bay-Location: removed` and `Cac
 Omitting `gps` or using `gps=1` keeps the usual export metadata.
 
 Unknown ids give `404` JSON `{error}`; a file that won't decode gives `415` JSON `{error}`.
-
-### Lightroom Auto exports
-
-- `POST /m/api/lr-auto` takes `Content-Type: application/json` and
-  `{"ids":[...],"size":"large","remove_location":true}`
-  and returns `201 {id, count, not_in_lightroom}`. Use 1–50 photo IDs. Repeated IDs are included
-  once, in first-seen order. `large` sets a 3000 px long edge and `full` keeps full size.
-  `remove_location` takes a boolean. `not_in_lightroom` is the list of requested photo IDs
-  absent from the last recorded Lightroom state. Those photos are still queued. Invalid input
-  returns `400`, unknown photo IDs return `404`, and an unavailable inbox returns `503`.
-- `GET /m/api/lr-auto` returns `{requests: [{id, created_at, count, state, done_at, files}]}`
-  in newest-first order. Times are ISO 8601 in UTC. A `waiting` request has `done_at: null`
-  and `files: [{photo_id}]`. A `done` request returns each file as `{photo_id, url}`,
-  `{photo_id, state: "missing"}`, or `{photo_id, state: "failed", error}`.
-- `GET /m/api/lr-auto/<id>/<jpeg>` downloads a JPEG listed in the finished request. Unknown
-  IDs, unsafe names, and JPEGs without a finished result return `404`.
-- `DELETE /m/api/lr-auto/<id>` takes no body, removes the waiting or finished request, and returns `204`.
-  An unknown request returns `404`. Virtual copies can be removed in Lightroom.
-
-The PC publishes one folder per request under `AICullInbox/lr-auto/`. `request.tsv` has a
-`#lr-auto-request v1` header, a `#size=` line with `0` for full size, a `#remove_location=` line
-with `0` or `1`, then tab-separated shoot folders and file names. The PC saves the matching
-photo IDs in `ids.json` for the API. Lightroom writes the JPEGs and publishes `done.tsv` last.
-Its `#lr-auto-done v1` header is followed by tab-separated shoot folder, file name, and JPEG
-name, `missing`, or `failed: <reason>`.
 
 ## Import status
 

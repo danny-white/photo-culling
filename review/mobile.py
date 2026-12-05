@@ -17,14 +17,12 @@ import logging
 import mimetypes
 import os
 import re
-import shutil
 import sqlite3
 import subprocess
 import tempfile
 import threading
 import time
 import urllib.request
-import uuid
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -58,11 +56,6 @@ RECEIPT_RE = re.compile(r"^(\d{8}-\d{6})-(receipt|catalog)\.tsv$")   # the plugi
 LOST_AFTER = timedelta(seconds=60)                   # sent this long before a receipt that lacks it
 IMG_EDGE = {"thumb": 320, "view": 1616}   # 1616 = the embedded preview's full width
 FACE_EDGE = {"small": 160, "large": 480}  # a face's square picture, in px
-LR_AUTO_REQUEST = "#lr-auto-request v1"
-LR_AUTO_DONE = "#lr-auto-done v1"
-LR_AUTO_ID = re.compile(r"[0-9a-f]{32}")
-LR_AUTO_JPEG = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,126}\.jpg")
-LR_AUTO_LIMIT = 50
 FACE_PAD = 1.3           # a face's picture is its box enlarged by this much, so a little hair and chin show
 DAYS_TTL_S = 30
 AS_IS = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".heic": "image/heic", ".heif": "image/heif"}
@@ -1977,158 +1970,6 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
             return r["path"] if r else None
         except Exception:  # noqa: BLE001 - the log line is a courtesy
             return None
-
-    lr_auto_root = inbox / "lr-auto"
-
-    def lr_auto_dir(directory: Path) -> bool:
-        return not directory.is_symlink() and directory.is_dir()
-
-    def lr_auto_file(path: Path) -> bool:
-        return not path.is_symlink() and path.is_file()
-
-    def lr_auto_request(directory: Path) -> dict | None:
-        if not LR_AUTO_ID.fullmatch(directory.name) or not lr_auto_dir(directory):
-            return None
-        source, ids_file, done = (directory / name for name in ("request.tsv", "ids.json", "done.tsv"))
-        if not lr_auto_file(source) or not lr_auto_file(ids_file):
-            return None
-        try:
-            request_lines = source.read_text(encoding="utf-8").split("\n")
-            ids = json.loads(ids_file.read_text(encoding="utf-8"))
-            keys = [line for line in request_lines[3:] if line]
-            if request_lines[0] != LR_AUTO_REQUEST or not isinstance(ids, list) or len(ids) != len(keys):
-                return None
-            created_at = source.stat().st_mtime
-            done_at = done.stat().st_mtime if lr_auto_file(done) else None
-            outcomes = {}
-            if done_at is not None:
-                header, _, rows = done.read_text(encoding="utf-8").partition("\n")
-                if header == LR_AUTO_DONE:
-                    for row in rows.split("\n"):
-                        key, _, outcome = row.rpartition("\t")
-                        outcomes[key] = outcome
-        except (FileNotFoundError, UnicodeError, ValueError):
-            return None
-
-        files = []
-        for photo_id, key in zip(ids, keys):
-            file = {"photo_id": photo_id}
-            if done_at is not None:
-                result = outcomes.get(key, "")
-                if result == "missing":
-                    file["state"] = "missing"
-                elif LR_AUTO_JPEG.fullmatch(result) and lr_auto_file(directory / result):
-                    file["url"] = url_for("mobile.api_lr_auto_jpeg", request_id=directory.name, jpeg=result)
-                else:
-                    file.update(state="failed", error=result[8:] if result.startswith("failed: ")
-                                else "Lightroom did not return a JPEG.")
-            files.append(file)
-
-        return {"id": directory.name, "created_at": datetime.fromtimestamp(created_at, timezone.utc).isoformat(),
-                "count": len(files), "state": "done" if done_at is not None else "waiting",
-                "done_at": datetime.fromtimestamp(done_at, timezone.utc).isoformat() if done_at is not None else None,
-                "files": files}
-
-    @bp.route("/api/lr-auto", methods=["POST"])
-    def api_lr_auto_create():
-        body = request.get_json(silent=True)
-        ids = body.get("ids") if isinstance(body, dict) else None
-        if not isinstance(ids, list) or not 1 <= len(ids) <= LR_AUTO_LIMIT or not all(
-                type(photo_id) is int and 0 < photo_id <= 2**63 - 1 for photo_id in ids):
-            return jsonify(error="ids must contain 1 to 50 photo ids"), 400
-        size, remove_location = body.get("size"), body.get("remove_location")
-        if size not in ("large", "full") or type(remove_location) is not bool:
-            return jsonify(error="size must be large or full and remove_location must be a boolean"), 400
-        if problem := inbox_problem():
-            return jsonify(error=problem), 503
-
-        ids = list(dict.fromkeys(ids))
-        q = ",".join("?" for _ in ids)
-        with contextlib.closing(db_ro()) as con:
-            paths = dict(con.execute(f"SELECT rowid, path FROM images WHERE rowid IN ({q})", ids))
-        if len(paths) != len(ids):
-            return jsonify(error="one or more photo ids were not found"), 404
-        rows = []
-        for photo_id in ids:
-            path = Path(paths[photo_id])
-            fields = (path.parent.name, path.name)
-            if any(not field or re.search(r"[\\/\x00-\x1f\x7f]", field) for field in fields):
-                return jsonify(error="a photo path cannot be sent to Lightroom"), 400
-            rows.append("\t".join(fields))
-        if len(set(rows)) != len(rows):
-            return jsonify(error="two photos have the same shoot folder and file name"), 400
-        with contextlib.closing(anno_db()) as con:
-            in_lightroom = {r[0] for r in con.execute(f"SELECT path FROM lr_state WHERE path IN ({q})",
-                                                      list(paths.values()))}
-        not_in_lightroom = [photo_id for photo_id in ids if paths[photo_id] not in in_lightroom]
-
-        request_id = uuid.uuid4().hex
-        temp = lr_auto_root / ("." + request_id)
-        try:
-            lr_auto_root.mkdir(exist_ok=True)
-            if not lr_auto_dir(lr_auto_root):
-                return jsonify(error="Lightroom Auto inbox is unavailable"), 503
-            temp.mkdir()
-            try:
-                (temp / "ids.json").write_text(json.dumps(ids), encoding="utf-8")
-                lines = [LR_AUTO_REQUEST, f"#size={3000 if size == 'large' else 0}",
-                         f"#remove_location={int(remove_location)}", *rows]
-                (temp / "request.tsv").write_text("\n".join(lines) + "\n", encoding="utf-8")
-                temp.rename(lr_auto_root / request_id)
-            except OSError:
-                shutil.rmtree(temp, ignore_errors=True)
-                raise
-        except OSError:
-            log.exception("Could not write a Lightroom Auto request")
-            return jsonify(error="could not write the Lightroom Auto request"), 503
-        return jsonify(id=request_id, count=len(ids), not_in_lightroom=not_in_lightroom), 201
-
-    @bp.route("/api/lr-auto")
-    def api_lr_auto_list():
-        if problem := inbox_problem():
-            return jsonify(error=problem), 503
-        requests = []
-        if lr_auto_dir(lr_auto_root):
-            for directory in lr_auto_root.iterdir():
-                if item := lr_auto_request(directory):
-                    requests.append(item)
-        requests.sort(key=lambda item: (item["created_at"], item["id"]), reverse=True)
-        return jsonify(requests=requests)
-
-    @bp.route("/api/lr-auto/<request_id>/<jpeg>")
-    def api_lr_auto_jpeg(request_id, jpeg):
-        if not LR_AUTO_ID.fullmatch(request_id) or not LR_AUTO_JPEG.fullmatch(jpeg):
-            abort(404)
-        if problem := inbox_problem():
-            return jsonify(error=problem), 503
-        directory = lr_auto_root / request_id
-        item = lr_auto_request(directory) if lr_auto_dir(lr_auto_root) else None
-        url = url_for("mobile.api_lr_auto_jpeg", request_id=request_id, jpeg=jpeg)
-        if not item or not any(file.get("url") == url for file in item["files"]):
-            abort(404)
-        try:
-            return send_file(directory / jpeg, mimetype="image/jpeg", as_attachment=True)
-        except FileNotFoundError:
-            abort(404)
-
-    @bp.route("/api/lr-auto/<request_id>", methods=["DELETE"])
-    def api_lr_auto_delete(request_id):
-        if not LR_AUTO_ID.fullmatch(request_id):
-            abort(404)
-        if problem := inbox_problem():
-            return jsonify(error=problem), 503
-        directory = lr_auto_root / request_id
-        if not lr_auto_dir(lr_auto_root) or not lr_auto_dir(directory) or not lr_auto_file(directory / "request.tsv"):
-            abort(404)
-        try:
-            removed = directory.rename(directory.with_name(".deleted-" + request_id))
-            shutil.rmtree(removed)
-        except FileNotFoundError:
-            abort(404)
-        except OSError:
-            log.exception("Could not remove a Lightroom Auto request")
-            return jsonify(error="could not remove the Lightroom Auto request"), 503
-        return "", 204
 
     def export_jpeg(rowid: int, edge: int | None, *, keep_gps: bool = True,
                     look: str | None = None) -> tuple[bytes, str] | None:
