@@ -201,7 +201,7 @@ struct ResultsView<Accessory: View>: View {
                 .disabled(feed.selected.isEmpty)
             if let selectionActions { selectionActions(feed) }
             Button {
-                export = services.makeExport(feed.selectedPhotos, action: .share, offersLightroom: true)
+                export = services.makeExport(feed.selectedPhotos, action: .share)
             } label: {
                 if iconOnly {
                     Image(systemName: "square.and.arrow.up")
@@ -213,7 +213,7 @@ struct ResultsView<Accessory: View>: View {
             .disabled(feed.selected.isEmpty)
             .accessibilityLabel("Share")
             Button {
-                export = services.makeExport(feed.selectedPhotos, action: .save, offersLightroom: true)
+                export = services.makeExport(feed.selectedPhotos, action: .save)
             } label: {
                 if iconOnly {
                     Image(systemName: "square.and.arrow.down")

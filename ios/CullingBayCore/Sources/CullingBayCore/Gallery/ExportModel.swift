@@ -10,8 +10,6 @@ public protocol PhotoExportService: AnyObject {
     func requestAddPermission() async -> Bool
     func download(_ item: SaveItem) async throws -> (file: URL, response: HTTPURLResponse)
     func addPhoto(file: URL, filename: String) async throws
-    /// Adds the entire batch in one library transaction.
-    func addPhotos(_ files: [(file: URL, filename: String)]) async throws
     func remove(file: URL)
 }
 
@@ -35,52 +33,27 @@ public final class ExportModel {
     @ObservationIgnored private let client: CullingBayClient
     @ObservationIgnored private let perf: PerfReporter
     @ObservationIgnored private let presetChoice: RawChoice?
-    @ObservationIgnored private let preparedJPEGs: [SaveItem]?
-    @ObservationIgnored private var awaitingShareCompletion = false
     @ObservationIgnored private let onSuccess: (@MainActor () -> Void)?
 
     /// `rawChoice` settles JPEG or RAW in advance, so the sheet does not ask (the Practice tab
     /// always saves the RAW); `run(choice:)` then uses it whatever it is given. `onSuccess` is
     /// called once, when every photo is in the library or the files are ready to share.
-    public convenience init(
-        photos: [Photo], action: Action, client: CullingBayClient,
-        perf: PerfReporter, service: any PhotoExportService, rawChoice: RawChoice? = nil,
-        onSuccess: (@MainActor () -> Void)? = nil
-    ) {
-        self.init(photos: photos, action: action, client: client, perf: perf, service: service,
-                  rawChoice: rawChoice, preparedJPEGs: nil, onSuccess: onSuccess)
-    }
-
-    /// JPEGs already rendered by Lightroom, with the location setting applied there.
-    public convenience init(
-        lightroomJPEGs: [SaveItem], action: Action, client: CullingBayClient, perf: PerfReporter,
-        service: any PhotoExportService, onSuccess: @escaping @MainActor () -> Void
-    ) {
-        self.init(photos: [], action: action, client: client, perf: perf, service: service,
-                  rawChoice: nil, preparedJPEGs: lightroomJPEGs, onSuccess: onSuccess)
-    }
-
-    private init(
-        photos: [Photo], action: Action, client: CullingBayClient, perf: PerfReporter,
-        service: any PhotoExportService, rawChoice: RawChoice?, preparedJPEGs: [SaveItem]?,
-        onSuccess: (@MainActor () -> Void)?
-    ) {
+    public init(photos: [Photo], action: Action, client: CullingBayClient,
+                perf: PerfReporter, service: any PhotoExportService, rawChoice: RawChoice? = nil,
+                onSuccess: (@MainActor () -> Void)? = nil) {
         self.photos = photos
         self.action = action
         self.client = client
         self.perf = perf
         self.service = service
         presetChoice = rawChoice
-        self.preparedJPEGs = preparedJPEGs
         self.onSuccess = onSuccess
         needsChoice = action == .save && rawChoice == nil && SavePlan.needsRawChoice(photos)
-        progress = SaveProgress(total: preparedJPEGs?.count ?? photos.count)
+        progress = SaveProgress(total: photos.count)
     }
 
-    public var usesLightroomJPEGs: Bool { preparedJPEGs != nil }
-
     public var shareLimitMessage: String? {
-        guard !usesLightroomJPEGs, action == .share, photos.count > Self.shareLimit else { return nil }
+        guard action == .share, photos.count > Self.shareLimit else { return nil }
         return "You can share up to \(Self.shareLimit) photos at once. Select fewer photos and try again."
     }
 
@@ -92,7 +65,7 @@ public final class ExportModel {
             message = shareLimitMessage
             return
         }
-        guard progress.total > 0 else { return }
+        guard !photos.isEmpty else { return }
         isRunning = true
         var staged: [URL] = []
         defer {
@@ -108,21 +81,16 @@ public final class ExportModel {
                 return
             }
         }
-        let strip = !usesLightroomJPEGs && action == .share && removeLocation
+        let strip = action == .share && removeLocation
         let items: [SaveItem]
-        if let preparedJPEGs {
-            items = preparedJPEGs
-        } else {
-            switch action {
-            case .save:
-                items = SavePlan.items(for: photos, rawChoice: presetChoice ?? choice, autoLook: autoLook, client: client)
-            case .share:
-                items = SavePlan.shareItems(for: photos, removeLocation: strip, autoLook: autoLook, client: client)
-            case .shareOriginal:
-                items = SavePlan.items(for: photos, rawChoice: .raw, client: client)
-            }
+        switch action {
+        case .save:
+            items = SavePlan.items(for: photos, rawChoice: presetChoice ?? choice, autoLook: autoLook, client: client)
+        case .share:
+            items = SavePlan.shareItems(for: photos, removeLocation: strip, autoLook: autoLook, client: client)
+        case .shareOriginal:
+            items = SavePlan.items(for: photos, rawChoice: .raw, client: client)
         }
-        let savesBatch = action == .save && usesLightroomJPEGs
         let start = ContinuousClock.now
         var marked = false
         for item in items {
@@ -139,7 +107,7 @@ public final class ExportModel {
                     await perf.mark(PerfMarks.saveReady(ms: Self.milliseconds(elapsed), url: item.url, count: items.count))
                     try Task.checkCancellation()
                 }
-                if action == .save && !savesBatch {
+                if action == .save {
                     try await service.addPhoto(file: file, filename: item.filename)
                 } else {
                     staged.append(file)
@@ -149,48 +117,20 @@ public final class ExportModel {
             } catch {
                 if Task.isCancelled { message = "Cancelled."; return }
                 progress.recordFailed(item.photoID)
-                if savesBatch {
-                    failLightroomSave(items, message: "Couldn't download the Lightroom photos. Try again.")
-                    return
-                }
                 message = error.localizedDescription
                 if action != .save { return }
             }
         }
         if Task.isCancelled { message = "Cancelled."; return }
         if action == .save {
-            if savesBatch {
-                do {
-                    try await service.addPhotos(zip(staged, items).map { file, item in (file, item.filename) })
-                } catch {
-                    failLightroomSave(items, message: "Couldn't save the Lightroom photos. Try again.")
-                    return
-                }
-            }
             message = progress.summary
             if progress.failed.isEmpty && progress.isFinished { onSuccess?() }
         } else {
             shareFiles = staged
             staged.removeAll()
             message = "Ready to share."
-            if usesLightroomJPEGs {
-                awaitingShareCompletion = true
-            } else {
-                onSuccess?()
-            }
+            onSuccess?()
         }
-    }
-
-    private func failLightroomSave(_ items: [SaveItem], message: String) {
-        progress = SaveProgress(total: items.count)
-        for item in items { progress.recordFailed(item.photoID) }
-        self.message = message
-    }
-
-    public func shareCompleted(_ completed: Bool) {
-        guard awaitingShareCompletion else { return }
-        awaitingShareCompletion = false
-        if completed { onSuccess?() }
     }
 
     public func finishSharing() {

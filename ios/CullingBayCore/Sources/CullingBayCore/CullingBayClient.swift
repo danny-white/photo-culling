@@ -269,8 +269,12 @@ public actor CullingBayClient {
     func writeJSON<Body: Encodable & Sendable, T: Decodable & Sendable>(
         method: String, path: String, body: Body, staling stale: Stale
     ) async throws -> T {
-        var request = writeRequest(method: method, path: path)
+        var request = URLRequest(url: URLBuilding.url(base: baseURL, path: path))
+        request.httpMethod = method
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("1", forHTTPHeaderField: "X-Culling-Bay")
         do {
             let encoder = JSONEncoder()
             encoder.outputFormatting = .sortedKeys      // a retry sends the same bytes
@@ -279,21 +283,6 @@ public actor CullingBayClient {
             throw CullingBayError.transport("Could not encode the request: \(error.localizedDescription)")
         }
 
-        let value: T = try Self.decode(await sendWrite(request))
-        forget(stale)
-        return value
-    }
-
-    func writeRequest(method: String, path: String) -> URLRequest {
-        var request = URLRequest(url: URLBuilding.url(base: baseURL, path: path))
-        request.httpMethod = method
-        request.cachePolicy = .reloadIgnoringLocalCacheData
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.setValue("1", forHTTPHeaderField: "X-Culling-Bay")
-        return request
-    }
-
-    func sendWrite(_ request: URLRequest) async throws -> Data {
         let data: Data
         let response: HTTPURLResponse
         do {
@@ -308,7 +297,9 @@ public actor CullingBayClient {
 
         switch response.statusCode {
         case 200..<300:
-            return data
+            let value: T = try Self.decode(data)
+            forget(stale)
+            return value
         case 409:
             let details = try? JSONDecoder().decode(WriteErrorBody.self, from: data)
             if let person = details?.person {

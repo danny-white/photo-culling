@@ -131,12 +131,12 @@ struct ViewerView: View {
             HStack(spacing: 8) {
                 ViewerButton(title: "Save", systemImage: "square.and.arrow.down") {
                     if let photo = viewer.current {
-                        export = services.makeExport([photo], action: .save, offersLightroom: true)
+                        export = services.makeExport([photo], action: .save)
                     }
                 }
                 ViewerButton(title: "Share", systemImage: "square.and.arrow.up") {
                     if let photo = viewer.current {
-                        export = services.makeExport([photo], action: .share, offersLightroom: true)
+                        export = services.makeExport([photo], action: .share)
                     }
                 }
                 ViewerButton(title: "Similar", systemImage: "photo.on.rectangle.angled") {

@@ -30,7 +30,6 @@ final class AppServices {
     private(set) var practice: PracticeModel
     /// The People tab's list. Nothing of it is kept on the phone: People needs the PC.
     private(set) var people: PeopleHomeModel
-    private(set) var fromLightroom: FromLightroomModel
     private(set) var importStatus: ImportStatusModel
     /// Days kept on the phone, so they open with no connection (Settings > Offline).
     private(set) var offline: OfflineManager
@@ -57,7 +56,6 @@ final class AppServices {
         self.cullDays = connection.cullDays
         self.practice = connection.practice
         self.people = connection.people
-        self.fromLightroom = connection.fromLightroom
         self.importStatus = connection.importStatus
         self.offline = connection.offline
         wireLink()
@@ -123,7 +121,6 @@ final class AppServices {
         cullDays = connection.cullDays
         practice = connection.practice
         people = connection.people
-        fromLightroom = connection.fromLightroom
         importStatus = connection.importStatus
         offline = connection.offline
         wireLink()
@@ -146,21 +143,11 @@ final class AppServices {
     /// RAW in advance, so the sheet does not ask.
     func makeExport(
         _ photos: [Photo], action: ExportModel.Action, rawChoice: RawChoice? = nil,
-        offersLightroom: Bool = false, onSuccess: (@MainActor () -> Void)? = nil
+        onSuccess: (@MainActor () -> Void)? = nil
     ) -> ExportLaunch {
-        ExportLaunch(
-            model: ExportModel(
-                photos: photos, action: action, client: client, perf: perf, service: exporter,
-                rawChoice: rawChoice, onSuccess: onSuccess),
-            lightroom: offersLightroom ? LightroomAutoAction(ids: photos.map(\.id), client: client) : nil)
-    }
-
-    func makeLightroomExport(_ request: LightroomAutoRequest, action: ExportModel.Action) -> ExportLaunch {
-        let pickup = fromLightroom
-        return ExportLaunch(model: ExportModel(
-            lightroomJPEGs: pickup.exportItems(for: request), action: action, client: client, perf: perf,
-            service: PhotoLibraryExportService(gate: link.gate),
-            onSuccess: { pickup.markPickedUp(request.id) }))
+        ExportLaunch(model: ExportModel(
+            photos: photos, action: action, client: client, perf: perf, service: exporter,
+            rawChoice: rawChoice, onSuccess: onSuccess))
     }
 
     private struct Connection {
@@ -174,7 +161,6 @@ final class AppServices {
         let cullDays: CullDaysModel
         let practice: PracticeModel
         let people: PeopleHomeModel
-        let fromLightroom: FromLightroomModel
         let importStatus: ImportStatusModel
         let offline: OfflineManager
     }
@@ -213,11 +199,6 @@ final class AppServices {
         let cullDays = CullDaysModel(client: client, savedDecisions: { day in
             OfflinePreferences.isEnabled ? offlineStore.decidedFrames(in: day) : nil
         })
-        let defaults = UserDefaults.standard
-        let pickupKey = "lightroomAutoPickedUp.\(serverFolderName(for: url))"
-        let fromLightroom = FromLightroomModel(
-            client: client, pickedUp: Set(defaults.stringArray(forKey: pickupKey) ?? []),
-            storePickedUp: { defaults.set($0.sorted(), forKey: pickupKey) })
         return Connection(
             link: link, network: network, client: client, loader: loader, perf: perf,
             home: HomeModel(client: client, settings: settings),
@@ -225,7 +206,6 @@ final class AppServices {
             practice: PracticeModel(
                 client: client, store: FilePracticeDraftStore(directory: practiceStoreDirectory(for: url))),
             people: PeopleHomeModel(client: client),
-            fromLightroom: fromLightroom,
             importStatus: ImportStatusModel(client: client, link: link),
             offline: offline)
     }

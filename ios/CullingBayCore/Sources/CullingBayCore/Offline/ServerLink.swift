@@ -470,33 +470,24 @@ public struct ServerLinkTransport: HTTPTransport {
     }
 
     public func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
-        try await gate.perform { try await base.send(request) }
-    }
-}
-
-extension ServerLinkGate {
-    /// Apply the same connection rules to data requests and streamed file downloads.
-    public func perform<Value: Sendable>(
-        _ operation: @Sendable () async throws -> Value
-    ) async throws -> Value {
-        await waitWhileChecking()
+        await gate.waitWhileChecking()
         try Task.checkCancellation()
-        switch state {
+        switch gate.state {
         // Still checking: the probe has had its time with no answer, so the PC is not answering.
         case .unreachable, .checking: throw CullingBayError.transport(ServerLink.unreachableMessage)
         case .forcedOffline: throw CullingBayError.transport(ServerLink.forcedMessage)
         case .online: break
         }
         do {
-            let answer = try await operation()
-            heard(answer: true)
+            let answer = try await base.send(request)
+            gate.heard(answer: true)
             return answer
         } catch {
             if !Task.isCancelled {
                 if ServerLink.isNetworkFailure(error) {
-                    heard(answer: false)
+                    gate.heard(answer: false)
                 } else if ServerLink.isTimeout(error) {
-                    doubt()
+                    gate.doubt()
                 }
             }
             throw error
