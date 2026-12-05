@@ -529,18 +529,23 @@ struct CullSessionModelTests {
         #expect(model.decisions[100] == draft(.reject))                       // the newer decision stands
     }
 
-    @Test func aSimpleSaveFailureIsToastedAsNotSaved() async {
+    @Test func aRefusedDecisionReopensTheCardAndKeepsTheFailureVisible() async {
         let (model, rig) = await open(singles())
         rig.server.on("POST /m/api/decide") { _ in Reply(status: 400, body: #"{"error":"unknown frame"}"#) }
         model.keep()
-        #expect(await eventually { await model.toast?.text == "Not saved: unknown frame" })
-        #expect(model.decisions[100]?.flag == .pick)                          // the web keeps it on screen
+        #expect(await eventually { await rig.queue.failure?.reason == "unknown frame" })
+        #expect(model.decisions[100] == nil)
+        #expect(model.cursor == 0 && model.screen == .cards)
+        #expect(!model.canUndo)
         model.close()
         rig.server.on("POST /m/api/decide") { _ in Reply(status: 400, body: #"{"error":"again"}"#) }
         model.keep()
         await rig.settle()
         #expect(rig.queue.lastDrop?.message == "Not saved: again")
-        #expect(model.toast?.text != "Not saved: again")                      // a closed session stops listening
+        #expect(rig.queue.failure?.taps == 2)
+        #expect(model.decisions[100]?.flag == .pick)                          // a closed session stops listening
+        rig.queue.dismissFailure()
+        #expect(rig.queue.failure == nil)
     }
 
     // MARK: Feedback

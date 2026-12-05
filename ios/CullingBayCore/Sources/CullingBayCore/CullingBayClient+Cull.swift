@@ -7,8 +7,11 @@ extension CullingBayClient {
 
     /// `day` is the day id such as `2026/2026-10-01`; the slash stays a path separator.
     public func cullDay(_ day: String) async throws -> CullDay {
-        let fetched: Fetched<CullDay> = try await fetch(path: "/m/api/day/\(day)")
-        return fetched.value
+        try await fetchCullDay(day).value
+    }
+
+    public func fetchCullDay(_ day: String) async throws -> Fetched<CullDay> {
+        try await fetch(path: "/m/api/day/\(day)")
     }
 
     /// Days to review for a query, each with its matching photo ids.
@@ -26,6 +29,8 @@ extension CullingBayClient {
 
     // MARK: Writes
 
+    private static let tapTimeout: TimeInterval = 10
+
     /// A fresh action id for `decide`: a UUID string.
     public nonisolated static func newActionID() -> String { UUID().uuidString }
 
@@ -42,7 +47,7 @@ extension CullingBayClient {
         try await writeJSON(
             method: "POST", path: "/m/api/decide",
             body: DecideBody(actionID: actionID, day: day, label: label, changes: changes),
-            staling: .day(day))
+            staling: .day(day), timeout: Self.tapTimeout)
     }
 
     /// `decide` with a freshly generated action id, which it returns so the tap can be undone.
@@ -59,7 +64,8 @@ extension CullingBayClient {
     @discardableResult
     public func undo(actionID: String) async throws -> CullAck {
         try await writeJSON(
-            method: "POST", path: "/m/api/undo", body: UndoBody(actionID: actionID), staling: .allDays)
+            method: "POST", path: "/m/api/undo", body: UndoBody(actionID: actionID),
+            staling: .allDays, timeout: Self.tapTimeout)
     }
 
     /// Saves where the session stopped. `pass` is 1 or 2 and `cursor` a `Stack.id`. `finished`
@@ -73,7 +79,7 @@ extension CullingBayClient {
         try await writeJSON(
             method: "PUT", path: "/m/api/day/\(day)/progress",
             body: ProgressBody(pass: pass, cursor: cursor, finished: finished, lead: lead),
-            staling: .day(day))
+            staling: .day(day), timeout: Self.tapTimeout)
     }
 
     /// Queues the day's unsent decisions for the next Lightroom sync. Throws `.unavailable` when

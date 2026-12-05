@@ -1,4 +1,4 @@
-# AI Cull Sync 2.4.1 for Lightroom Classic
+# AI Cull Sync 2.4.2 for Lightroom Classic
 
 Syncs AI captions and keywords, phone culls, and named people from Culling Bay.
 At launch, Lightroom offers the work that applies to the open catalog. **Library →
@@ -44,6 +44,9 @@ read-write inbox mount. Culling Bay writes `cull-decisions.tsv` and `people.tsv`
 - After a complete sync, the plug-in writes the whole catalog's flags and ratings to
   `applied/<time>-catalog.tsv`. The receipt, when needed, records phone outcomes and any
   captions left as yours. When People keywords change, the receipt includes a People summary.
+  Version 2.4.2 publishes both reports by renaming a completed temporary file and includes the
+  send version in phone outcomes so Culling Bay can confirm the exact decision. After upgrading
+  from an older plug-in, run another sync to confirm any versioned sends that are still queued.
 - The plug-in archives `pending.tsv` and `cull-decisions.tsv` under `applied/`. AI rows whose
   photos are missing from Lightroom go into `pending-waiting.tsv`. The next check reads both
   AI files, with `pending.tsv` taking precedence for duplicate rows. Unmatched phone culls
@@ -145,12 +148,11 @@ same way and does a cosine-similarity nearest-neighbor search.
 Results land in a collection named **AI Search Results**, ranked best match first — if it doesn't
 look ranked, right-click the grid → **Sort → Custom Order**.
 
-This is a new code path: it talks to the review server over **HTTP**, not the SMB-mounted TSV
-files the sync command uses. It tries the Linux box's LAN address first, then falls back to
-Tailscale — both addresses are hardcoded near the top of `SemanticSearch.lua`
-(`LAN_URL`/`TAILSCALE_URL`); if the box's LAN IP ever changes, update it there. It also needs
-`review/server.py` actually running and reachable — if you get "Could not reach the search
-server," check that first.
+Semantic Search reaches the review server over Tailscale. If the PC's Tailscale address
+changes, update `TAILSCALE_URL` near the top of `SemanticSearch.lua`. If the plug-in cannot
+connect, check that Tailscale is connected on the Mac and the review server is running on
+the PC. Older plug-in copies try their saved LAN address first, then use Tailscale. The
+sync command still reads the SMB-mounted TSV files.
 
 ## Troubleshooting
 

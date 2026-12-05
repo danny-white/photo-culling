@@ -13,10 +13,10 @@ WorkingDirectory=/home/danny/photo-culling
 #                  one is written to, and is backed up daily (see ops/README.md, "Backups").
 #   --folders      the library year folders the monitor page can resume or redrive a run from.
 #   --server-pidfile  the server writes its own PID here, so it can be stopped later.
-#   --host 0.0.0.0    listen on every interface, so the phone reaches it over the tailnet
-#                     (100.82.57.4) as well as the LAN.
+#   --host            listen on loopback for the PC and Tailscale for the phone, Mac and Pi.
+#                     Restart=on-failure retries while addresses come up at login.
 #   --port 8000       the address the phone app and web pages are pointed at.
-ExecStart=/home/danny/photo-culling/venv/bin/python /home/danny/photo-culling/review/server.py --db /home/danny/photo-culling/trial_out/trial.db --log /home/danny/photo-culling/trial_out/run.log --annotations /home/danny/photo-culling/trial_out/annotations.db --folders /mnt/passport/Pictures/2024 /mnt/passport/Pictures/2025 --server-pidfile /home/danny/photo-culling/trial_out/review-server.pid --host 0.0.0.0 --port 8000
+ExecStart=/home/danny/photo-culling/venv/bin/python /home/danny/photo-culling/review/server.py --db /home/danny/photo-culling/trial_out/trial.db --log /home/danny/photo-culling/trial_out/run.log --annotations /home/danny/photo-culling/trial_out/annotations.db --folders /mnt/passport/Pictures/2024 /mnt/passport/Pictures/2025 --server-pidfile /home/danny/photo-culling/trial_out/review-server.pid --host 127.0.0.1 --host 100.82.57.4 --port 8000
 Restart=on-failure
 RestartSec=5
 # photo_cull.py 'run' subprocesses spawned by /api/intervene detach via start_new_session=True

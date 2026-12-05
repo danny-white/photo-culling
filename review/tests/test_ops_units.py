@@ -27,8 +27,10 @@ class OpsUnits(unittest.TestCase):
                                    "/home/danny/photo-culling/review/server.py"])
         for flag, value in (("--db", "/home/danny/photo-culling/trial_out/trial.db"),
                             ("--annotations", "/home/danny/photo-culling/trial_out/annotations.db"),
-                            ("--host", "0.0.0.0"), ("--port", "8000")):
+                            ("--port", "8000")):
             self.assertEqual(exe[exe.index(flag) + 1], value, flag)
+        self.assertEqual([exe[i + 1] for i, arg in enumerate(exe) if arg == "--host"],
+                         ["127.0.0.1", "100.82.57.4"])
         # a tagging run started from the monitor must survive a server restart
         self.assertEqual(s["KillMode"], "process")
         self.assertEqual(s["Restart"], "on-failure")

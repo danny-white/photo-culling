@@ -1,5 +1,5 @@
 --[[
-  AI Cull Sync 2.4 checks the Passport inbox at launch and from the Library menu.
+  AI Cull Sync 2.4.2 checks the Passport inbox at launch and from the Library menu.
   One offer covers phone culls, AI captions and keywords, and People keywords.
   CullCore protects hand-set metadata. A complete sync writes a receipt when needed
   and a whole-catalog read-back. AI rows for absent photos stay in pending-waiting.tsv.
@@ -126,12 +126,27 @@ local function writeWaiting(input, lines)
     return ok, err
 end
 
+local function publishReport(path, ...)
+    local temp = path .. '.' .. LrUUID.generateUUID() .. '.tmp'
+    local data = { ... }
+    local ok, err = LrTasks.pcall(function()
+        writeContents(temp, unpack(data))
+        if LrTasks.execute(shellCommand('/bin/mv', '-f', temp, path)) ~= 0 then
+            error('Could not rename the temporary report.')
+        end
+    end)
+    if not ok then
+        LrFileUtils.delete(temp)
+        error(err)
+    end
+end
+
 local function writeReceipt(dir, stamp, lines)
     local ok, result = LrTasks.pcall(function()
         local appliedDir = LrPathUtils.child(dir, 'applied')
         LrFileUtils.createDirectory(appliedDir)
         local dest = LrPathUtils.child(appliedDir, stamp .. '-receipt.tsv')
-        writeContents(dest, Core.RECEIPT_HEADER, '\n', table.concat(lines, '\n'), #lines > 0 and '\n' or '')
+        publishReport(dest, Core.RECEIPT_HEADER, '\n', table.concat(lines, '\n'), #lines > 0 and '\n' or '')
         return dest
     end)
     if not ok then return false, tostring(result) end
@@ -157,7 +172,7 @@ local function writeCatalog(catalog, photos, dir, stamp)
         local appliedDir = LrPathUtils.child(dir, 'applied')
         LrFileUtils.createDirectory(appliedDir)
         local dest = LrPathUtils.child(appliedDir, stamp .. '-catalog.tsv')
-        writeContents(dest, table.concat(lines, '\n'), '\n')
+        publishReport(dest, table.concat(lines, '\n'), '\n')
         return #lines - 1
     end)
     if not ok then return false, tostring(result) end
@@ -186,7 +201,15 @@ local function readInbox(name, parseLine, headerOK, skipped, strict)
                 break
             end
         end
-        if data then return { rows = rows, count = count, path = path, data = data } end
+        if data then
+            if name == Core.DECISIONS_FILE then
+                for line in data:gmatch('[^\n]+') do
+                    local key, version = Core.parseDecisionVersion(line)
+                    if key and rows[key] then rows[key].version = version end
+                end
+            end
+            return { rows = rows, count = count, path = path, data = data }
+        end
     end
     skipped[#skipped + 1] = name
     input.invalid = true
@@ -454,14 +477,14 @@ local function apply(context, work)
         if fa == 'kept' then
             counts.flagKept = counts.flagKept + 1
             receipt[#receipt + 1] = Core.receiptLine(folder, fname, 'your_flag_kept',
-                flagNow == 1 and 'you picked it' or 'you rejected it')
+                flagNow == 1 and 'you picked it' or 'you rejected it', dec.version)
         else
-            receipt[#receipt + 1] = Core.receiptLine(folder, fname, 'applied', dec.flag)
+            receipt[#receipt + 1] = Core.receiptLine(folder, fname, 'applied', dec.flag, dec.version)
         end
         if sa == 'kept' then
             counts.starsKept = counts.starsKept + 1
             receipt[#receipt + 1] = Core.receiptLine(folder, fname, 'your_stars_kept',
-                tostring(starsNow) .. ' stars')
+                tostring(starsNow) .. ' stars', dec.version)
         end
     end
 
@@ -535,7 +558,7 @@ local function apply(context, work)
     for key, dec in pairs(work.decisions.rows) do
         if not seenDec[key] then
             missing = missing + 1
-            receipt[#receipt + 1] = Core.receiptLine(dec.folder, dec.fname, 'missing', 'not in the catalog')
+            receipt[#receipt + 1] = Core.receiptLine(dec.folder, dec.fname, 'missing', 'not in the catalog', dec.version)
         end
     end
     if counts.peoplePhotos > 0 then      -- a comment line: Culling Bay's receipt reader skips these
@@ -543,6 +566,11 @@ local function apply(context, work)
             counts.peoplePhotos, counts.peopleAdded, counts.peopleRemoved))
     end
     local stamp = LrDate.timeToUserFormat(LrDate.currentTime(), '%Y%m%d-%H%M%S')
+    local appliedDir = LrPathUtils.child(M.INBOX, 'applied')
+    if LrFileUtils.exists(LrPathUtils.child(appliedDir, stamp .. '-receipt.tsv'))
+            or LrFileUtils.exists(LrPathUtils.child(appliedDir, stamp .. '-catalog.tsv')) then
+        stamp = stamp .. '-' .. LrUUID.generateUUID()
+    end
     local notes = {}
     local receiptOK = true
     if work.decisions.path or #receipt > 0 then

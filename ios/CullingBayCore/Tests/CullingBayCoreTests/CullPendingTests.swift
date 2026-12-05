@@ -125,7 +125,7 @@ struct CullPendingTests {
         rig.server.on("PUT progress") { _ in throw CullingBayError.transport("offline") }
         rig.queue.enqueue(.progress(day: dayA, pass: 2, cursor: 3, finished: false, lead: nil))
         #expect(await rig.sleeper.waitFor(.seconds(4)))
-        #expect(rig.queue.pending == 1)
+        #expect(rig.queue.pending == 0)
         #expect(rig.queue.pendingByDay.isEmpty)
         #expect(rig.queue.pendingFrameIDs.isEmpty)
     }

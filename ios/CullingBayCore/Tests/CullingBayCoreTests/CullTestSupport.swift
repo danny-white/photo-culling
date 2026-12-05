@@ -240,7 +240,7 @@ struct CullRig {
         // queue is empty too, so give it the chance before taking an empty queue to mean "sent".
         for _ in 0..<50 { await Task.yield() }
         try? await Task.sleep(for: .milliseconds(20))
-        #expect(await eventually { await queue.pending == 0 })
+        #expect(await eventually { await queue.queuedWrites.isEmpty })
     }
 
     /// The photo ids of every `warm` request the server got, in order.

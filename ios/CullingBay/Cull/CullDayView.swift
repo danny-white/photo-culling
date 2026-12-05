@@ -40,6 +40,16 @@ struct CullDayView: View {
                 }
             }
         }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if session.isServedOffline {
+                Text("Showing the copy saved on this phone")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 4)
+                    .background(.black)
+            }
+        }
         .preferredColorScheme(.dark)
         // The Days button goes back. Hiding the system back button also turns off the swipe from
         // the screen's edge, which a swipe to browse the previous photo would otherwise start.

@@ -43,12 +43,14 @@ os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 import numpy as np
 import waitress
 from flask import Flask, Response, jsonify, request, send_file, send_from_directory
+from werkzeug.exceptions import HTTPException
 
 # Reuse the culler's image loading / thresholds.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import photo_cull as pc  # noqa: E402
 import mobile  # noqa: E402  -- Culling Bay Mobile, the phone routes under /m
 from eval_audit import make_eval_blueprint  # noqa: E402
+import previews  # noqa: E402
 import perf  # noqa: E402  -- request timing: trial_out/perf.jsonl and Server-Timing
 
 HERE = Path(__file__).resolve().parent
@@ -58,6 +60,27 @@ CACHE.mkdir(exist_ok=True)
 
 app = Flask(__name__, static_folder=None)
 log = logging.getLogger(__name__)
+LOCAL_HOSTS = ("127.0.0.1", "localhost", "[::1]")
+MAX_BODY_BYTES = 2 * 1024 * 1024
+app.config.update(TRUSTED_HOSTS=LOCAL_HOSTS, MAX_CONTENT_LENGTH=MAX_BODY_BYTES)
+
+
+@app.errorhandler(HTTPException)
+def http_error(error):
+    if request.path.startswith(("/api/", "/m/api/")):
+        response = error.get_response()
+        response.set_data(app.json.dumps({"error": error.description}))
+        response.mimetype = "application/json"
+        return response
+    return error
+
+
+@app.errorhandler(500)
+def internal_error(error):
+    if request.path.startswith(("/api/", "/m/api/")):
+        return jsonify(error="internal server error"), 500
+    return error
+
 
 # How the app is served (waitress, which keeps connections open). The phone fires many picture
 # requests at once, and a 1:1 crop can hold a thread for 1-2.5 s on a NAS read; the old
@@ -130,6 +153,8 @@ def _path_for(rowid):
 
 @app.route("/api/thumb/<int:rowid>")
 def api_thumb(rowid):
+    if not mobile.sqlite_int(rowid):
+        return jsonify(error="photo id is out of range"), 400
     size = request.args.get("s", "grid")
     edge = {"grid": 400, "loupe": 1400, "strip": 240}.get(size, 400)
     path = _path_for(rowid)
@@ -145,8 +170,8 @@ def api_thumb(rowid):
             with perf.stage("resize"):
                 im = pc.to_working(im, edge)
             with perf.stage("encode"):
-                im.save(cached, "JPEG", quality=86)
-        except Exception as e:  # unreadable file -> 1x1 so the grid still lays out
+                previews.write_atomic(im, cached, quality=86)
+        except Exception as e:
             return mobile.decode_failed(pc, rowid, path, e)
     return send_file(cached, mimetype="image/jpeg", max_age=3600)
 
@@ -201,7 +226,12 @@ def api_semantic_search():
     q = request.args.get("q", "").strip()
     if not q:
         return jsonify({"error": "missing q"}), 400
-    k = min(max(int(request.args.get("k", 60)), 1), 300)
+    if len(q) > 1000:
+        return jsonify(error="q must be at most 1000 characters"), 400
+    try:
+        k = min(max(int(request.args.get("k", 60)), 1), 300)
+    except ValueError:
+        return jsonify(error="k must be an integer"), 400
     fmt = request.args.get("format", "json")
 
     cache = _load_embed_cache()
@@ -297,7 +327,9 @@ def _timer_status():
             return out.stdout.strip()
         except Exception:
             return "unknown"
-    return {"active": q("active") == "active", "enabled": q("enabled") == "enabled"}
+    active = q("active")
+    return {"active": (active == "active") if active in {"active", "inactive", "failed"} else None,
+            "enabled": q("enabled") == "enabled"}
 
 
 def _shoot_key(path):
@@ -424,8 +456,9 @@ def api_monitor():
 
 
 @app.route("/api/intervene", methods=["POST"])
+@mobile.guarded
 def api_intervene():
-    action = (request.get_json(force=True) or {}).get("action")
+    action = request.get_json().get("action")
     py = sys.executable
     cull = str(HERE.parent / "photo_cull.py")
     db = str(CFG["db"])
@@ -444,8 +477,8 @@ def api_intervene():
         cmd = [py, "-u", cull, "run", *CFG["folders"], "--db", db]
         if action == "redrive":
             cmd.append("--redrive")
-        logf = open(CFG["log"], "a")
-        subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT, start_new_session=True)
+        with open(CFG["log"], "a") as logf:
+            subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT, start_new_session=True)
         return jsonify({"ok": True, "msg": f"{action} started"})
     if action == "timer_off":
         subprocess.run(["systemctl", "--user", "stop", TIMER_UNIT], timeout=10)
@@ -472,8 +505,8 @@ def api_intervene():
         out_csv = CFG["db"].parent / "cull.csv"
         out_xmp = CFG["db"].parent / "xmp"
         cmd = [py, cull, "export", "--db", str(snap), "--csv", str(out_csv), "--xmp-dir", str(out_xmp)]
-        logf = open(CFG["db"].parent / "export.log", "a")
-        subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT, start_new_session=True)
+        with open(CFG["db"].parent / "export.log", "a") as logf:
+            subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT, start_new_session=True)
         return jsonify({"ok": True, "msg": f"export started -> {out_csv} and {out_xmp}/"})
     return jsonify({"ok": False, "msg": "unknown action"}), 400
 
@@ -524,7 +557,10 @@ def main():
     ap.add_argument("--server-pidfile", type=Path, default=None,
                     help="Write THIS review server's own PID here at start, so it can be stopped later.")
     ap.add_argument("--folders", nargs="*", default=[], help="source folders, to enable resume/redrive from the UI")
-    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--host", action="append",
+                    help="address to listen on (repeat for each address, default 127.0.0.1)")
+    ap.add_argument("--trusted-host", action="append", default=[],
+                    help="additional HTTP host name or IP accepted by this server (repeatable)")
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--dev", action="store_true",
                     help="serve with Flask's development server (a thread per connection, no keep-alive) "
@@ -534,6 +570,12 @@ def main():
     ap.add_argument("--embed-base-url", default="http://localhost:11434/v1",
                     help="OpenAI-compatible base URL for embedding semantic-search queries (default: local Ollama).")
     a = ap.parse_args()
+    hosts = list(dict.fromkeys(a.host or ["127.0.0.1"]))
+    if a.dev and len(hosts) != 1:
+        ap.error("--dev only supports one --host")
+    app.config["TRUSTED_HOSTS"] = [*LOCAL_HOSTS, *a.trusted_host, *(
+        f"[{host}]" if ":" in host and not host.startswith("[") else host
+        for host in hosts if host not in ("0.0.0.0", "::", "*"))]
     configure_logging()
     CFG["db"] = a.db
     CFG["annotations"] = a.annotations or a.db.with_suffix(".annotations.db")
@@ -546,16 +588,19 @@ def main():
     app.register_blueprint(mobile.make_blueprint(
         db_ro=db_ro, anno=anno, pc=pc, cache_dir=CACHE, static_dir=STATIC / "m",
         state_dir=Path(CFG["db"]).parent / "mobile", prime_search=True,
-        people_feed_s=mobile.people.FEED_DEBOUNCE_S))
+        people_feed_s=mobile.people.FEED_DEBOUNCE_S, ingest_timer_status=_timer_status,
+        receipt_poll_s=mobile.RECEIPT_POLL_S))
     app.register_blueprint(make_eval_blueprint(eval_dir=HERE.parent / "eval"))
     if a.server_pidfile:
         a.server_pidfile.write_text(str(os.getpid()))
         print(f"Review server PID {os.getpid()} -> {a.server_pidfile}")
-    print(f"Review UI on http://{a.host}:{a.port}  (db={a.db}, annotations={CFG['annotations']})")
+    listeners = " ".join(f"{host}:{a.port}" if ":" not in host else f"[{host.strip('[]')}]:{a.port}"
+                         for host in hosts)
+    print(f"Review UI listening on {listeners}  (db={a.db}, annotations={CFG['annotations']})")
     if a.dev:
-        app.run(host=a.host, port=a.port, threaded=True)
+        app.run(host=hosts[0], port=a.port, threaded=True)
     else:
-        waitress.serve(app, host=a.host, port=a.port, **WAITRESS)
+        waitress.serve(app, listen=listeners, max_request_body_size=MAX_BODY_BYTES, **WAITRESS)
 
 
 if __name__ == "__main__":

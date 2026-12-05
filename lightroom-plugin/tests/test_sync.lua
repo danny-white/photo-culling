@@ -464,10 +464,27 @@ eq('pending stays if unmatched rows cannot be saved', contents(Core.AI_FILE), ba
 
 -- A rename failure leaves both inputs intact. A changed PC batch is kept for a fresh read.
 put(Core.WAITING_FILE, '')
+local versioned = phone .. '#version\there\tHERE.ARW\t' .. string.rep('a', 32) .. '\n'
+put(Core.DECISIONS_FILE, versioned)
+local commandsBefore = #F.commands
 F.failRename = true
 runMenu()
 eq('failed waiting rename preserves the existing waiting file', contents(Core.WAITING_FILE), '')
 eq('failed waiting rename preserves pending', contents(Core.AI_FILE), batch)
+eq('failed receipt rename preserves versioned decisions', contents(Core.DECISIONS_FILE), versioned)
+local failedStamp = string.format('/applied/20261010-12%04d', F.stampN)
+eq('failed receipt rename leaves no public file', exists(inbox .. failedStamp .. '-receipt.tsv'), false)
+eq('failed catalog rename leaves no public file', exists(inbox .. failedStamp .. '-catalog.tsv'), false)
+local reports = 0
+for i = commandsBefore + 1, #F.commands do
+    local temp = F.commands[i]:match("^'/bin/mv' '%-f' '([^']+%.tmp)' '[^']+/applied/[^']+%.tsv'$")
+    if temp then
+        reports = reports + 1
+        eq('failed report rename deletes temporary output', exists(temp), false)
+    end
+end
+eq('both reports use rename from a temporary file', reports, 2)
+os.remove(inbox .. '/' .. Core.DECISIONS_FILE)
 F.failRename = false
 F.dialog.onConfirm = function()
     put(Core.AI_FILE, batch .. 'new-shoot\tNEW.ARW\t\tAI\tJust exported.\n')

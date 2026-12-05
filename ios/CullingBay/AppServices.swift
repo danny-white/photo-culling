@@ -73,10 +73,12 @@ final class AppServices {
     private func startLink() {
         if !path.hasPath { link.pathChanged(hasPath: false) }
         cullQueue.start()
-        let link = link, offline = offline
-        Task {
+        let link = link
+        Task { [weak self] in
+            guard self?.link === link else { return }
             await link.start()
-            offline.sync()
+            guard let self, self.link === link else { return }
+            self.offline.sync()
         }
     }
 
@@ -109,6 +111,7 @@ final class AppServices {
         settings.serverURL = url
         serverURL = url
         offline.cancel()
+        cullQueue.stop()
         link.stop()
         let connection = Self.connect(to: url, settings: settings)
         link = connection.link
@@ -187,7 +190,11 @@ final class AppServices {
         })
         let client = CullingBayClient(baseURL: url, transport: transport)
         let queue = CullWriteQueue(
-            client: client, store: FileCullWriteStore(directory: cullStoreDirectory(for: url)))
+            client: client, store: FileCullWriteStore(directory: cullStoreDirectory(for: url)),
+            onSaved: { write in
+                guard OfflinePreferences.isEnabled else { return }
+                try? offlineStore.recordSavedWrite(write)
+            })
         // The downloader fetches through the link, not through the saved days, and only while the
         // link is online.
         let offline = OfflineManager(

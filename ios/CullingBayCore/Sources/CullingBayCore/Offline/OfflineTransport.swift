@@ -46,13 +46,14 @@ public struct OfflineTransport: HTTPTransport {
             return try await base.send(request)
         case .days:
             return try await networkFirst(
-                request, saved: store.readDays(), keepsCopy: true,
+                request, saved: { store.readDays() }, keepsCopy: true,
                 save: { try? store.writeDays($0) })
         case .day(let day):
             let isSaved = store.isSaved(day)
+            let revision = store.dayRevision(day)
             return try await networkFirst(
-                request, saved: isSaved ? store.readDay(day) : nil, keepsCopy: isSaved,
-                save: { data in if store.isSaved(day) { try? store.writeDay(day, data) } })
+                request, saved: { store.isSaved(day) ? store.readDay(day) : nil }, keepsCopy: isSaved,
+                save: { _ = try? store.writeDay(day, $0, atRevision: revision, requireSaved: true) })
         }
     }
 
@@ -61,11 +62,11 @@ public struct OfflineTransport: HTTPTransport {
     /// `keepsCopy`: this answer is one the store saves. A 304 only keeps the old copy, so with
     /// none to keep the request goes without its `If-None-Match` and gets a body to save.
     private func networkFirst(
-        _ request: URLRequest, saved: Data?, keepsCopy: Bool, save: (Data) -> Void
+        _ request: URLRequest, saved: () -> Data?, keepsCopy: Bool, save: (Data) -> Void
     ) async throws -> (Data, HTTPURLResponse) {
         var attempt = request
         attempt.timeoutInterval = Self.networkTimeout
-        if keepsCopy && saved == nil { attempt.setValue(nil, forHTTPHeaderField: "If-None-Match") }
+        if keepsCopy && saved() == nil { attempt.setValue(nil, forHTTPHeaderField: "If-None-Match") }
         do {
             let (data, response) = try await base.send(attempt)
             if response.statusCode == 200 && keepsCopy { save(data) }
@@ -73,7 +74,7 @@ public struct OfflineTransport: HTTPTransport {
         } catch {
             // A cancelled request is not a lost connection.
             if Task.isCancelled || error is CancellationError { throw error }
-            guard let saved else { throw error }
+            guard let saved = saved() else { throw error }
             return (saved, try Self.response(for: request, headers: [
                 "Content-Type": "application/json", Self.offlineHeader: "1",
             ]))

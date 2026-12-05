@@ -267,10 +267,11 @@ public actor CullingBayClient {
     /// becomes `.conflict` (or `PersonNameTaken`, when it names the person who has the name), a
     /// 503 `.unavailable`, any other non-2xx `.http`, each with the server's `error` text.
     func writeJSON<Body: Encodable & Sendable, T: Decodable & Sendable>(
-        method: String, path: String, body: Body, staling stale: Stale
+        method: String, path: String, body: Body, staling stale: Stale, timeout: TimeInterval? = nil
     ) async throws -> T {
         var request = URLRequest(url: URLBuilding.url(base: baseURL, path: path))
         request.httpMethod = method
+        if let timeout { request.timeoutInterval = timeout }
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")

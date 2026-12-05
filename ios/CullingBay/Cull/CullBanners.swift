@@ -10,16 +10,42 @@ struct CullOfflineBanner: View {
     let queue: CullWriteQueue
 
     var body: some View {
-        if services.link.isWorkingOffline {
-            WorkingOfflineBar(waiting: queue.pending)
-        } else if queue.isOffline {
-            Text("Offline · \(queue.pending) waiting to save")
-                .font(.caption.weight(.medium))
-                .foregroundStyle(Color.yellow)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 3)
-                .accessibilityAddTraits(.isStaticText)
+        VStack(spacing: 3) {
+            if services.link.isWorkingOffline {
+                WorkingOfflineBar(waiting: queue.pending)
+            } else if queue.isOffline {
+                status(queue.pending > 0 ? "Offline · \(queue.pending) waiting to save" : "Offline")
+            } else if let refusal = queue.refusal {
+                status("PC refused: \(refusal)")
+                if queue.pending > 0 { status("\(queue.pending) waiting to save") }
+            }
+            if let failure = queue.failure {
+                HStack {
+                    Text(failure.taps == 0 ? "Position not saved" :
+                        failure.taps == 1 ? "1 tap not saved" : "\(failure.taps) taps not saved")
+                        .fontWeight(.semibold)
+                    Spacer()
+                    Button("Dismiss") { queue.dismissFailure() }
+                        .frame(minHeight: 44)
+                }
+                Text("PC refused: \(failure.reason)")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.bottom, 6)
+            }
+            if let warning = queue.recoveryWarning { status(warning) }
+            if let warning = services.offline.recoveryWarning { status(warning) }
         }
+        .font(.caption.weight(.medium))
+        .foregroundStyle(Color.yellow)
+        .padding(.horizontal, 12)
+    }
+
+    private func status(_ text: String) -> some View {
+        Text(text)
+            .multilineTextAlignment(.center)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 3)
+            .accessibilityAddTraits(.isStaticText)
     }
 }
 

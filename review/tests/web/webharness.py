@@ -78,11 +78,12 @@ class Server:
 
         logging.getLogger("werkzeug").setLevel(logging.ERROR)
         app = Flask(__name__)
-        app.register_blueprint(mobile.make_blueprint(
+        self.bp = mobile.make_blueprint(
             db_ro=db_ro, anno=anno, pc=pc, cache_dir=self.cache,
             static_dir=Path(os.environ.get("CB_WEB_STATIC", ROOT / "review" / "static" / "m")), state_dir=self.state,
             inbox=self.inbox, check_mount=False, ingest_log=self.tmp / "ingest.log",
-            ollama_url="http://127.0.0.1:9"))   # nothing listens there: search never reaches Ollama
+            ollama_url="http://127.0.0.1:9")   # nothing listens there: search never reaches Ollama
+        app.register_blueprint(self.bp)
         self.log = []                         # (method, path, status) of every request, newest last
 
         @app.after_request
@@ -160,13 +161,35 @@ class Server:
             assert status == 200, body
         return d
 
+    def poll_lightroom(self):
+        self.bp.ingest_lightroom_reports()
+        self.bp.ingest_lightroom_reports()
+
     def lightroom(self, *lines, name="19990101-000000-catalog.tsv"):
-        """What the plug-in would report from a sync: `day\\tfile\\tpick\\trating\\tflag_by\\tstars_by`."""
+        """What the plug-in would report from a sync: folder, file, pick, rating, flag and stars owner."""
         (self.applied / name).write_text("#cull-catalog v1\n" + "".join(l + "\n" for l in lines))
+        self.poll_lightroom()
 
     def receipt(self, *lines, name="20000101-000000-receipt.tsv"):
-        """A plug-in receipt: `day\\tfile\\toutcome\\tdetail` (landed, your_flag_kept, not_found)."""
-        (self.applied / name).write_text("#cull-receipt v1\n" + "".join(l + "\n" for l in lines))
+        """Turn simulated Lightroom outcomes into replies to the queued send versions."""
+        pending = self.inbox / "cull-decisions.tsv"
+        versions, flags = {}, {}
+        for line in pending.read_text().splitlines():
+            if line.startswith("#version\t"):
+                _, folder, file, token = line.split("\t")
+                versions[folder, file] = token
+            elif not line.startswith("#"):
+                folder, file, flag, *_ = line.split("\t")
+                flags[folder, file] = flag
+        rows = []
+        for line in lines:
+            folder, file, outcome, detail = line.split("\t")
+            key = (folder, file)
+            if outcome == "applied" and not detail:
+                detail = flags[key]
+            rows.append("\t".join((folder, file, outcome, detail, versions[key])) + "\n")
+        (self.applied / name).write_text("#cull-receipt v1\n" + "".join(rows))
+        self.poll_lightroom()
 
     def sql(self, query, *args):
         with sqlite3.connect(self.anno_path, timeout=5) as con:

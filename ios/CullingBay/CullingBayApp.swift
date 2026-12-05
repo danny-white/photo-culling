@@ -26,7 +26,7 @@ struct CullingBayApp: App {
                     // away is tried at once, not after the 4 s wait.
                     if phase == .active {
                         services.link.setActive(true)
-                        services.cullQueue.resume()
+                        services.cullQueue.resume(restartInFlight: true)
                         services.offline.sync()
                     }
                 }

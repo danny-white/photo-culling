@@ -21,6 +21,7 @@ final class OfflineManager {
     /// What the views read, as `OfflineSync` keeps it (it is `@Observable` too, so a view that
     /// reads one of these is redrawn when it changes).
     var state: State { core.state }
+    var recoveryWarning: String? { store.recoveryWarning }
     /// The days whose files are all on the phone.
     var savedDays: Set<String> { core.savedDays }
     /// Everything the saved days take on disk, in bytes. Measured after each day.

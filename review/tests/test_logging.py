@@ -87,11 +87,11 @@ class DecodeFailuresAreLogged(unittest.TestCase):
         lines = [json.loads(x) for x in self.perf_log.read_text().splitlines()]
         return [x for x in lines if x.get("path") == path][-1]
 
-    def failing_get(self, url, level="WARNING"):
+    def failing_get(self, url, level="WARNING", status=415):
         with self.assertLogs("mobile", level) as logs:
             r = self.client.get(url)
             r.close()
-        self.assertEqual(r.status_code, 415, url)
+        self.assertEqual(r.status_code, status, url)
         return r, logs
 
     ROUTES = {
@@ -104,20 +104,20 @@ class DecodeFailuresAreLogged(unittest.TestCase):
         type(self).decode_error = error
         self.pc.load_error = error
 
-    def test_each_415_route_logs_the_photo_and_the_reason_and_marks_the_timing_line(self):
+    def test_each_storage_failure_logs_the_photo_and_the_reason_and_marks_the_timing_line(self):
         for route, url in self.ROUTES.items():
             with self.subTest(route):
                 self.break_decoding(OSError("Input/output error on the share"))
                 u = url(self)
-                r, logs = self.failing_get(u)
-                self.assertEqual(r.get_json(), {"error": "decode failed: Input/output error on the share"})
+                r, logs = self.failing_get(u, status=503)
+                self.assertEqual(r.get_json(), {"error": "photo storage unavailable"})
                 self.assertEqual(len(logs.records), 1, logs.output)
                 text = logs.output[0]
                 self.assertIn(f"photo {self.rowid} ({self.name})", text)
                 self.assertIn("OSError: Input/output error on the share", text)
                 self.assertNotIn("Traceback", text, "a read error says enough in one line")
                 self.assertEqual(self.perf_line(u)["attrs"]["error"], "OSError: Input/output error on the share")
-                self.assertEqual(self.perf_line(u)["status"], 415)
+                self.assertEqual(self.perf_line(u)["status"], 503)
 
     def test_an_unexpected_failure_keeps_its_traceback(self):
         self.break_decoding(TypeError("cannot use a Image as a set member"))

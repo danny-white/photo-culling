@@ -8,12 +8,14 @@ from __future__ import annotations
 
 import collections
 import contextlib
+import errno
 import fcntl
 import functools
 import hashlib
 import io
 import json
 import logging
+import math
 import mimetypes
 import os
 import re
@@ -23,6 +25,7 @@ import tempfile
 import threading
 import time
 import urllib.request
+import uuid
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -52,8 +55,18 @@ KNOWN_UNREADABLE = INGEST_LOG.parent / "known-unreadable.txt"   # originals Dann
 OLLAMA_URL = "http://localhost:11434"
 DECISIONS_FILE = "cull-decisions.tsv"
 DECISIONS_HEADER = "#cull-decisions v1"
-RECEIPT_RE = re.compile(r"^(\d{8}-\d{6})-(receipt|catalog)\.tsv$")   # the plugin's two report files
-LOST_AFTER = timedelta(seconds=60)                   # sent this long before a receipt that lacks it
+RECEIPT_RE = re.compile(r"(?P<stamp>\d{8}-\d{6})(?:-[0-9A-Za-z-]+)?-(?P<kind>receipt|catalog)\.tsv")
+RECEIPT_POLL_S = 5
+TSV_SEPARATORS = re.compile(r"[\r\n\t\x0b\x0c\x1c-\x1e\x85\u2028\u2029]")
+TRANSIENT_STORAGE_ERRNOS = {errno.ENOENT, errno.EIO, errno.ESTALE, errno.ENOTCONN, errno.ENODEV,
+                            errno.ETIMEDOUT, errno.EHOSTUNREACH, errno.ENETUNREACH,
+                            errno.ECONNRESET, errno.EACCES, errno.EPERM, errno.ENOSPC,
+                            errno.EAGAIN, errno.EBUSY, errno.EROFS, errno.ENXIO}
+MAX_ACTION_ID = 200
+MAX_DAY_ID = 1000
+MAX_DECISION_TEXT = 500
+MAX_CHANGES = 500
+LOST_AFTER = timedelta(seconds=60)  # allow time for a sync to finish archiving its inbox
 IMG_EDGE = {"thumb": 320, "view": 1616}   # 1616 = the embedded preview's full width
 FACE_EDGE = {"small": 160, "large": 480}  # a face's square picture, in px
 FACE_PAD = 1.3           # a face's picture is its box enlarged by this much, so a little hair and chin show
@@ -94,7 +107,8 @@ CREATE TABLE IF NOT EXISTS cull_decisions(
   state      TEXT NOT NULL DEFAULT 'draft',
   outcome    TEXT,
   sent_at    TEXT,
-  landed_at  TEXT);
+  landed_at  TEXT,
+  send_version TEXT);
 CREATE INDEX IF NOT EXISTS cull_decisions_day ON cull_decisions(day);
 CREATE TABLE IF NOT EXISTS cull_actions(
   action_id  TEXT PRIMARY KEY,
@@ -113,7 +127,9 @@ CREATE TABLE IF NOT EXISTS cull_days(
 CREATE TABLE IF NOT EXISTS cull_receipts(
   name    TEXT PRIMARY KEY,
   read_at TEXT,
-  rows    INTEGER);
+  rows    INTEGER,
+  signature TEXT,
+  phone_report_at TEXT);
 CREATE TABLE IF NOT EXISTS lr_state(      -- what Lightroom held at the last sync that covered the photo
   path     TEXT PRIMARY KEY,
   day      TEXT NOT NULL,
@@ -121,7 +137,8 @@ CREATE TABLE IF NOT EXISTS lr_state(      -- what Lightroom held at the last syn
   rating   INTEGER NOT NULL,
   flag_by  TEXT NOT NULL,               -- 'you' (by hand), 'phone' (the plugin, from a Send), ''
   stars_by TEXT NOT NULL,
-  seen_at  TEXT NOT NULL);
+  seen_at  TEXT NOT NULL,
+  report_at TEXT);
 CREATE INDEX IF NOT EXISTS lr_state_day ON lr_state(day);
 CREATE TABLE IF NOT EXISTS practice_state(
   id            TEXT PRIMARY KEY,
@@ -143,6 +160,24 @@ def now_iso() -> str:
     return datetime.now().isoformat(timespec="seconds")
 
 
+class InboxUnavailable(RuntimeError):
+    """Retryable failure saving a decision to the Lightroom inbox."""
+
+
+def sqlite_int(value) -> bool:
+    return type(value) is int and -(2 ** 63) <= value < 2 ** 63
+
+
+def bounded_text(value, limit: int) -> bool:
+    if not isinstance(value, str) or len(value) > limit:
+        return False
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def guarded(fn):
     """Writes need a JSON body and the X-Culling-Bay header. A cross-site page can send neither
     without a CORS preflight, which this server never answers."""
@@ -152,7 +187,11 @@ def guarded(fn):
             return jsonify({"error": "missing X-Culling-Bay header"}), 403
         if not request.is_json and request.get_data():
             return jsonify({"error": "missing JSON content type"}), 403
-        if not isinstance(request.get_json(silent=True), dict):
+        try:
+            body = request.get_json(silent=True)
+        except RecursionError:
+            body = None
+        if not isinstance(body, dict):
             return jsonify({"error": "a JSON object body is required"}), 400
         return fn(*a, **kw)
     return wrapper
@@ -195,7 +234,7 @@ def tsv_row(path: str, d: dict) -> tuple[tuple[str, str], str]:
     """One cull-decisions.tsv line for a file, keyed like the plugin matches: (folder, file)."""
     p = Path(path)
     stars = str(d["stars"]) if d["flag"] == "pick" and d.get("stars") else ""
-    note = (d.get("note") or "").replace("\t", " ").replace("\n", " ")
+    note = TSV_SEPARATORS.sub(" ", d.get("note") or "")
     return (p.parent.name, p.name), "\t".join((p.parent.name, p.name, d["flag"], stars, note))
 
 
@@ -208,13 +247,31 @@ def failure_reason(pc, e: Exception) -> tuple[str, bool]:
     return f"{type(e).__name__}: {text}"[:120], not isinstance(e, (OSError, getattr(pc, "LoadError", OSError)))
 
 
+def storage_failure(e: BaseException | None) -> bool:
+    """Recognize Python, LibRaw and wrapped I/O failures without treating corrupt data as I/O."""
+    while e is not None:
+        if isinstance(e, OSError) and e.errno in TRANSIENT_STORAGE_ERRNOS:
+            return True
+        if type(e).__name__ == "LibRawIOError":
+            return True
+        if not isinstance(e, ValueError):
+            message = str(e).lower()
+            if any(text in message for text in ("no such file", "input/output error", "stale file handle",
+                                                "permission denied", "timed out", "host is down")):
+                return True
+        e = e.__cause__
+    return False
+
+
 def decode_failed(pc, rowid: int, path: str | None, e: Exception):
-    """The 415 for a photo that would not decode. The phone gets the reason as before; the
-    journal gets a warning naming the photo, and the request's timing line gets `error`."""
+    """Return a retryable 503 for a storage read failure, or 415 for a decode failure."""
+    unavailable = storage_failure(e)
     reason, unexpected = failure_reason(pc, e)
     log.warning("decode failed for photo %s (%s): %s", rowid, Path(path).name if path else "unknown file",
-                reason, exc_info=e if unexpected else None)
+                reason, exc_info=e if unexpected and not unavailable else None)
     perf.note(error=reason)
+    if unavailable:
+        return jsonify(error="photo storage unavailable"), 503
     return jsonify({"error": f"decode failed: {pc._exc_text(e)[:120]}"}), 415
 
 
@@ -273,7 +330,8 @@ def make_blueprint(*, db_ro, anno, pc, cache_dir: Path, static_dir: Path, state_
                    known_unreadable: Path = KNOWN_UNREADABLE, ollama_url: str = OLLAMA_URL, ios_dir: Path | None = None,
                    raw_decoder=None, region_decoder=None, backup_status: Path | None = None,
                    prime_search: bool = False, people_refresh_s: float = people.REFRESH_S,
-                   people_feed_s: float | None = None) -> Blueprint:
+                   people_feed_s: float | None = None, ingest_timer_status=None,
+                   receipt_poll_s: float | None = None) -> Blueprint:
     """db_ro/anno: the server's connection helpers. pc: the photo_cull module (image loading).
     state_dir: where derived per-day data is cached (trial_out/mobile). inbox: where Send writes
     cull-decisions.tsv and the plugin leaves receipts; check_mount refuses to write unless it is
@@ -287,8 +345,31 @@ def make_blueprint(*, db_ro, anno, pc, cache_dir: Path, static_dir: Path, state_
     a 250 MB model each). people_refresh_s: how often the People index looks for a new grouping run.
     people_feed_s: write the inbox's people.tsv for the Lightroom plug-in this many seconds after the last change
     to who is in which photo (and once at start); None writes none, as the tests want. The writer is on the
-    blueprint as `bp.people_feed`."""
+    blueprint as `bp.people_feed`. receipt_poll_s enables the report worker at that interval."""
     bp = Blueprint("mobile", __name__, url_prefix="/m")
+
+    @bp.url_value_preprocessor
+    def check_route_ids(endpoint, values):
+        if values and any(type(value) is int and not sqlite_int(value) for value in values.values()):
+            abort(400, description="database id is out of range")
+
+    @bp.errorhandler(400)
+    def invalid_request(error):
+        return jsonify(error=error.description), 400
+
+    @bp.errorhandler(InboxUnavailable)
+    def retry_inbox(error):
+        log.warning("Lightroom inbox update failed: %s", error.__cause__)
+        return jsonify(error="Lightroom inbox unavailable; try again"), 503
+
+    @bp.errorhandler(sqlite3.OperationalError)
+    def database_error(error):
+        code = getattr(error, "sqlite_errorcode", 0) & 0xff
+        if code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            return jsonify(error="Database busy; try again"), 503
+        log.error("Culling Bay database operation failed", exc_info=error)
+        return jsonify(error="internal server error"), 500
+
     ios_dir = (ios_dir if ios_dir is not None else state_dir.parent / "ios").resolve()
     backup_status = backup_status if backup_status is not None else state_dir.parent / "backup-status.json"
     state_dir.mkdir(parents=True, exist_ok=True)
@@ -297,7 +378,12 @@ def make_blueprint(*, db_ro, anno, pc, cache_dir: Path, static_dir: Path, state_
     practice_cache = {"stamp": object(), "items": [], "error": None}
     practice_lock = threading.Lock()
     lock = threading.Lock()
-    cache = {"days": None, "days_at": 0.0, "days_key": None}
+    days_lock = threading.Lock()
+    days_snapshot = None
+    days_key = None
+    days_checked = 0.0
+    opened_days = collections.OrderedDict()
+    opened_days_lock = threading.Lock()
     full_cache: dict[str, Image.Image] = {}          # path -> full-resolution decode, oldest first
     full_lock = threading.Lock()
     decode_slots = threading.Semaphore(DECODES_AT_ONCE)
@@ -439,12 +525,17 @@ def make_blueprint(*, db_ro, anno, pc, cache_dir: Path, static_dir: Path, state_
         con = anno()
         try:
             con.executescript(SCHEMA)
-            if "cursor_path" not in {r["name"] for r in con.execute("PRAGMA table_info(cull_days)")}:
-                # Recheck under a database write lock: another worker may migrate it first.
-                with con:
-                    con.execute("BEGIN IMMEDIATE")
-                    if "cursor_path" not in {r["name"] for r in con.execute("PRAGMA table_info(cull_days)")}:
-                        con.execute("ALTER TABLE cull_days ADD COLUMN cursor_path TEXT")
+            migrations = (("cull_days", "cursor_path"), ("cull_decisions", "send_version"),
+                          ("cull_receipts", "signature"), ("cull_receipts", "phone_report_at"),
+                          ("lr_state", "report_at"))
+            for table, column in migrations:
+                pragma = f"PRAGMA table_info({table})"
+                if column not in {r["name"] for r in con.execute(pragma)}:
+                    # Recheck under a database write lock in case another request migrated first.
+                    with con:
+                        con.execute("BEGIN IMMEDIATE")
+                        if column not in {r["name"] for r in con.execute(pragma)}:
+                            con.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT")
         except Exception:
             con.close()
             raise
@@ -645,6 +736,36 @@ def make_blueprint(*, db_ro, anno, pc, cache_dir: Path, static_dir: Path, state_
         """A day's stacks, with panoramas shot press by press joined into one stack each."""
         return stacks.build_stacks(rows, measure=measure_step)
 
+    def file_stamp(path: Path):
+        try:
+            st = path.stat()
+            return st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+        except FileNotFoundError:
+            return None
+
+    def library_stamp():
+        # The indexer can commit to the WAL or replace the database. New thumbnails
+        # in the preview directory can also change the panorama grouping.
+        with contextlib.closing(db_ro()) as con:
+            filename = con.execute("PRAGMA database_list").fetchone()[2]
+        if not filename:   # an in-memory library has no filesystem change signal
+            return object()
+        return (file_stamp(Path(filename)), file_stamp(Path(filename + "-wal")), file_stamp(cache_dir))
+
+    def opened_day_stacks(day, rows):
+        # An opened day's input is already in hand. Keep only recently viewed days.
+        # The response decorates frames with fresh decisions and removes private paths.
+        with opened_days_lock:
+            entry = opened_days.get(day)
+            previews_key = file_stamp(cache_dir)
+            if entry is None or entry[0] != rows or entry[1] != previews_key:
+                entry = list(rows), previews_key, day_stacks_of(rows)
+                opened_days[day] = entry
+            opened_days.move_to_end(day)
+            if len(opened_days) > 8:
+                opened_days.popitem(last=False)
+            return [dict(stack, frames=[dict(frame) for frame in stack["frames"]]) for stack in entry[2]]
+
     def grey(path: str):
         im = pc.load_source(Path(path)).convert("L")
         im.thumbnail((256, 256))
@@ -693,40 +814,92 @@ def make_blueprint(*, db_ro, anno, pc, cache_dir: Path, static_dir: Path, state_
         feed.touch()                      # the start-up write: what a restart or a wiped inbox needs
         bp.people_feed = feed
 
-    def write_rows(lines: dict) -> None:
-        """Merge lines into the inbox's cull-decisions.tsv, keyed by (folder, file). A local lock
-        serialises writers; the temp-file swap means the plugin never reads half a file."""
-        target = inbox / DECISIONS_FILE
-        with open(state_dir / "decisions.lock", "w") as lk:
-            fcntl.flock(lk, fcntl.LOCK_EX)
-            rows = {}
-            if target.exists():
-                for line in target.read_text(encoding="utf-8").splitlines():
-                    parts = line.split("\t")
-                    if line and not line.startswith("#") and len(parts) >= 2:
-                        rows[(parts[0], parts[1])] = line
-            rows.update(lines)
-            tmp = inbox / (DECISIONS_FILE + ".tmp")
-            tmp.write_text(DECISIONS_HEADER + "\n" + "\n".join(rows.values()) + "\n", encoding="utf-8")
+    @contextlib.contextmanager
+    def inbox_write_lock():
+        """Serialize changes to the shared inbox through the caller's database commit."""
+        with contextlib.ExitStack() as stack:
+            try:
+                lk = stack.enter_context((state_dir / "decisions.lock").open("w"))
+                fcntl.flock(lk, fcntl.LOCK_EX)
+            except OSError as e:
+                raise InboxUnavailable from e
+            yield
+
+    @contextlib.contextmanager
+    def decide_lock(paths):
+        with lock:
+            marks = ",".join("?" for _ in paths)
+            with contextlib.closing(anno_db()) as con:
+                queued = con.execute(f"SELECT 1 FROM cull_decisions WHERE state='queued' "
+                                     f"AND path IN ({marks}) LIMIT 1", tuple(paths)).fetchone()
+            if queued is None:
+                yield
+                return
+        with inbox_write_lock(), lock:
+            yield
+
+    def read_inbox(target: Path) -> tuple[dict, dict]:
+        try:
+            with target.open(encoding="utf-8", newline="") as stream:
+                lines = stream.read().split("\n")
+        except FileNotFoundError:  # Lightroom may have just archived the file.
+            lines = []
+        rows, versions = {}, {}
+        for line in lines:
+            line = line.removesuffix("\r")
+            parts = line.split("\t", 4)
+            if len(parts) >= 4 and parts[0] == "#version":
+                versions[tuple(parts[1:3])] = parts[3]
+            elif line and not line.startswith("#") and len(parts) >= 2:
+                if len(parts) == 5:
+                    parts[4] = TSV_SEPARATORS.sub(" ", parts[4])
+                rows[tuple(parts[:2])] = "\t".join(parts)
+        return rows, versions
+
+    def replace_inbox(target: Path, rows: dict, versions: dict) -> None:
+        tmp = target.with_name(f"{target.name}.{uuid.uuid4().hex}.tmp")
+        try:
+            with tmp.open("x", encoding="utf-8") as fh:
+                fh.write(DECISIONS_HEADER + "\n")
+                for key, row in rows.items():
+                    if key in versions:
+                        fh.write("\t".join(("#version", *key, versions[key])) + "\n")
+                    fh.write(row + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
             os.replace(tmp, target)
+        finally:
+            with contextlib.suppress(OSError):
+                tmp.unlink(missing_ok=True)
+
+    def write_rows(lines: dict, new_versions: dict) -> None:
+        """Merge into cull-decisions.tsv under the caller's inbox write lock."""
+        target = inbox / DECISIONS_FILE
+        try:
+            rows, versions = read_inbox(target)
+            rows.update(lines)
+            for key in lines:
+                versions.pop(key, None)
+            versions.update(new_versions)
+            replace_inbox(target, rows, versions)
+        except (OSError, UnicodeError) as e:
+            raise InboxUnavailable from e
 
     def remove_rows(keys: set) -> int:
-        """Take rows back out of the inbox's cull-decisions.tsv (under the same lock as writes).
-        A file left with no rows is removed, so the plugin has nothing to pick up."""
+        """Remove matching rows under the caller's inbox write lock."""
         target = inbox / DECISIONS_FILE
-        if not target.exists():
-            return 0
-        with open(state_dir / "decisions.lock", "w") as lk:
-            fcntl.flock(lk, fcntl.LOCK_EX)
-            rows = [l for l in target.read_text(encoding="utf-8").splitlines() if l and not l.startswith("#")]
-            kept = [l for l in rows if tuple(l.split("\t")[:2]) not in keys]
+        try:
+            rows, versions = read_inbox(target)
+            kept = {key: row for key, row in rows.items() if key not in keys}
+            if len(kept) == len(rows):
+                return 0
             if kept:
-                tmp = inbox / (DECISIONS_FILE + ".tmp")
-                tmp.write_text(DECISIONS_HEADER + "\n" + "\n".join(kept) + "\n", encoding="utf-8")
-                os.replace(tmp, target)
+                replace_inbox(target, kept, versions)
             else:
-                target.unlink()
-        return len(rows) - len(kept)
+                target.unlink(missing_ok=True)
+            return len(rows) - len(kept)
+        except (OSError, UnicodeError) as e:
+            raise InboxUnavailable from e
 
     def partner_paths(day: str) -> dict[str, list[str]]:
         return {f["path"]: [p["path"] for p in f["partners"]] for f in stacks.pair_frames(day_rows(day))}
@@ -740,19 +913,28 @@ def make_blueprint(*, db_ro, anno, pc, cache_dir: Path, static_dir: Path, state_
         return remove_rows({(Path(p).parent.name, Path(p).name)
                             for q in queued for p in [q] + partners.get(q, [])})
 
-    def queue_decisions(con, decisions: list[dict]) -> int:
-        """Write decisions (and their pair partners) to the inbox file and mark them queued."""
-        lines = {}
-        partners_by_day: dict[str, dict] = {}
+    def decision_rows(decisions: list[dict]) -> tuple[dict, dict]:
+        lines, versions, partners_by_day = {}, {}, {}
         for d in decisions:
-            partners = partners_by_day.setdefault(d["day"], partner_paths(d["day"]))
+            if d["day"] not in partners_by_day:
+                partners_by_day[d["day"]] = partner_paths(d["day"])
+            partners = partners_by_day[d["day"]]
             for p in [d["path"]] + partners.get(d["path"], []):
                 key, line = tsv_row(p, d)
                 lines[key] = line
-        write_rows(lines)
+                if d["send_version"] is not None:
+                    versions[key] = d["send_version"]
+        return lines, versions
+
+    def queue_decisions(con, decisions: list[dict], *, restore: bool = False) -> int:
+        """Write decisions (and their pair partners) and mark this version queued."""
+        queued = [dict(d, send_version=(d.get("send_version") if restore else None) or uuid.uuid4().hex)
+                  for d in decisions]
+        lines, versions = decision_rows(queued)
+        write_rows(lines, versions)
         at = now_iso()
-        con.executemany("UPDATE cull_decisions SET state='queued', sent_at=? WHERE path=?",
-                        [(at, d["path"]) for d in decisions])
+        con.executemany("UPDATE cull_decisions SET state='queued', sent_at=?, send_version=? WHERE path=?",
+                        [(at, d["send_version"], d["path"]) for d in queued])
         return len(lines)
 
     def library_keys() -> dict[tuple, str]:
@@ -764,86 +946,199 @@ def make_blueprint(*, db_ro, anno, pc, cache_dir: Path, static_dir: Path, state_
         finally:
             con.close()
 
-    def ingest_catalog(con, path: Path, by_key: dict) -> int:
-        """Upsert lr_state from a catalog file. Photos the sync didn't cover keep their old row."""
-        at, rows = now_iso(), []
-        for line in path.read_text(encoding="utf-8").splitlines():
-            parts = line.split("\t")
-            if not line or line.startswith("#") or len(parts) < 6:
+    receipt_scan_lock = threading.Lock()
+    report_observations = {}
+    report_read_errors = {}
+
+    def report_signature(p: Path) -> str:
+        info = p.stat()
+        return f"{info.st_size}:{info.st_mtime_ns}:{info.st_ctime_ns}:{info.st_ino}"
+
+    def parse_catalog(text: str, by_key: dict) -> list:
+        """Prepare local database rows before taking the cull lock."""
+        rows = []
+        for line in text.split("\n")[1:]:
+            if not line or line.startswith("#"):
                 continue
-            lib = by_key.get((parts[0], parts[1]))
-            d = day_of(lib) if lib else None
-            if not d:
+            folder, file, pick, rating, flag_by, stars_by = line.rstrip("\r").split("\t")
+            pick, rating = int(pick), int(rating)
+            if pick not in (-1, 0, 1) or not 0 <= rating <= 5:
+                raise ValueError("Invalid Lightroom catalog flag or rating")
+            lib = by_key.get((folder, file))
+            day = day_of(lib) if lib else None
+            if day:
+                rows.append((lib, day, pick, rating, flag_by, stars_by))
+        return rows
+
+    def parse_receipt(text: str) -> tuple[dict, int, bool]:
+        outcomes = {}
+        lines = [line for line in text.split("\n")[1:] if line and not line.startswith("#")]
+        for line in lines:
+            parts = line.rstrip("\r").split("\t")
+            if len(parts) not in (3, 4, 5) or not all(parts[:3]):
+                raise ValueError("Invalid Lightroom receipt row")
+            folder, file, outcome = parts[:3]
+            if outcome in ("applied", "your_flag_kept", "your_stars_kept", "missing"):
+                detail = parts[3] if len(parts) > 3 else ""
+                version = parts[4] if len(parts) > 4 else None
+                outcomes.setdefault((folder, file, version), {})[outcome] = detail
+        # A receipt for caption repair or People alone says nothing about phone culls.
+        return outcomes, len(lines), bool(outcomes) or text == "#cull-receipt v1\n"
+
+    def apply_receipt(con, summary, stamp: datetime) -> None:
+        outcomes, _, phone_receipt = summary
+        if not phone_receipt:
+            return
+        for d in con.execute("SELECT * FROM cull_decisions WHERE state='queued'").fetchall():
+            path = Path(d["path"])
+            version = d["send_version"]
+            out = outcomes.get((path.parent.name, path.name, version))
+            if version is None and d["sent_at"] and datetime.fromisoformat(d["sent_at"]) > stamp:
                 continue
-            try:
-                rows.append((lib, d, int(parts[2]), int(parts[3]), parts[4], parts[5], at))
-            except ValueError:
+            if not out:
                 continue
-        con.executemany("INSERT OR REPLACE INTO lr_state(path, day, pick, rating, flag_by, stars_by, seen_at) "
-                        "VALUES (?,?,?,?,?,?,?)", rows)
-        return len(rows)
+            if "your_flag_kept" in out:
+                state, outcome = "conflict", out["your_flag_kept"]
+            elif "missing" in out:
+                state, outcome = "missing", "not in the Lightroom selection"
+            elif out.get("applied") == d["flag"]:
+                state, outcome = "landed", (f"your {out['your_stars_kept']} kept"
+                                             if "your_stars_kept" in out else None)
+            else:
+                continue
+            con.execute("UPDATE cull_decisions SET state=?, outcome=?, landed_at=? WHERE path=?",
+                        (state, outcome, now_iso() if state == "landed" else None, d["path"]))
+
+    def restore_lost_rows() -> None:
+        """Recover queued rows removed by a sync holding an older inbox snapshot."""
+        with contextlib.closing(anno_db()) as con:
+            last_phone_report = con.execute("SELECT max(phone_report_at) FROM cull_receipts").fetchone()[0]
+        if last_phone_report is None or inbox_problem() is not None:
+            return
+        cutoff = (datetime.now() - LOST_AFTER).isoformat(timespec="seconds")
+        # The file lock covers foreground writes and their commits. Keep network access
+        # outside the cull lock and any database write transaction.
+        with inbox_write_lock():
+            with contextlib.closing(anno_db()) as con:
+                queued = [dict(d) for d in con.execute(
+                    "SELECT * FROM cull_decisions WHERE state='queued' AND sent_at<=?", (min(cutoff, last_phone_report),))]
+            if not queued:
+                return
+            pending, versions = read_inbox(inbox / DECISIONS_FILE)
+            lost = []
+            for d in queued:
+                key, line = tsv_row(d["path"], d)
+                if pending.get(key) != line or versions.get(key) != d["send_version"]:
+                    lost.append(d)
+            if lost:
+                lines, versions = decision_rows(lost)
+                write_rows(lines, versions)
 
     def ingest_receipts() -> None:
-        """Read receipts the plugin left in applied/ since last time. Each queued decision becomes
-        landed, conflict (your own flag kept) or missing (not in the selection; sent again next
-        time). A queued decision that a newer receipt doesn't mention was lost (written while the
-        plugin was mid-sync, then deleted with its input), so it is written to the inbox again."""
-        applied = inbox / "applied"
-        if not applied.is_dir():
-            return
-        with lock:
-            con = anno_db()
+        """Scan stable reports on the worker, then acquire the cull lock for DB updates."""
+        with receipt_scan_lock:
+            applied = inbox / "applied"
             try:
-                seen = {r["name"] for r in con.execute("SELECT name FROM cull_receipts")}
-                fresh = sorted(p for p in applied.iterdir() if RECEIPT_RE.match(p.name) and p.name not in seen)
-                lost: dict[str, dict] = {}
-                by_key = None
-                for rp in fresh:
-                    m = RECEIPT_RE.match(rp.name)
-                    if m[2] == "catalog":
+                paths = sorted(applied.iterdir())
+            except FileNotFoundError:
+                paths = []
+            with contextlib.closing(anno_db()) as con:
+                seen = {r["name"]: r["signature"] for r in con.execute("SELECT name, signature FROM cull_receipts")}
+            observations, reports = {}, []
+            by_key = None
+            waiting = False
+            for path in paths:
+                match = RECEIPT_RE.fullmatch(path.name)
+                if not match:
+                    continue
+                signature = None
+                try:
+                    signature = report_signature(path)
+                    observations[path.name] = signature
+                    if seen.get(path.name) == signature:
+                        continue
+                    if report_observations.get(path.name) != signature:
+                        waiting = True
+                        continue
+                    data = path.read_bytes()
+                    if report_signature(path) != signature:
+                        waiting = True
+                        continue
+                except FileNotFoundError:
+                    waiting = True
+                    continue
+                except OSError as exc:
+                    # An I/O error can clear without the file changing. Try again next poll.
+                    failure = (signature, str(exc))
+                    if report_read_errors.get(path.name) != failure:
+                        log.warning("Could not read Lightroom report %s: %s", path.name, exc)
+                        report_read_errors[path.name] = failure
+                    continue
+                report_read_errors.pop(path.name, None)
+                kind = match["kind"]
+                try:
+                    stamp = datetime.strptime(match["stamp"], "%Y%m%d-%H%M%S")
+                    text = data.decode("utf-8")
+                    if not text.endswith("\n") or text.split("\n", 1)[0].rstrip("\r") != f"#cull-{kind} v1":
+                        raise ValueError("Invalid or incomplete Lightroom report")
+                    if kind == "catalog":
                         if by_key is None:
                             by_key = library_keys()
-                        n = ingest_catalog(con, rp, by_key)
-                        con.execute("INSERT INTO cull_receipts(name, read_at, rows) VALUES (?,?,?)", (rp.name, now_iso(), n))
-                        continue
-                    stamp = datetime.strptime(m[1], "%Y%m%d-%H%M%S")
-                    outcomes: dict[tuple, dict] = {}
-                    repair_rows = 0
-                    for line in rp.read_text(encoding="utf-8").splitlines():
-                        parts = line.split("\t")
-                        if line and not line.startswith("#") and len(parts) >= 3:
-                            if parts[2] in ("caption_repaired", "caption_repair_left"):
-                                repair_rows += 1
-                                continue
-                            outcomes.setdefault((parts[0], parts[1]), {})[parts[2]] = parts[3] if len(parts) > 3 else ""
-                    # A repair-only receipt gives no evidence about queued phone culls.
-                    queued = [] if repair_rows and not outcomes else [
-                        dict(r) for r in con.execute("SELECT * FROM cull_decisions WHERE state='queued'")]
-                    for d in queued:
-                        p = Path(d["path"])
-                        out = outcomes.get((p.parent.name, p.name))
-                        if not out:
-                            if d["sent_at"] and datetime.fromisoformat(d["sent_at"]) < stamp - LOST_AFTER:
-                                lost[d["path"]] = d
-                            continue
-                        lost.pop(d["path"], None)
-                        if "your_flag_kept" in out:
-                            state, outcome = "conflict", out["your_flag_kept"]
-                        elif "missing" in out:
-                            state, outcome = "missing", "not in the Lightroom selection"
-                        elif "applied" in out:
-                            state, outcome = "landed", ("your " + out["your_stars_kept"] + " kept") if "your_stars_kept" in out else None
-                        else:
-                            continue
-                        con.execute("UPDATE cull_decisions SET state=?, outcome=?, landed_at=? WHERE path=?",
-                                    (state, outcome, now_iso() if state == "landed" else None, d["path"]))
-                    con.execute("INSERT INTO cull_receipts(name, read_at, rows) VALUES (?,?,?)",
-                                (rp.name, now_iso(), repair_rows + sum(len(v) for v in outcomes.values())))
-                if lost and inbox_problem() is None:
-                    queue_decisions(con, list(lost.values()))
-                con.commit()
-            finally:
-                con.close()
+                        observed_at, report_at = now_iso(), stamp.isoformat()
+                        content = [(*row, observed_at, report_at) for row in parse_catalog(text, by_key)]
+                    else:
+                        content = parse_receipt(text)
+                except ValueError as exc:
+                    log.warning("Skipping Lightroom report %s: %s", path.name, exc)
+                    content, stamp = None, None
+                reports.append((path.name, signature, kind, stamp, content))
+
+            report_observations.clear()
+            report_observations.update(observations)
+            if reports:
+                with lock, contextlib.closing(anno_db()) as con, con:
+                    for name, signature, kind, stamp, content in reports:
+                        n = -1
+                        phone_report_at = None
+                        if content is not None:
+                            if kind == "catalog":
+                                con.executemany(
+                                    """INSERT INTO lr_state(path, day, pick, rating, flag_by, stars_by, seen_at, report_at)
+                                       VALUES (?,?,?,?,?,?,?,?)
+                                       ON CONFLICT(path) DO UPDATE SET
+                                           day=excluded.day, pick=excluded.pick, rating=excluded.rating,
+                                           flag_by=excluded.flag_by, stars_by=excluded.stars_by,
+                                           seen_at=excluded.seen_at, report_at=excluded.report_at
+                                       WHERE excluded.report_at >= COALESCE(lr_state.report_at, '')""",
+                                    content)
+                                n = len(content)
+                            else:
+                                apply_receipt(con, content, stamp)
+                                n = content[1]
+                                if content[2]:
+                                    phone_report_at = stamp.isoformat()
+                        con.execute("""INSERT OR REPLACE INTO cull_receipts
+                                       (name, read_at, rows, signature, phone_report_at) VALUES (?,?,?,?,?)""",
+                                    (name, now_iso(), n, signature, phone_report_at))
+            if not waiting:
+                restore_lost_rows()
+
+    def receipt_worker() -> None:
+        problem = None
+        while True:
+            try:
+                ingest_receipts()
+            except Exception as exc:
+                if str(exc) != problem:
+                    log.warning("Lightroom receipt scan failed: %s", exc, exc_info=True)
+                    problem = str(exc)
+            else:
+                problem = None
+            time.sleep(receipt_poll_s)
+
+    bp.ingest_lightroom_reports = ingest_receipts
+    if receipt_poll_s is not None:
+        threading.Thread(target=receipt_worker, daemon=True, name="lightroom-receipts").start()
 
     # ---------------------------------------------------------------- routes: iPhone builds
     def ios_file(name):
@@ -975,12 +1270,23 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
 
     # ---------------------------------------------------------------- routes: reads
     def refresh_days():
-        """Rebuild the day list and each day's stacks when the cache is older than DAYS_TTL_S."""
-        now = time.time()
-        if cache["days"] is not None and now - cache["days_at"] <= DAYS_TTL_S:
-            perf.note(days_cache="hit")
-            return
-        perf.note(days_cache="miss")
+        nonlocal days_snapshot, days_key, days_checked
+        with days_lock:
+            now = time.monotonic()
+            if days_snapshot is not None and now - days_checked < DAYS_TTL_S:
+                perf.note(days_cache="hit")
+                return days_snapshot
+            key = library_stamp()
+            if days_snapshot is None or key != days_key:
+                perf.note(days_cache="miss")
+                days_snapshot = build_days()
+                days_key = key
+            else:
+                perf.note(days_cache="hit")
+            days_checked = now
+            return days_snapshot
+
+    def build_days():
         with perf.stage("days_rebuild"):
             by_day = library_rows()
             sums = day_summaries()
@@ -1009,13 +1315,11 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
             summary.sort(key=lambda x: (x["date"] or "", x["last_ts"]), reverse=True)
             stack_of = {p: (d, i) for d, sts in stack_paths.items() for i, paths in enumerate(sts) for p in paths}
             save_sweeps()
-            cache.update(days=summary, days_at=now, stack_paths=stack_paths, stack_of=stack_of)
+            return dict(days=summary, stack_paths=stack_paths, stack_of=stack_of)
 
     @bp.route("/api/days")
     def api_days():
-        with perf.stage("receipts"):
-            ingest_receipts()
-        refresh_days()
+        snapshot = refresh_days()
         con = anno_db()
         try:
             decided = {r["day"]: (r["n"], r["sent"], r["landed"], r["conflicts"], r["unsent"]) for r in con.execute(
@@ -1033,11 +1337,11 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
         finally:
             con.close()
         out = []
-        for d in cache["days"]:
+        for d in snapshot["days"]:
             n, sent, landed, conflicts, unsent = decided.get(d["day"], (0, 0, 0, 0, 0))
             ds = days_state.get(d["day"], {})
             # a stack is culled in Lightroom when you picked a frame there, or rejected all of them
-            lr_done = sum(1 for paths in cache["stack_paths"].get(d["day"], [])
+            lr_done = sum(1 for paths in snapshot["stack_paths"].get(d["day"], [])
                           if any(lr.get(p) == 1 for p in paths) or all(lr.get(p) == -1 for p in paths)) if lr else 0
             out.append(dict(d, decided=n, sent=sent, landed=landed, conflicts=conflicts, lr_done=lr_done,
                             finished=bool(ds.get("finished_at")), sent_at=ds.get("sent_at"), unsent=unsent))
@@ -1062,14 +1366,12 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
 
     @bp.route("/api/day/<path:day>")
     def api_day(day):
-        with perf.stage("receipts"):
-            ingest_receipts()
         with perf.stage("rows"):
             rows = day_rows(day)
         if not rows:
             return jsonify({"error": "no such day"}), 404
         with perf.stage("stacks"):
-            day_stacks = day_stacks_of(rows)
+            day_stacks = opened_day_stacks(day, rows)
             confirm_panos(day_stacks)
             save_sweeps()
         paths = [p for s in day_stacks for f in s["frames"] for p in [f["path"]]]
@@ -1143,25 +1445,25 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
         after a dropped response) is acknowledged and ignored."""
         body = request.get_json(silent=True)
         action_id, day, changes = body.get("action_id"), body.get("day"), body.get("changes")
-        if not isinstance(action_id, str) or not action_id or not isinstance(day, str) or not day:
-            return jsonify({"error": "action_id, day and changes are required"}), 400
-        if not isinstance(changes, list) or not changes:
-            return jsonify({"error": "changes must be a non-empty list of objects"}), 400
-        if body.get("label") is not None and not isinstance(body["label"], str):
-            return jsonify({"error": "label must be a string or null"}), 400
+        if not action_id or not bounded_text(action_id, MAX_ACTION_ID) or not day or not bounded_text(day, MAX_DAY_ID):
+            return jsonify(error=f"action_id (up to {MAX_ACTION_ID} characters), day and changes are required"), 400
+        if not isinstance(changes, list) or not 1 <= len(changes) <= MAX_CHANGES:
+            return jsonify(error=f"changes must contain 1 to {MAX_CHANGES} objects"), 400
+        if body.get("label") is not None and not bounded_text(body["label"], MAX_DECISION_TEXT):
+            return jsonify(error=f"label must be null or text up to {MAX_DECISION_TEXT} characters"), 400
         for c in changes:
             if (not isinstance(c, dict) or c.get("flag") not in FLAGS or c.get("via") not in VIAS
-                    or type(c.get("id")) is not int):
-                return jsonify({"error": f"bad change: {c}"}), 400
+                    or not sqlite_int(c.get("id"))):
+                return jsonify(error="each change needs a valid id, flag and via"), 400
             if c["flag"] == "pick" and c.get("stars") is not None and (
                     type(c["stars"]) is not int or not 1 <= c["stars"] <= 5):
                 return jsonify({"error": "pick stars must be an int from 1 to 5 or null"}), 400
-            if c.get("note") is not None and not isinstance(c["note"], str):
-                return jsonify({"error": "note must be a string or null"}), 400
+            if c.get("note") is not None and not bounded_text(c["note"], MAX_DECISION_TEXT):
+                return jsonify(error=f"note must be null or text up to {MAX_DECISION_TEXT} characters"), 400
         paths = paths_for([c["id"] for c in changes])
         if len(paths) != len({c["id"] for c in changes}) or any(day_of(p) != day for p in paths.values()):
             return jsonify({"error": "unknown frame, or a frame from another day"}), 400
-        with lock:
+        with decide_lock(paths.values()):
             con = anno_db()
             try:
                 if con.execute("SELECT 1 FROM cull_actions WHERE action_id=?", (action_id,)).fetchone():
@@ -1173,6 +1475,7 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
                     problem = inbox_problem()
                     if problem:
                         return jsonify({"error": problem + "; nothing was changed"}), 503
+                con.execute("BEGIN IMMEDIATE")
                 withdraw_queued(day, list(before.values()))
                 at = now_iso()
                 con.execute("INSERT INTO cull_actions(action_id, day, at, label, before) VALUES (?,?,?,?,?)",
@@ -1185,7 +1488,7 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
                            VALUES (?,?,?,?,?,?,?,'draft')
                            ON CONFLICT(path) DO UPDATE SET flag=excluded.flag, stars=excluded.stars,
                              note=excluded.note, via=excluded.via, decided_at=excluded.decided_at,
-                             state='draft', outcome=NULL""",
+                             state='draft', outcome=NULL, sent_at=NULL, landed_at=NULL, send_version=NULL""",
                         (paths[c["id"]], day, c["flag"], stars, c.get("note") or "", c["via"], at))
                 con.commit()
             finally:
@@ -1196,10 +1499,9 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
     @guarded
     def api_undo():
         action_id = request.get_json(silent=True).get("action_id")
-        if not isinstance(action_id, str) or not action_id:
+        if not action_id or not bounded_text(action_id, MAX_ACTION_ID):
             return jsonify({"error": "action_id must be a non-empty string"}), 400
-        ingest_receipts()   # a receipt not read yet may say the action already landed
-        with lock:
+        with inbox_write_lock(), lock:
             con = anno_db()
             try:
                 a = con.execute("SELECT * FROM cull_actions WHERE action_id=?", (action_id,)).fetchone()
@@ -1220,6 +1522,7 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
                     problem = inbox_problem()
                     if problem:
                         return jsonify({"error": problem + "; nothing was undone"}), 503
+                con.execute("BEGIN IMMEDIATE")
                 withdraw_queued(a["day"], current)
                 for path, row in before.items():
                     if row is None:
@@ -1230,7 +1533,7 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
                             f"INSERT OR REPLACE INTO cull_decisions({','.join(cols)}) VALUES ({','.join('?' * len(cols))})",
                             [row[c] for c in cols])
                 if restore_queued:
-                    queue_decisions(con, restore_queued)
+                    queue_decisions(con, restore_queued, restore=True)
                 con.execute("UPDATE cull_actions SET undone=1 WHERE action_id=?", (action_id,))
                 con.commit()
             finally:
@@ -1242,30 +1545,31 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
     def api_progress(day):
         body = request.get_json(silent=True)
         p, cur = body.get("pass"), body.get("cursor")
-        if type(p) is not int or p not in (1, 2) or type(cur) is not int:
+        if type(p) is not int or p not in (1, 2) or not sqlite_int(cur):
             return jsonify({"error": "pass (1 or 2) and cursor are required"}), 400
         if "finished" in body and type(body["finished"]) is not bool:
             return jsonify({"error": "finished must be a bool"}), 400
         cursor_path = None
         if body.get("lead") is not None:     # null is the same as leaving it out
-            if type(body["lead"]) is not int:
+            if not sqlite_int(body["lead"]):
                 return jsonify({"error": "lead must be an int"}), 400
             cursor_path = paths_for([body["lead"]]).get(body["lead"])
             if cursor_path is None or day_of(cursor_path) != day:
                 return jsonify({"error": "unknown frame, or a frame from another day"}), 400
-        con = anno_db()
-        try:
-            if not known_day(con, day):
-                return jsonify({"error": "no such day"}), 404
-            con.execute(
-                """INSERT INTO cull_days(day, pass, cursor, cursor_path, finished_at) VALUES (?,?,?,?,?)
-                   ON CONFLICT(day) DO UPDATE SET pass=excluded.pass, cursor=excluded.cursor,
-                     cursor_path=excluded.cursor_path,
-                     finished_at=COALESCE(excluded.finished_at, cull_days.finished_at)""",
-                (day, p, cur, cursor_path, now_iso() if body.get("finished") else None))
-            con.commit()
-        finally:
-            con.close()
+        with lock:
+            con = anno_db()
+            try:
+                if not known_day(con, day):
+                    return jsonify({"error": "no such day"}), 404
+                con.execute(
+                    """INSERT INTO cull_days(day, pass, cursor, cursor_path, finished_at) VALUES (?,?,?,?,?)
+                       ON CONFLICT(day) DO UPDATE SET pass=excluded.pass, cursor=excluded.cursor,
+                         cursor_path=excluded.cursor_path,
+                         finished_at=COALESCE(excluded.finished_at, cull_days.finished_at)""",
+                    (day, p, cur, cursor_path, now_iso() if body.get("finished") else None))
+                con.commit()
+            finally:
+                con.close()
         return jsonify({"ok": True})
 
     @bp.route("/api/day/<path:day>/send", methods=["POST"])
@@ -1274,15 +1578,14 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
         """Queue the day's unsent decisions for the next Lightroom sync. Decisions that landed or
         met your own flag (conflict) are not sent again unless you change them on the phone."""
         problem = inbox_problem()
-        if not problem:
-            ingest_receipts()
-        with lock:
+        with inbox_write_lock(), lock:
             con = anno_db()
             try:
                 if not known_day(con, day):
                     return jsonify({"error": "no such day"}), 404
                 if problem:
                     return jsonify({"error": problem + "; nothing was sent"}), 503
+                con.execute("BEGIN IMMEDIATE")
                 queued, rows, _ = send_days(con, [day])
                 con.commit()
             finally:
@@ -1311,13 +1614,11 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
         the inbox file for every day listed."""
         body = request.get_json(silent=True) or {}
         days = body.get("days")
-        if not isinstance(days, list) or not days or len(days) > 1000 or not all(isinstance(d, str) for d in days):
+        if not isinstance(days, list) or not days or len(days) > 1000 or not all(bounded_text(d, MAX_DAY_ID) for d in days):
             return jsonify({"error": "days must be a non-empty list of day ids"}), 400
         days = list(dict.fromkeys(days))
         problem = inbox_problem()
-        if not problem:
-            ingest_receipts()
-        with lock:
+        with inbox_write_lock(), lock:
             con = anno_db()
             try:
                 unknown = [d for d in days if not known_day(con, d)]
@@ -1325,6 +1626,7 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
                     return jsonify({"error": "no such day: " + ", ".join(unknown[:5])}), 404
                 if problem:
                     return jsonify({"error": problem + "; nothing was sent"}), 503
+                con.execute("BEGIN IMMEDIATE")
                 queued, rows, per_day = send_days(con, days)
                 con.commit()
             finally:
@@ -1338,8 +1640,7 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
         """Start a day over on the phone: clear its decisions and its pass and position. Allowed
         until anything from the day reaches Lightroom; rows already queued in the inbox are
         withdrawn. (A sync running at that very moment may still apply what it already read.)"""
-        ingest_receipts()
-        with lock:
+        with inbox_write_lock(), lock:
             con = anno_db()
             try:
                 if not known_day(con, day):
@@ -1353,6 +1654,7 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
                     problem = inbox_problem()
                     if problem:
                         return jsonify({"error": problem + "; nothing was reset"}), 503
+                con.execute("BEGIN IMMEDIATE")
                 withdrawn = withdraw_queued(day, rows)
                 con.execute("DELETE FROM cull_decisions WHERE day=?", (day,))
                 con.execute("DELETE FROM cull_days WHERE day=?", (day,))
@@ -1370,7 +1672,9 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
             w = max(64, min(CROP_MAX, int(request.args.get("w", 1200))))
             h = max(64, min(CROP_MAX, int(request.args.get("h", 1200))))
         except (KeyError, ValueError):
-            return jsonify({"error": "x and y are required"}), 400
+            return jsonify(error="numeric x and y are required, with optional integer w and h"), 400
+        if not math.isfinite(x) or not math.isfinite(y):
+            return jsonify(error="x and y must be finite"), 400
         con = db_ro()
         try:
             r = con.execute("SELECT path FROM images WHERE rowid=?", (rowid,)).fetchone()
@@ -1509,6 +1813,9 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
         alerts: list[dict] = []
         def alert(level, title, detail, fix=""):
             alerts.append({"level": level, "title": title, "detail": detail, "fix": fix})
+        if ingest_timer_status is not None and ingest_timer_status()["active"] is False:
+            alert("bad", "Ingest timer inactive", "New photos will wait until the ingest timer is started.",
+                  "systemctl --user start photo-cull-ingest.timer")
         cutoff = (datetime.now(timezone.utc) - timedelta(minutes=30)).isoformat(timespec="seconds")
         con = db_ro()
         try:
@@ -1776,11 +2083,11 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
         stars, in Lightroom or on the phone. bursts: one photo per stack (the first one listed)."""
         if not ids:
             return []
-        refresh_days()
+        stack_of = refresh_days()["stack_of"] if bursts else {}
         with perf.stage("details"):
-            return _gallery_items(ids, best=best, bursts=bursts)
+            return _gallery_items(ids, best=best, stack_of=stack_of)
 
-    def _gallery_items(ids: list[int], *, best: bool, bursts: bool) -> list[dict]:
+    def _gallery_items(ids: list[int], *, best: bool, stack_of: dict) -> list[dict]:
         con = db_ro()
         try:
             q = ",".join("?" * len(ids))
@@ -1811,8 +2118,8 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
             rejected = pick == -1 or flag == "reject"
             if best and (rejected or not (picked or stars >= 3)):
                 continue
-            stack = cache["stack_of"].get(r["path"])
-            if bursts and stack:
+            stack = stack_of.get(r["path"])
+            if stack:
                 if stack in seen:
                     continue
                 seen.add(stack)
@@ -1890,7 +2197,7 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
         if "status" in body and (not isinstance(body["status"], str) or
                                   body["status"] not in {"todo", "downloaded", "done", "skipped"}):
             return jsonify(error="status must be todo, downloaded, done, or skipped"), 400
-        if "note" in body and (not isinstance(body["note"], str) or len(body["note"]) > 2000):
+        if "note" in body and not bounded_text(body["note"], 2000):
             return jsonify(error="note must be a string up to 2000 characters"), 400
 
         con = anno_db()
@@ -1952,10 +2259,10 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
         if not rows:
             return jsonify({"error": "no such day"}), 404
         best, bursts = gallery_flags()
-        rows.sort(key=lambda r: (r["capture_ts"] or 0, r["rowid"]))
-        if bursts:   # each stack's lead, in time order
-            leads = {s["lead"] for s in day_stacks_of(rows)}
+        if bursts:
+            leads = {s["lead"] for s in opened_day_stacks(day, rows)}
             rows = [r for r in rows if r["rowid"] in leads]
+        rows.sort(key=lambda r: (r["capture_ts"] or 0, r["rowid"]))
         return jsonify({"day": day, "date": day_date(day), "summary": day_summaries().get(f"{LIBRARY_ROOT}/{day}"),
                         "photos": gallery_items([r["rowid"] for r in rows], best=best, bursts=False)})
 
@@ -2037,23 +2344,29 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
                 kind = AS_IS.get(Path(r["path"]).suffix.lower())
                 if kind:
                     try:
+                        Path(r["path"]).stat()
                         return location_free_export(
                             r["path"], r["filename"], kind, size == "original" or how == "attachment")
                     except (OSError, ValueError, subprocess.SubprocessError) as e:
+                        if storage_failure(e):
+                            return decode_failed(pc, rowid, r["path"], e)
                         log.warning("location removal failed for photo %s (%s)", rowid, type(e).__name__)
                         return jsonify(error="location could not be removed"), 415
                 if size == "original":
                     return jsonify(error="location removal is unavailable for this original format"), 415
-            if r and size == "original":   # e.g. a RAW to edit in Lightroom or Darkroom on the phone
-                perf.note(served="original")
-                kind = AS_IS.get(Path(r["path"]).suffix.lower(), "application/octet-stream")
-                return send_file(r["path"], mimetype=kind, as_attachment=True, download_name=r["filename"],
-                                 max_age=3600)
-            # a phone or camera JPEG/HEIC goes as it is, with all its own metadata
-            if r and Path(r["path"]).suffix.lower() in AS_IS:
-                perf.note(served="as-is")
-                return send_file(r["path"], mimetype=AS_IS[Path(r["path"]).suffix.lower()], max_age=3600,
-                                 as_attachment=how == "attachment", download_name=r["filename"])
+            try:
+                if r and size == "original":   # e.g. a RAW to edit in Lightroom or Darkroom on the phone
+                    perf.note(served="original")
+                    kind = AS_IS.get(Path(r["path"]).suffix.lower(), "application/octet-stream")
+                    return send_file(r["path"], mimetype=kind, as_attachment=True, download_name=r["filename"],
+                                     max_age=3600)
+                # a phone or camera JPEG/HEIC goes as it is, with all its own metadata
+                if r and Path(r["path"]).suffix.lower() in AS_IS:
+                    perf.note(served="as-is")
+                    return send_file(r["path"], mimetype=AS_IS[Path(r["path"]).suffix.lower()], max_age=3600,
+                                     as_attachment=how == "attachment", download_name=r["filename"])
+            except OSError as e:
+                return decode_failed(pc, rowid, r["path"], e)
         try:
             made = export_jpeg(rowid, edge, keep_gps=keep_gps, look=request.args.get("look"))
         except Exception as e:
@@ -2193,7 +2506,7 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
         return "", 204
 
     def make_preview(rowid: int, path: str, edge: int, cached: Path):
-        """Make a photo's missing preview JPEG at `edge` px. None on success, else the 415 response."""
+        """Make a photo's missing preview JPEG at `edge` px. None on success, else an error response."""
         try:
             with perf.stage("load"):          # NAS read + embedded preview (or full open)
                 src = pc.load_source(Path(path))

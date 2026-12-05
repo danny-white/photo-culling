@@ -20,7 +20,10 @@ the AI verdicts, stars and burst picks weren't used for culling, and `/m` covers
     --folders /mnt/passport/Pictures/2024 /mnt/passport/Pictures/2025
 ```
 
-Open **http://127.0.0.1:8000**.
+Open **http://127.0.0.1:8000**. The installed service also listens on the PC's Tailscale
+address for the Mac, iPhone, and Pi. It retries startup if Tailscale has yet to assign the
+address. Repeat `--host` for each address to listen on. Add `--trusted-host` for any additional
+name clients use to reach the server.
 
 - Reads the cull DB **read-only** (WAL-safe while a run is in progress).
 - The phone app's decisions go to a **separate** annotations DB (default `<db>.annotations.db`),

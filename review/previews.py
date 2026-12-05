@@ -16,6 +16,7 @@ for each new shoot (ops/watch_ingest.sh). Exits 1 if any file couldn't be read f
 the watcher's log shows it; a file that reads but won't decode is counted, not fatal.
 """
 import argparse
+import contextlib
 import hashlib
 import os
 import sqlite3
@@ -40,8 +41,12 @@ def write_atomic(im, dest: Path, quality: int = 85) -> None:
     server and a backfill (processes) making the same file at once can't clobber each other's
     temporary file, and a reader never sees a half-written one under the final name."""
     tmp = dest.with_name(f"{dest.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
-    im.save(tmp, "JPEG", quality=quality)
-    tmp.replace(dest)
+    try:
+        im.save(tmp, "JPEG", quality=quality)
+        tmp.replace(dest)
+    finally:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
 
 
 def make(path: str, cache_dir: Path = CACHE, edges=tuple(SIZES.values())) -> str:

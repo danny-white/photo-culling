@@ -60,9 +60,8 @@ struct OfflineGapTests {
         await rig.syncNow()
         #expect(rig.store.isSaved(dayID))                                      // the day is whole again
         let fetched = await pictureRequests(server)
-        withKnownIssue("B5: an unreadable manifest makes the sync delete the saved pictures") {
-            #expect(fetched == 0)                                              // they were all on the phone
-        }
+        #expect(rig.store.recoveryWarning != nil)
+        #expect(fetched == 0)                                              // they were all on the phone
     }
 
     // MARK: Saved copies going stale (card B6)
@@ -82,11 +81,9 @@ struct OfflineGapTests {
         body.value = dayBody([1, 2, 3])
         rig.list.answer(.fresh([planDay("2026-10-01", frames: 3, decided: 1)]))
         await rig.syncNow()
-        withKnownIssue("B6: a saved day that grows is not filled in while 1:1 crops are off") {
-            #expect(rig.store.hasImage(.thumb, id: 3))
-            #expect(rig.store.hasImage(.view, id: 3))
-            #expect(rig.store.record(for: dayID)?.photos.contains(3) == true)
-        }
+        #expect(rig.store.hasImage(.thumb, id: 3))
+        #expect(rig.store.hasImage(.view, id: 3))
+        #expect(rig.store.record(for: dayID)?.photos.contains(3) == true)
     }
 
     @Test func aSavedDayThatGrewGetsItsNewPhotosFromTheTopUpWithCropsOn() async throws {
@@ -126,7 +123,8 @@ struct OfflineGapTests {
             client = CullingBayClient(
                 baseURL: testBaseURL,
                 transport: OfflineTransport(base: server.transport(), store: phone, isEnabled: { true }))
-            queue = CullWriteQueue(client: client, store: InMemoryCullWriteStore(), sleep: sleeper.sleep)
+            queue = CullWriteQueue(client: client, store: InMemoryCullWriteStore(), sleep: sleeper.sleep,
+                                   onSaved: { try? phone.recordSavedWrite($0) })
         }
 
         @MainActor
@@ -164,7 +162,7 @@ struct OfflineGapTests {
         #expect(await saved.sleeper.waitFor(CullSessionModel.progressDelay))
         await saved.sleeper.release(CullSessionModel.progressDelay)
         let queue = saved.queue
-        #expect(await eventually { await queue.pending == 0 })                 // every tap reached the PC
+        #expect(await eventually { await queue.queuedWrites.isEmpty })                 // every tap reached the PC
         #expect(saved.server.calls("/m/api/decide").count == 2)
         #expect(saved.server.calls("/progress").count == 1)
         first.close()
@@ -172,12 +170,11 @@ struct OfflineGapTests {
         saved.goOffline()
         let again = saved.open()
         await again.load()
+        #expect(again.isServedOffline)
         #expect(again.phase == .loaded)                                        // right today: the copy opens
-        withKnownIssue("B6: the phone's copy of a day is not updated after a tap is saved") {
-            #expect(again.decisions[100]?.flag == .pick)
-            #expect(again.decisions[101]?.flag == .reject)
-            #expect(again.cursor == 2)
-        }
+        #expect(again.decisions[100]?.flag == .pick)
+        #expect(again.decisions[101]?.flag == .reject)
+        #expect(again.cursor == 2)
     }
 
     @Test func anUndoQueuedOfflineTakesBackADecideThatWasAlreadySent() async throws {
@@ -189,7 +186,7 @@ struct OfflineGapTests {
         await first.load()
         first.keep()                                                           // sent at once
         let queue = saved.queue
-        #expect(await eventually { await queue.pending == 0 })
+        #expect(await eventually { await queue.queuedWrites.isEmpty })
         // The PC has the decision now, and opening the day again saves it into the phone's copy.
         saved.server.setDay(fourStacks(decided: 100))
         let look = saved.open()
@@ -203,9 +200,26 @@ struct OfflineGapTests {
         #expect(await eventually { await queue.pending == 1 })
         let again = saved.open()
         await again.load()
-        withKnownIssue("B6: a queued undo of a decide the PC already has is not laid over the copy") {
-            #expect(again.decisions[100] == nil)
-        }
+        #expect(again.decisions[100] == nil)
+    }
+
+    @Test func aSavedUndoUpdatesTheOfflineCopyBeforeTheQueueDrains() async throws {
+        let saved = try SavedDay(fourStacks())
+        let first = saved.open()
+        await first.load()
+        first.keep()
+        #expect(await eventually { await saved.queue.pending == 0 })
+        let staleRevision = saved.store.dayRevision(dayID)
+        first.undo()
+        #expect(await eventually { await saved.queue.pending == 0 })
+
+        let stale = Data(cullJSON(fourStacks(decided: 100)).utf8)
+        #expect(try !saved.store.writeDay(dayID, stale, atRevision: staleRevision))
+        saved.goOffline()
+        let again = saved.open()
+        await again.load()
+        #expect(again.isServedOffline)
+        #expect(again.decisions[100] == nil)
     }
 
     // MARK: Housekeeping

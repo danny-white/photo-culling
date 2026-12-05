@@ -177,6 +177,23 @@ struct OfflineDownloaderTests {
         #expect(await fixed.requests.count == 1 + (9 - had))
     }
 
+    @Test func aStorageOutageLeavesTheDayIncompleteForRetry() async throws {
+        let store = TempRoot().store()
+        let broken = server { request in
+            request.url?.path == "/m/api/img/3"
+                ? (503, Data(#"{"error":"storage unavailable"}"#.utf8)) : nil
+        }
+        await #expect(throws: CullingBayError.unavailable(message: "storage unavailable")) {
+            try await downloader(broken, store, concurrency: 1).download(listDay, includeCrops: false)
+        }
+        #expect(!store.isSaved(dayID))
+        #expect(!store.hasImage(.view, id: 3))
+
+        try await downloader(server(), store).download(listDay, includeCrops: false)
+        #expect(store.isSaved(dayID))
+        #expect(store.hasImage(.view, id: 3))
+    }
+
     @Test func aLostConnectionStopsTheDayAsATransportError() async throws {
         let store = TempRoot().store()
         let base = server { request in

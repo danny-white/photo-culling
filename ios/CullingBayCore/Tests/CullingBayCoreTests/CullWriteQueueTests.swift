@@ -66,7 +66,8 @@ struct CullWriteQueueTests {
         rig.server.on("POST /m/api/decide") { count in count == 0 ? Reply(status: 500, body: #"{"error":"boom"}"#) : Reply() }
         rig.queue.enqueue(decide("a"))
         #expect(await rig.sleeper.waitFor(.seconds(4)))
-        #expect(rig.queue.isOffline)
+        #expect(!rig.queue.isOffline)
+        #expect(rig.queue.refusal == "boom")
         #expect(rig.queue.pending == 1)
         #expect(rig.queue.lastDrop == nil)
         #expect(rig.server.calls("/m/api/decide").count == 1)
@@ -90,8 +91,9 @@ struct CullWriteQueueTests {
         rig.queue.enqueue(decide("a"))
         #expect(await rig.sleeper.waitFor(.seconds(4)))
         await rig.sleeper.release(.seconds(4))
-        #expect(await rig.sleeper.waitFor(.seconds(4), count: 1))
-        #expect(rig.queue.isOffline && rig.queue.pending == 1)
+        #expect(await rig.sleeper.waitFor(.seconds(4)))
+        #expect(!rig.queue.isOffline && rig.queue.pending == 1)
+        #expect(rig.queue.refusal == "inbox not mounted")
         await rig.sleeper.release(.seconds(4))
         await rig.settle()
         #expect(rig.server.calls("/m/api/decide").count == 3)
@@ -133,6 +135,72 @@ struct CullWriteQueueTests {
         #expect(await rig.sleeper.waitFor(.seconds(4)))
         #expect(rig.queue.isOffline)
         #expect(rig.queue.pending == 2)
+    }
+
+    @Test func aRefusedTapDoesNotHoldUpOtherDays() async {
+        let rig = rig()
+        rig.server.on("POST /m/api/decide") { count in
+            count == 0 ? Reply(status: 503, body: #"{"error":"inbox not mounted"}"#) : Reply()
+        }
+        rig.queue.enqueue(decide("a"))
+        rig.queue.enqueue(.undo(actionID: "a"))
+        rig.queue.enqueue(.decide(actionID: "b", day: "other", label: "Kept B", changes: [
+            CullChange(id: 2, flag: .pick, via: .card),
+        ]))
+        #expect(await rig.sleeper.waitFor(.seconds(4)))
+        #expect(rig.server.calls("/m/api/decide").compactMap { $0.json["action_id"] as? String } == ["a", "b"])
+        #expect(rig.server.calls("/m/api/undo").isEmpty)
+        #expect(rig.queue.queuedWrites == [decide("a"), .undo(actionID: "a")])
+        await rig.sleeper.release(.seconds(4))
+        await rig.settle()
+        #expect(rig.server.calls("/m/api/undo").count == 1)
+        #expect(rig.queue.refusal == nil)
+    }
+
+    @Test func returningToTheForegroundReplaysAnInFlightTap() async {
+        let transport = GatedTransport { request, _ in jsonResponse(#"{"ok":true}"#, for: request) }
+        let queue = CullWriteQueue(
+            client: CullingBayClient(baseURL: testBaseURL, transport: transport),
+            store: InMemoryCullWriteStore())
+        queue.enqueue(decide("old"))
+        await transport.waitForRequests(1)
+        queue.resume(restartInFlight: true)
+        await transport.release(0)
+        await transport.waitForRequests(2)
+        #expect(queue.pending == 1)
+        let requests = await transport.requests
+        #expect(requests[0].httpBody == requests[1].httpBody)
+        #expect(requests[1].timeoutInterval == 10)
+        await transport.release(1)
+        #expect(await eventually { await queue.pending == 0 })
+    }
+
+    @Test func oneLatestPositionPerDaySurvivesWhileOffline() async {
+        let rig = rig()
+        rig.server.on("POST /m/api/decide") { _ in throw CullingBayError.transport("offline") }
+        rig.queue.enqueue(decide("a"))
+        rig.queue.enqueue(progress(1))
+        rig.queue.enqueue(progress(2))
+        rig.queue.enqueue(progress(3))
+        #expect(await rig.sleeper.waitFor(.seconds(4)))
+        #expect(rig.queue.pending == 1)
+        #expect(rig.store.writes == [decide("a"), progress(3)])
+    }
+
+    @Test func stoppingAQueueKeepsTheInFlightTapAndRefusesNewWrites() async {
+        let transport = GatedTransport { request, _ in jsonResponse(#"{"ok":true}"#, for: request) }
+        let store = InMemoryCullWriteStore()
+        let queue = CullWriteQueue(
+            client: CullingBayClient(baseURL: testBaseURL, transport: transport),
+            store: store)
+        queue.enqueue(decide("old"))
+        await transport.waitForRequests(1)
+        queue.stop()
+        queue.enqueue(decide("late"))
+        await transport.release(0)
+        for _ in 0..<50 { await Task.yield() }
+        #expect(store.writes == [decide("old")])
+        #expect(await transport.requests.count == 1)
     }
 
     // MARK: Drop
@@ -181,12 +249,13 @@ struct CullWriteQueueTests {
         #expect(rig.queue.lastDrop?.message == "Not saved: HTTP 403")
     }
 
-    @Test func anAnswerThatCannotBeReadStillCountsAsSaved() async {
+    @Test func anAnswerThatCannotBeReadDoesNotCountAsSaved() async {
         let rig = rig()
         rig.server.on("POST /m/api/decide") { _ in Reply(status: 200, body: "<html>") }
         rig.queue.enqueue(decide("a"))
         await rig.settle()
-        #expect(rig.queue.lastDrop == nil)
+        #expect(rig.queue.lastDrop != nil)
+        #expect(rig.queue.failure?.taps == 1)
         #expect(rig.server.calls("/m/api/decide").count == 1)
     }
 
@@ -267,7 +336,7 @@ struct CullWriteQueueTests {
         #expect(FileCullWriteStore(directory: directory).load().isEmpty)
     }
 
-    @Test func aFileThatCannotBeReadIsAnEmptyQueue() throws {
+    @Test func anUnreadableQueueIsPreservedBeforeSavingNewTaps() throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("cull-queue-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -275,6 +344,29 @@ struct CullWriteQueueTests {
         let store = FileCullWriteStore(directory: directory)
         try Data("not json".utf8).write(to: store.fileURL)
         #expect(store.load().isEmpty)
+        #expect(store.recoveryWarning != nil)
+        store.save([decide("new")])
+        let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+        let backup = try #require(files.first { $0.lastPathComponent.contains(".unreadable-") })
+        #expect(try Data(contentsOf: backup) == Data("not json".utf8))
+        #expect(store.load() == [decide("new")])
+    }
+
+    @Test func aLegacyQueueRecoversEachReadableTap() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cull-queue-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let store = FileCullWriteStore(directory: directory)
+        let valid = try JSONSerialization.jsonObject(with: JSONEncoder().encode(decide("saved")))
+        let data = try JSONSerialization.data(withJSONObject: [valid, ["futureAction": [:]], valid])
+        try data.write(to: store.fileURL)
+
+        #expect(store.load() == [decide("saved"), decide("saved")])
+        #expect(store.recoveryWarning != nil)
+        let recovered = FileCullWriteStore(directory: directory)
+        #expect(recovered.load() == [decide("saved"), decide("saved")])
+        #expect(recovered.recoveryWarning != nil)
     }
 
     @Test func aFileBackedQueueSurvivesARelaunch() async {

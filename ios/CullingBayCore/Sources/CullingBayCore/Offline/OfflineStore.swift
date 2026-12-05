@@ -43,17 +43,32 @@ public enum OfflineImageKind: String, Sendable, Hashable, CaseIterable {
 /// file, never half of a new one.
 public final class OfflineStore: Sendable {
     public let root: URL
+    public let recoveryWarning: String?
 
     private struct State {
         var records: [String: OfflineDayRecord]
+        var dayRevisions: [String: Int] = [:]
+        var protectsUntrackedFiles: Bool
+        var canWriteManifest: Bool
     }
 
     private let state: Mutex<State>
 
     public init(root: URL) {
         self.root = root
-        let records = Self.loadManifest(at: root.appendingPathComponent("manifest.json"))
-        state = Mutex(State(records: Dictionary(uniqueKeysWithValues: records.map { ($0.day, $0) })))
+        let manifest = root.appendingPathComponent("manifest.json")
+        let loaded = Self.loadManifest(at: manifest)
+        let records = Dictionary(loaded.days.map { ($0.day, $0) }, uniquingKeysWith: { first, last in
+            first.savedAt >= last.savedAt ? first : last
+        })
+        let hasBackup = UnreadableFile.hasBackup(of: manifest)
+        let needsRecovery = hasBackup || !loaded.canWrite
+        recoveryWarning = needsRecovery
+            ? "Some offline day records could not be read. The saved files were kept on this phone."
+            : nil
+        state = Mutex(State(
+            records: records, protectsUntrackedFiles: needsRecovery, canWriteManifest: loaded.canWrite))
+        if loaded.archived { try? Self.writeManifest(records, to: manifest) }
     }
 
     // MARK: Names
@@ -104,7 +119,68 @@ public final class OfflineStore: Sendable {
     /// A day's `GET /m/api/day/<day>` body; nil if none was saved.
     public func readDay(_ day: String) -> Data? { try? Data(contentsOf: dayURL(day)) }
 
-    public func writeDay(_ day: String, _ data: Data) throws { try Self.write(data, to: dayURL(day)) }
+    public func writeDay(_ day: String, _ data: Data) throws {
+        try state.withLock { _ in try Self.write(data, to: dayURL(day)) }
+    }
+
+    func dayRevision(_ day: String) -> Int {
+        state.withLock { $0.dayRevisions[day, default: 0] }
+    }
+
+    /// Do not overwrite a local patch with a GET that started before it was confirmed.
+    @discardableResult
+    func writeDay(_ day: String, _ data: Data, atRevision revision: Int, requireSaved: Bool = false) throws -> Bool {
+        try state.withLock { state in
+            guard state.dayRevisions[day, default: 0] == revision,
+                  state.records[day] != nil,
+                  !requireSaved || state.records[day]?.complete == true
+            else { return false }
+            try Self.write(data, to: dayURL(day))
+            return true
+        }
+    }
+
+    public func recordSavedWrite(_ write: CullWrite) throws {
+        guard let day = write.day else { return }
+        try state.withLock { state in
+            state.dayRevisions[day, default: 0] += 1
+            guard state.records[day] != nil, let data = readDay(day),
+                  var body = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  var stacks = body["stacks"] as? [[String: Any]]
+            else { return }
+            switch write {
+            case .progress(_, let pass, let cursor, _, let lead):
+                let stack = lead.flatMap { lead in stacks.first { $0["lead"] as? Int == lead } }
+                body["progress"] = ["pass": pass, "cursor": stack?["id"] as? Int ?? cursor]
+            case .decide(_, _, _, let changes):
+                let decisions = Dictionary(changes.map { ($0.id, $0.decision) }, uniquingKeysWith: { _, last in last })
+                try Self.patchDecisions(decisions.mapValues(Optional.some), in: &stacks)
+                body["stacks"] = stacks
+            case .undo(_, let context):
+                guard let context else { return }
+                let decisions = Dictionary(context.before.map { ($0.id, $0.decision) }, uniquingKeysWith: { _, last in last })
+                try Self.patchDecisions(decisions, in: &stacks)
+                body["stacks"] = stacks
+            }
+            try Self.write(JSONSerialization.data(withJSONObject: body, options: .sortedKeys), to: dayURL(day))
+        }
+    }
+
+    private static func patchDecisions(_ decisions: [Int: Decision?], in stacks: inout [[String: Any]]) throws {
+        let encoder = JSONEncoder()
+        for index in stacks.indices {
+            guard var frames = stacks[index]["frames"] as? [[String: Any]] else { continue }
+            for frameIndex in frames.indices {
+                guard let id = frames[frameIndex]["id"] as? Int, let decision = decisions[id] else { continue }
+                if let decision {
+                    frames[frameIndex]["decision"] = try JSONSerialization.jsonObject(with: encoder.encode(decision))
+                } else {
+                    frames[frameIndex].removeValue(forKey: "decision")
+                }
+            }
+            stacks[index]["frames"] = frames
+        }
+    }
 
     public func readImage(_ kind: OfflineImageKind, id: Int) -> Data? {
         try? Data(contentsOf: imageURL(kind, id: id))
@@ -174,7 +250,7 @@ public final class OfflineStore: Sendable {
             state.records[day] = OfflineDayRecord(
                 day: day, frames: frames, bytes: stays ? state.records[day]?.bytes ?? 0 : 0, complete: stays,
                 savedAt: Date(), photos: photos)
-            try Self.writeManifest(state.records, to: manifestURL)
+            if state.canWriteManifest { try Self.writeManifest(state.records, to: manifestURL) }
         }
     }
 
@@ -191,7 +267,7 @@ public final class OfflineStore: Sendable {
             record.complete = true
             record.savedAt = Date()
             state.records[day] = record
-            try Self.writeManifest(state.records, to: manifestURL)
+            if state.canWriteManifest { try Self.writeManifest(state.records, to: manifestURL) }
             return record
         }
     }
@@ -200,8 +276,9 @@ public final class OfflineStore: Sendable {
     public func remove(_ day: String) {
         state.withLock { state in
             let removed = state.records.removeValue(forKey: day)
+            state.dayRevisions[day, default: 0] += 1
             try? FileManager.default.removeItem(at: dayURL(day))
-            if let removed {
+            if let removed, !state.protectsUntrackedFiles {
                 let stillUsed = Set(state.records.values.flatMap(\.photos))
                 for id in removed.photos where !stillUsed.contains(id) {
                     for kind in OfflineImageKind.allCases {
@@ -209,7 +286,7 @@ public final class OfflineStore: Sendable {
                     }
                 }
             }
-            try? Self.writeManifest(state.records, to: manifestURL)
+            if state.canWriteManifest { try? Self.writeManifest(state.records, to: manifestURL) }
         }
     }
 
@@ -217,6 +294,7 @@ public final class OfflineStore: Sendable {
     /// stopped before its day was recorded.
     public func removeOrphans() {
         state.withLock { state in
+            guard !state.protectsUntrackedFiles else { return }
             let used = Set(state.records.values.flatMap(\.photos))
             let manager = FileManager.default
             for folder in ["img", "af"] {
@@ -239,7 +317,10 @@ public final class OfflineStore: Sendable {
     /// Forgets everything. The folder itself stays.
     public func removeAll() {
         state.withLock { state in
+            for day in state.records.keys { state.dayRevisions[day, default: 0] += 1 }
             state.records = [:]
+            state.canWriteManifest = true
+            state.protectsUntrackedFiles = false
             let manager = FileManager.default
             for url in (try? manager.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? [] {
                 try? manager.removeItem(at: url)
@@ -260,21 +341,38 @@ public final class OfflineStore: Sendable {
     }
 
     private struct Manifest: Codable {
-        let days: [OfflineDayRecord]
+        let schemaVersion: Int?
+        let days: RecoverableItems<OfflineDayRecord>
     }
 
-    private static func loadManifest(at url: URL) -> [OfflineDayRecord] {
-        guard let data = try? Data(contentsOf: url) else { return [] }
+    private static func loadManifest(at url: URL) -> (days: [OfflineDayRecord], archived: Bool, canWrite: Bool) {
+        guard FileManager.default.fileExists(atPath: url.path) else { return ([], false, true) }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .secondsSince1970
-        return (try? decoder.decode(Manifest.self, from: data))?.days ?? []
+        var days: [OfflineDayRecord] = []
+        do {
+            let data = try Data(contentsOf: url)
+            let manifest = try decoder.decode(Manifest.self, from: data)
+            if manifest.schemaVersion == nil || manifest.schemaVersion == 1 {
+                days = manifest.days.items
+                if manifest.days.skipped == 0 { return (days, false, true) }
+            }
+        } catch {
+            // Preserve the original below, even if only some records could be decoded.
+        }
+        do {
+            try UnreadableFile.preserve(url)
+            return (days, true, true)
+        } catch {
+            return (days, false, false)
+        }
     }
 
     private static func writeManifest(_ records: [String: OfflineDayRecord], to url: URL) throws {
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
         encoder.dateEncodingStrategy = .secondsSince1970
-        let data = try encoder.encode(Manifest(days: records.values.sorted { $0.day < $1.day }))
+        let data = try encoder.encode(Manifest(schemaVersion: 1, days: RecoverableItems(records.values.sorted { $0.day < $1.day })))
         try write(data, to: url)
     }
 }

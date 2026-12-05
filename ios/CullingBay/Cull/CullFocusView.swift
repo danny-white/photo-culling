@@ -116,7 +116,7 @@ struct CullFocusView: View {
 
     private var decideRow: some View {
         HStack(spacing: 8) {
-            Button("Reject") { session.rejectFromFocus() }
+            Button(session.focusRejectLabel) { session.rejectFromFocus() }
                 .buttonStyle(CullFooterStyle(isPrimary: false))
             Button("Keep") { session.keepFromFocus() }
                 .buttonStyle(CullFooterStyle(isPrimary: true))

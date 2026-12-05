@@ -51,10 +51,11 @@ class MobileApi(unittest.TestCase):
         (tmp / "inbox").mkdir()          # Send writes cull-decisions.tsv here
         (tmp / "static" / "index.html").write_text("<!doctype html><title>Culling Bay</title>")
         app = Flask(__name__)
-        app.register_blueprint(mobile.make_blueprint(
+        cls.bp = mobile.make_blueprint(
             db_ro=db_ro, anno=anno, pc=pc, cache_dir=tmp, static_dir=tmp / "static", state_dir=tmp / "state",
             inbox=tmp / "inbox", check_mount=False, ingest_log=tmp / "ingest.log",
-            ollama_url="http://127.0.0.1:9"))   # nothing listens there: Ollama "not answering"
+            ollama_url="http://127.0.0.1:9")   # nothing listens there: Ollama "not answering"
+        app.register_blueprint(cls.bp)
         cls.log = tmp / "ingest.log"
         cls.inbox = tmp / "inbox"
         cls.anno_path = tmp / "annotations.db"
@@ -208,23 +209,15 @@ class MobileApi(unittest.TestCase):
             {"id": x, "flag": "pick", "via": "card"}]}, headers=self.H)
         self.assertEqual(r.status_code, 400)
 
-    def test_progress_with_odd_numbers_today(self):
-        """Documents what the route does now, not what it should do (server.md "Input validation", card
-        D3, not chosen): a float, NaN or non-integer is a clean 400, but an integer past SQLite's range
-        is a 500 with an HTML body. If the range check is added, these three become 400s."""
+    def test_progress_rejects_invalid_integer_inputs(self):
         url = f"/m/api/day/{DAY}/progress"
-        for cursor in (float("nan"), 1.5, "7", True):
-            with self.subTest(cursor=cursor):
-                r = self.client.put(url, json={"pass": 1, "cursor": cursor}, headers=self.H)
+        bodies = [{"pass": 1, "cursor": cursor} for cursor in (float("nan"), 1.5, "7", True, 2 ** 70, -2 ** 63 - 1)]
+        bodies.append({"pass": 1, "cursor": 0, "lead": 2 ** 70})
+        for body in bodies:
+            with self.subTest(body=body):
+                r = self.client.put(url, json=body, headers=self.H)
                 self.assertEqual(r.status_code, 400)
                 self.assertIn("error", r.get_json())
-        logger = self.client.application.logger.name
-        for body in ({"pass": 1, "cursor": 2 ** 70}, {"pass": 1, "cursor": 0, "lead": 2 ** 70},
-                     {"pass": 1, "cursor": -2 ** 63 - 1}):
-            with self.subTest(body=body), self.assertLogs(logger, "ERROR"):
-                r = self.client.put(url, json=body, headers=self.H)
-                self.assertEqual(r.status_code, 500)
-                self.assertIsNone(r.get_json(silent=True), "an HTML error page, not the {error} JSON the app expects")
 
     def test_progress(self):
         r = self.client.put(f"/m/api/day/{DAY}/progress", json={"pass": 2, "cursor": 5}, headers=self.H)
@@ -785,7 +778,7 @@ class MobileApi(unittest.TestCase):
         rows = (self.inbox / "cull-decisions.tsv").read_text().splitlines()
         self.assertEqual(rows[0], "#cull-decisions v1")
         self.assertIn("2026-10-01\tDSC05061.ARW\tpick\t4\t", "\n".join(rows))
-        self.assertEqual(len(rows) - 1, sent["file_rows"])
+        self.assertEqual(sum(not row.startswith("#") for row in rows), sent["file_rows"])
         # nothing new: still ok, with zeros
         self.assertEqual(post(f"/m/api/day/{DAY}/send", {}).get_json(), {"ok": True, "queued": 0, "file_rows": 0})
 
@@ -953,6 +946,17 @@ class MobileApi(unittest.TestCase):
             self.assertEqual(post("/m/api/undo", {"action_id": action}).get_json(), {"ok": True, "replay": True})
             self.assertEqual(inbox.read_bytes(), queued)
 
+    def sync_5061(self, outcome):
+        with closing(self.anno()) as con:
+            version = con.execute("SELECT send_version FROM cull_decisions WHERE path LIKE '%/DSC05061.ARW'").fetchone()[0]
+        detail = "pick" if outcome == "applied" else "you rejected it"
+        applied = self.inbox / "applied"
+        applied.mkdir(exist_ok=True)
+        (applied / "20261001-120000-receipt.tsv").write_text(
+            f"#cull-receipt v1\n2026-10-01\tDSC05061.ARW\t{outcome}\t{detail}\t{version}\n")
+        self.bp.ingest_lightroom_reports()
+        self.bp.ingest_lightroom_reports()
+
     def test_contract_cull_undo_refuses_once_in_lightroom(self):
         self.addCleanup(self.wipe)
         frame = self.frames()[0]["DSC05061.ARW"]
@@ -964,11 +968,9 @@ class MobileApi(unittest.TestCase):
                 post("/m/api/decide", {"action_id": action, "day": DAY,
                                       "changes": [{"id": frame["id"], "flag": "pick", "via": "card"}]})
                 post(f"/m/api/day/{DAY}/send", {})
-                applied = self.inbox / "applied"
-                applied.mkdir(exist_ok=True)
-                (applied / "20261001-120000-receipt.tsv").write_text(f"2026-10-01\tDSC05061.ARW\t{outcome}\n")
+                self.sync_5061(outcome)
                 before = self.cull_snapshot()
-                r = post("/m/api/undo", {"action_id": action})   # undo itself reads the new receipt
+                r = post("/m/api/undo", {"action_id": action})
                 self.assertEqual(r.status_code, 409)
                 self.assertEqual(set(r.get_json()), {"error", "applied"})
                 self.assertEqual(r.get_json()["applied"], 1)
@@ -1044,9 +1046,7 @@ class MobileApi(unittest.TestCase):
         post("/m/api/decide", {"action_id": str(uuid.uuid4()), "day": DAY,
                                "changes": [{"id": x, "flag": "pick", "via": "card"}]})
         post(f"/m/api/day/{DAY}/send", {})
-        applied = self.inbox / "applied"                            # what the plug-in leaves after a sync
-        applied.mkdir(exist_ok=True)
-        (applied / "20261001-120000-receipt.tsv").write_text("2026-10-01\tDSC05061.ARW\tapplied\n")
+        self.sync_5061("applied")
         fr, _ = self.frames()
         self.assertEqual(fr["DSC05061.ARW"]["decision"]["state"], "landed")
         r = post(f"/m/api/day/{DAY}/reset", {})
@@ -1287,25 +1287,21 @@ class DecodeAhead(unittest.TestCase):
         self.assertEqual(self.client.get(f"/m/api/crop/{self.many_raws[0]}?x=0.5&y=0.5&w=64&h=64").status_code, 200)
         self.assertEqual(len(self.calls), before + 1)
 
-    def test_crop_with_odd_numbers_today(self):
-        """Documents what the route does now, not what it should do (server.md "Input validation", card
-        D3, not chosen). Infinity is clamped like any too-big number, and a non-numeric size is a 400;
-        NaN as the centre decodes the whole RAW and then fails (500, an HTML page), and so does an id
-        past SQLite's integer range. If validation is added, those two become 400s."""
+    def test_crop_rejects_nonfinite_centres_and_invalid_ids(self):
         self.decode_seconds = 0
         rid = self.raws[0]
         crop = f"/m/api/crop/{rid}?y=0.5&w=200&h=200&x="
-        self.assertEqual(self.client.get(crop + "inf").status_code, 200)
-        self.assertEqual(self.client.get(crop + "-inf").status_code, 200)
-        r = self.client.get(f"/m/api/crop/{rid}?x=0.5&y=0.5&w={2 ** 70}&h={2 ** 70}")      # clamped to the frame
-        self.assertEqual((r.status_code, r.headers["X-Crop-Box"]), (200, "0,0,600,400 of 600x400"))
-        self.assertEqual(self.client.get(f"/m/api/crop/{rid}?x=0.5&y=0.5&w=nan&h=200").status_code, 400)
-        logger = self.client.application.logger.name
-        for url in (crop + "nan", f"/m/api/crop/{2 ** 70}?x=0.5&y=0.5"):
-            with self.subTest(url=url[-30:]), self.assertLogs(logger, "ERROR"):
+        invalid = [crop + x for x in ("inf", "-inf", "nan")]
+        invalid += [f"/m/api/crop/{2 ** 70}?x=0.5&y=0.5",
+                    f"/m/api/crop/{rid}?x=0.5&y=0.5&w=nan&h=200"]
+        for url in invalid:
+            with self.subTest(url=url):
                 r = self.client.get(url)
-                self.assertEqual(r.status_code, 500)
-                self.assertIsNone(r.get_json(silent=True))
+                self.assertEqual(r.status_code, 400)
+                self.assertIn("error", r.get_json())
+        self.assertEqual(self.calls, [])
+        r = self.client.get(f"/m/api/crop/{rid}?x=0.5&y=0.5&w={2 ** 70}&h={2 ** 70}")
+        self.assertEqual((r.status_code, r.headers["X-Crop-Box"]), (200, "0,0,600,400 of 600x400"))
 
     def test_a_cards_picture_starts_its_decode_and_the_crop_uses_it(self):
         rid = self.raws[0]

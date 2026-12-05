@@ -1,7 +1,7 @@
 "use strict";
 const $ = (s, r = document) => r.querySelector(s);
 const api = (p) => fetch(p).then(r => r.json());
-const post = (p, b) => fetch(p, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(b)}).then(r => r.json());
+const post = (p, b) => fetch(p, {method: "POST", headers: {"Content-Type": "application/json", "X-Culling-Bay": "1"}, body: JSON.stringify(b)}).then(r => r.json());
 const esc = (s) => String(s == null ? "" : s).replace(/[&<>"]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
 function toast(m) { const t = $("#toast"); t.textContent = m; t.classList.add("show"); clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove("show"), 1700); }
 
@@ -67,7 +67,7 @@ async function loadMonitor() {
           `<td class="n" style="color:var(--reject)">${f.error || ""}</td><td class="muted">${timeAgo(f.last)}</td></tr>`).join("") +
         "</table></div>" + (d.attention_more ? `<div class="muted" style="margin-top:8px">+${d.attention_more} more folder(s) queued</div>` : "")
         : '<div class="muted">nothing queued — everything the DB knows about is fully processed</div>'}</div>`;
-  const act = async (a, confirmMsg) => { if (confirmMsg && !confirm(confirmMsg)) return; const r = await post("/api/intervene", { action: a }); toast(r.msg || (r.ok ? "ok" : "failed")); setTimeout(loadMonitor, 900); };
+  const act = async (a, confirmMsg) => { if (confirmMsg && !confirm(confirmMsg)) return; const r = await post("/api/intervene", { action: a }); toast(r.msg || r.error || (r.ok ? "ok" : "failed")); setTimeout(loadMonitor, 900); };
   $("#i-pause").onclick = () => act("pause", "Stop all active runs? It's safe — resumes exactly where it left off.");
   $("#i-resume").onclick = () => act("resume");
   $("#i-redrive").onclick = () => act("redrive");

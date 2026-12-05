@@ -1267,14 +1267,17 @@ class FaceCrops(RoutesCase):
         self.jpeg(f"/face/{self.w.ids('sam')[1]}")                                  # another face, another photo: another view
         self.assertEqual(CountingPC.loads, 2)
 
-    def test_a_photo_that_will_not_decode_is_a_415(self):
-        class Broken(CountingPC):
-            def load_source(self, path):
-                raise OSError("Input/output error")
-        c = self.w.client(pc_module=Broken())
-        r = c.get(f"/m/api/face/{self.w.ids('alex')[0]}")
-        self.assertEqual(r.status_code, 415)
-        self.assertIn("error", r.get_json())
+    def test_face_crop_distinguishes_storage_failure_from_a_bad_photo(self):
+        for failure, status in [(OSError("Input/output error"), 503), (pc.LoadError("invalid image"), 415)]:
+            with self.subTest(status=status):
+                class Broken(CountingPC):
+                    def load_source(self, path):
+                        raise failure
+
+                c = self.w.client(pc_module=Broken())
+                response = c.get(f"/m/api/face/{self.w.ids('alex')[0]}")
+                self.assertEqual(response.status_code, status)
+                self.assertIn("error", response.get_json())
 
     def test_the_square_is_the_box_enlarged_and_kept_inside_the_photo(self):
         import mobile

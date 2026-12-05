@@ -113,6 +113,12 @@ function M.parseDecisionLine(line)
     }
 end
 
+-- The version is a comment so older plug-ins skip it without adding it to the caption.
+function M.parseDecisionVersion(line)
+    local folder, fname, token = chomp(line):match('^#version\t([^\t]+)\t([^\t]+)\t([a-f0-9]+)$')
+    if token and #token == 32 then return folder .. '/' .. fname, token end
+end
+
 function M.isDecisionsHeader(line)
     return line ~= nil and chomp(line) == M.DECISIONS_HEADER
 end
@@ -417,8 +423,8 @@ end
 M.decideFlag  = decide
 M.decideStars = decide
 
-function M.receiptLine(folder, fname, outcome, detail)
-    return table.concat({ folder, fname, outcome, detail or '' }, '\t')
+function M.receiptLine(folder, fname, outcome, detail, version)
+    return table.concat({ folder, fname, outcome, detail or '', version }, '\t')
 end
 
 --[[

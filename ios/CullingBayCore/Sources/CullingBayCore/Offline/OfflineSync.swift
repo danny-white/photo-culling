@@ -329,7 +329,13 @@ public final class OfflineSync {
         while !Task.isCancelled {
             refreshPlan()
             await removeUnplanned()
-            guard let next = plan.kept.first(where: { !store.isSaved($0.day.day) && !tried.contains($0.day.day) })
+            let records = Dictionary(store.records.map { ($0.day, $0) }, uniquingKeysWith: { _, latest in latest })
+            guard let next = plan.kept.first(where: { entry in
+                let day = entry.day
+                guard !tried.contains(day.day) else { return false }
+                guard let record = records[day.day], record.complete else { return true }
+                return day.frames != record.frames || !Set(day.thumbs).isSubset(of: record.photos)
+            })
             else { break }
             tried.insert(next.day.day)
             do {

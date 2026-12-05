@@ -97,7 +97,11 @@ public final class CullSendAllModel {
         isSending = true
         defer { isSending = false }
         guard await queue.drain(timeout: CullSessionModel.drainTimeout) else {
-            message = "Still offline: \(queue.pending) taps waiting to save. Send once they are in."
+            if let refusal = queue.refusal, !queue.isOffline {
+                message = "PC refused: " + refusal
+            } else {
+                message = "Still offline: \(queue.pending) taps waiting to save. Send once they are in."
+            }
             return false
         }
         do {

@@ -73,7 +73,7 @@ class SendAndStartOver(BrowserCase):
         self.wait_toast("Queued 32 for Lightroom. On the Mac: Sync AI Cull Data.")
         rows = (self.server.inbox / "cull-decisions.tsv").read_text().splitlines()
         self.assertEqual(rows[0], "#cull-decisions v1")
-        self.assertGreaterEqual(len(rows) - 1, 32)
+        self.assertGreaterEqual(sum(not row.startswith('#') for row in rows), 32)
         self.assertTrue(self.page.is_disabled("[data-act=send]"))
         self.assertEqual(self.text("[data-act=send]"), "Waiting for Lightroom")
 

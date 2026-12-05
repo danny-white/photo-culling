@@ -75,6 +75,7 @@ public final class CullSessionModel {
     /// Why the last `refresh()` failed while the day is on screen; nil otherwise.
     public private(set) var refreshError: String?
     public private(set) var day: CullDay?
+    public private(set) var isServedOffline = false
     public private(set) var screen: Screen = .cards
     /// The burst picker, while `screen` is `.picker` (or `.focus` over it).
     public private(set) var picker: CullPickerModel?
@@ -104,13 +105,12 @@ public final class CullSessionModel {
     @ObservationIgnored private var toastCount = 0
     @ObservationIgnored private var feedbackCount = 0
     @ObservationIgnored private var progressTask: Task<Void, Never>?
-    @ObservationIgnored private var undone: [String: HistoryEntry] = [:]
 
     /// One tap, kept for Undo: the decisions as they were, and where the cursor was.
     private struct HistoryEntry {
         let actionID: String
         let label: String
-        let before: [(id: Int, decision: Decision?)]
+        var before: [UndoContext.FrameDecision]
         let changes: [CullChange]
         let cursor: Int
         let pass: Int
@@ -157,9 +157,10 @@ public final class CullSessionModel {
         let mine = generation
         phase = .loading
         do {
-            let body = try await client.cullDay(dayID)
+            let fetched = try await client.fetchCullDay(dayID)
             guard mine == generation else { return }
-            open(body)
+            isServedOffline = fetched.servedOffline
+            open(fetched.value)
         } catch {
             guard mine == generation else { return }
             if error is CancellationError || Task.isCancelled {
@@ -185,14 +186,20 @@ public final class CullSessionModel {
         generation += 1
         let mine = generation
         let seen = edits
-        guard await queue.drain(timeout: waiting) else {
-            refreshError = "Still offline: \(queue.pending) taps waiting to save. Refresh once they are in."
+        guard await queue.drain(timeout: waiting, day: day?.day ?? dayID) else {
+            let pending = queue.pendingTaps(for: day?.day ?? dayID)
+            if let refusal = queue.refusal, !queue.isOffline {
+                refreshError = "PC refused: " + refusal
+            } else {
+                refreshError = "Still offline: \(pending) taps waiting to save. Refresh once they are in."
+            }
             return
         }
         do {
-            let body = try await client.cullDay(dayID)
+            let fetched = try await client.fetchCullDay(dayID)
             guard mine == generation, seen == edits else { return }
-            reload(body)
+            isServedOffline = fetched.servedOffline
+            reload(fetched.value)
             refreshError = nil
         } catch {
             guard mine == generation else { return }
@@ -233,11 +240,10 @@ public final class CullSessionModel {
         let arranged = arrange(body)
         day = body
         var decisions = arranged.decisions
-        let queuedPosition = layQueued(over: &decisions, day: body.day)
+        history = []
+        let queuedPosition = layQueued(over: &decisions, day: body.day, stacks: arranged.stacks)
         board = CullBoard(stacks: arranged.stacks, decisions: decisions, budget: body.budget.stacks)
         matches = arranged.matches
-        history = []
-        undone = [:]
         picker = nil
         focus = nil
         pass = 2        // one pass now; the server still records pass and position
@@ -269,21 +275,24 @@ public final class CullSessionModel {
     /// loaded, from the PC or from the phone's offline store, doesn't have them, so they are laid
     /// over it in order, an undo taking back its decide, as `apply` and `undo` did at the time.
     /// Returns the newest position still queued for the day.
-    private func layQueued(over decisions: inout [Int: Decision], day: String) -> (cursor: Int, lead: Int?)? {
-        var before: [String: [(Int, Decision?)]] = [:]
+    private func layQueued(
+        over decisions: inout [Int: Decision], day: String, stacks: [Stack]
+    ) -> (cursor: Int, lead: Int?)? {
         var position: (cursor: Int, lead: Int?)?
         for write in queue.queuedWrites {
             switch write {
-            case .decide(let actionID, let writeDay, _, let changes) where writeDay == day || writeDay == dayID:
-                before[actionID] = changes.map { ($0.id, decisions[$0.id]) }
-                for c in changes {
-                    let stars = c.flag == .pick ? c.stars.flatMap { $0 > 0 ? $0 : nil } : nil
-                    decisions[c.id] = Decision(flag: c.flag, stars: stars, note: c.note ?? "", state: .draft, outcome: nil)
-                }
-            case .undo(let actionID):
-                if let taken = before.removeValue(forKey: actionID) {
-                    for (id, decision) in taken { decisions[id] = decision }
-                }
+            case .decide(let actionID, let writeDay, let label, let changes) where writeDay == day || writeDay == dayID:
+                let ids = Set(changes.map(\.id))
+                let cursor = stacks.firstIndex { $0.frames.contains { ids.contains($0.id) } } ?? 0
+                history.append(HistoryEntry(
+                    actionID: actionID, label: label,
+                    before: changes.map { .init(id: $0.id, decision: decisions[$0.id]) },
+                    changes: changes, cursor: cursor, pass: 2))
+                for change in changes { decisions[change.id] = change.decision }
+            case .undo(let actionID, let context):
+                let entry = history.firstIndex { $0.actionID == actionID }.map { history.remove(at: $0) }
+                let restore = entry?.before ?? (context?.day == day || context?.day == dayID ? context?.before : nil)
+                for frame in restore ?? [] { decisions[frame.id] = frame.decision }
             case .progress(let writeDay, _, let cursor, _, let lead) where writeDay == day || writeDay == dayID:
                 position = (cursor, lead)
             default:
@@ -682,12 +691,21 @@ public final class CullSessionModel {
         self.focus = nil
     }
 
-    /// The Keep button of a focus check opened from the card: leaves the check and keeps, as a
-    /// tap on the card's Keep does.
+    public var focusRejectLabel: String {
+        guard let stack = currentStack else { return "Reject" }
+        let count = stack.frames.count
+        return count > 1 ? "Reject all \(count)" : "Reject"
+    }
+
+    /// A burst opens on the inspected frame. Choosing keepers is a separate action.
     public func keepFromFocus() {
-        guard screen == .focus, focus?.returnScreen == .cards else { return }
+        guard screen == .focus, focus?.returnScreen == .cards, let stack = currentStack else { return }
         closeFocus()
-        keep()
+        if stack.frames.count > 1 {
+            openPicker(fromStart: false)
+        } else {
+            keep()
+        }
     }
 
     /// The Reject button of a focus check opened from the card.
@@ -738,7 +756,7 @@ public final class CullSessionModel {
     private func act(_ label: String, _ changes: [CullChange]) {
         history.append(HistoryEntry(
             actionID: newActionID(), label: label,
-            before: changes.map { ($0.id, board.decisions[$0.id]) }, changes: changes,
+            before: changes.map { .init(id: $0.id, decision: board.decisions[$0.id]) }, changes: changes,
             cursor: cursor, pass: pass))
         apply(changes)
         queue.enqueue(.decide(
@@ -748,11 +766,7 @@ public final class CullSessionModel {
 
     private func apply(_ changes: [CullChange]) {
         edits += 1
-        for c in changes {
-            let stars = c.flag == .pick ? c.stars.flatMap { $0 > 0 ? $0 : nil } : nil
-            board.decisions[c.id] = Decision(
-                flag: c.flag, stars: stars, note: c.note ?? "", state: .draft, outcome: nil)
-        }
+        for change in changes { board.decisions[change.id] = change.decision }
     }
 
     /// `advance`: on to the first open stack after this one, or to the review, saving the
@@ -777,9 +791,9 @@ public final class CullSessionModel {
             return
         }
         edits += 1
-        for (id, decision) in entry.before { board.decisions[id] = decision }
-        undone[entry.actionID] = entry
-        queue.enqueue(.undo(actionID: entry.actionID))
+        for frame in entry.before { board.decisions[frame.id] = frame.decision }
+        queue.enqueue(.undo(actionID: entry.actionID, context: UndoContext(
+            day: day?.day ?? dayID, before: entry.before, changes: entry.changes)))
         pass = entry.pass
         showToast("Undone: " + entry.label)
         signal(.undone)
@@ -791,18 +805,49 @@ public final class CullSessionModel {
         warmCards()
     }
 
-    /// A write the server refused. A refused undo means the tap is still in force, so its
-    /// decisions go back (except on a frame decided again since); anything else is reported as
-    /// the web app does.
     private func queueDropped(_ drop: CullWriteQueue.Drop) {
-        if case .undo(let actionID) = drop.write, case .conflict(let message, _) = drop.error,
-           let entry = undone.removeValue(forKey: actionID) {
-            let restored = Dictionary(entry.before.map { ($0.id, $0.decision) }, uniquingKeysWith: { first, _ in first })
-            apply(entry.changes.filter { board.decisions[$0.id] == restored[$0.id] ?? nil })
-            showToast("Not undone: " + (message ?? "HTTP 409"))
-        } else {
-            showToast(drop.message)
+        guard let day, drop.write.day == day.day || drop.write.day == dayID else { return }
+        switch drop.write {
+        case .decide(let actionID, _, _, _):
+            if let index = history.firstIndex(where: { $0.actionID == actionID }) {
+                if index == history.count - 1, toast?.offersUndo == true { dismissToast() }
+                let entry = history.remove(at: index)
+                for frame in entry.before { restore(frame, from: index) }
+                edits += 1
+                if board.stacks.indices.contains(entry.cursor),
+                   !board.status(board.stacks[entry.cursor]).isDone {
+                    cursor = entry.cursor
+                    picker = nil
+                    focus = nil
+                    screen = .cards
+                    saveProgress()
+                    warmCards()
+                }
+            }
+        case .undo(_, let context):
+            guard let context else { return }
+            let laterActions = Set(queue.queuedWrites.compactMap { write -> String? in
+                guard case .decide(let id, _, _, _) = write else { return nil }
+                return id
+            })
+            let index = history.firstIndex { laterActions.contains($0.actionID) } ?? history.count
+            for change in context.changes { restore(.init(id: change.id, decision: change.decision), from: index) }
+            edits += 1
+            showToast("Not undone: " + CullFormat.errorText(drop.error))
+        case .progress:
+            break
         }
+    }
+
+    /// Rebase a later tap's Undo snapshot on the decision that actually survived.
+    private func restore(_ frame: UndoContext.FrameDecision, from index: Int) {
+        for later in history.indices.dropFirst(index) {
+            if let affected = history[later].before.firstIndex(where: { $0.id == frame.id }) {
+                history[later].before[affected] = frame
+                return
+            }
+        }
+        board.decisions[frame.id] = frame.decision
     }
 
     // MARK: Decode-ahead
@@ -857,8 +902,13 @@ public final class CullSessionModel {
         }
         isSending = true
         defer { isSending = false }
-        guard await queue.drain(timeout: Self.drainTimeout) else {
-            showToast("Still offline: \(queue.pending) taps waiting to save. Send once they are in.")
+        guard await queue.drain(timeout: Self.drainTimeout, day: day.day) else {
+            let pending = queue.pendingTaps(for: day.day)
+            if let refusal = queue.refusal, !queue.isOffline {
+                showToast("PC refused: " + refusal)
+            } else {
+                showToast("Still offline: \(pending) taps waiting to save. Send once they are in.")
+            }
             return
         }
         do {

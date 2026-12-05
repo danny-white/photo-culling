@@ -6,6 +6,7 @@ routes reach the plugin as people.tsv and come out as People > name keywords (a 
 trial.db needed). Run from the repo root:
     ./venv/bin/python -m unittest discover -s review/tests -t .
 """
+import contextlib
 import shutil
 import sqlite3
 import subprocess
@@ -56,9 +57,10 @@ class RoundTrip(unittest.TestCase):
             return anno_connection(tmp / "annotations.db")
 
         app = Flask(__name__)
-        app.register_blueprint(mobile.make_blueprint(
+        self.bp = mobile.make_blueprint(
             db_ro=db_ro, anno=anno, pc=pc, cache_dir=tmp, static_dir=tmp, state_dir=tmp / "state",
-            inbox=self.inbox, check_mount=False))
+            inbox=self.inbox, check_mount=False)
+        app.register_blueprint(self.bp)
         self.c = app.test_client()
         self.anno = anno
 
@@ -77,6 +79,10 @@ class RoundTrip(unittest.TestCase):
     def lightroom(self, photos, pick):
         """Run the plugin; photos: {file: (pickStatus, rating, caption)} as they are in Lightroom."""
         return run_lightroom(Path(self.tmp.name), {f"{MAC_DIR}{f}": v for f, v in photos.items()}, pick)
+
+    def poll(self):
+        self.bp.ingest_lightroom_reports()
+        self.bp.ingest_lightroom_reports()
 
     def states(self):
         fr = self.ids()
@@ -111,7 +117,8 @@ class RoundTrip(unittest.TestCase):
         self.assertEqual(lr["DSC05061.ARW"][:2], ["1", "5"])
         self.assertFalse((self.inbox / "cull-decisions.tsv").exists())  # moved to applied/
 
-        st = self.states()                                             # reading the day ingests the receipt
+        self.poll()
+        st = self.states()
         self.assertEqual(st["DSC05036.ARW"], "landed")
         self.assertEqual(st["DSC05039.ARW"], "landed")
         self.assertEqual(st["DSC05061.ARW"], "landed")
@@ -129,7 +136,7 @@ class RoundTrip(unittest.TestCase):
         # Send again: only the missing one goes; landed and conflict rows stay put
         again = self.c.post(f"/m/api/day/{DAY}/send", json={}, headers=H).get_json()
         self.assertEqual(again["queued"], 1)
-        self.assertEqual([l.split("\t")[1] for l in (self.inbox / "cull-decisions.tsv").read_text().splitlines()[1:]],
+        self.assertEqual([l.split("\t")[1] for l in (self.inbox / "cull-decisions.tsv").read_text().splitlines() if not l.startswith("#")],
                          ["DSC05062.ARW"])
         days = {d["day"]: d for d in self.c.get("/m/api/days").get_json()["days"]}
         self.assertEqual((days[DAY]["landed"], days[DAY]["conflicts"]), (4, 1))
@@ -145,6 +152,7 @@ class RoundTrip(unittest.TestCase):
         (self.inbox / "cull-decisions.tsv").unlink()                            # deleted with an earlier file
         (self.inbox / "applied").mkdir()
         (self.inbox / "applied" / "20261010-120000-receipt.tsv").write_text("#cull-receipt v1\n")
+        self.poll()
         self.assertEqual(self.states()["DSC05061.ARW"], "queued")
         self.assertIn("DSC05061.ARW", (self.inbox / "cull-decisions.tsv").read_text())
 
@@ -154,7 +162,7 @@ class RoundTrip(unittest.TestCase):
                                  for file in ("DSC05036.ARW", "DSC05061.ARW")])
         self.c.post(f"/m/api/day/{DAY}/send", json={}, headers=H)
         con = self.anno()
-        con.execute("UPDATE cull_decisions SET sent_at='2026-10-10T11:00:00'")
+        con.execute("UPDATE cull_decisions SET sent_at='2026-10-10T11:00:00', send_version=NULL")
         con.commit(); con.close()
         pending = self.inbox / "cull-decisions.tsv"
         pending.unlink()
@@ -164,12 +172,14 @@ class RoundTrip(unittest.TestCase):
         left = "2026-10-01\tDSC05061.ARW\tcaption_repair_left\tcaption no longer matches the junk text\n"
         header = "#cull-receipt v1\n"
         (applied / "20261010-120000-receipt.tsv").write_text(header + repaired + left)
+        self.poll()
         self.assertEqual(self.states()["DSC05036.ARW"], "queued")
         self.assertEqual(self.states()["DSC05061.ARW"], "queued")
         self.assertFalse(pending.exists())
 
         (applied / "20261010-120001-receipt.tsv").write_text(
             header + repaired + left + "2026-10-01\tDSC05061.ARW\tapplied\tpick\n")
+        self.poll()
         self.assertEqual(self.states()["DSC05036.ARW"], "queued")
         self.assertEqual(self.states()["DSC05061.ARW"], "landed")
         self.assertIn("DSC05036.ARW", pending.read_text())
@@ -217,6 +227,147 @@ class RoundTrip(unittest.TestCase):
         r = app.test_client().post(f"/m/api/day/{DAY}/send", json={}, headers=H)
         self.assertEqual(r.status_code, 503)
         self.assertIn("not mounted", r.get_json()["error"])
+
+
+class ReceiptPolling(unittest.TestCase):
+    def setUp(self):
+        from review.tests.people_world import World
+        self.w = World(days={})
+        self.addCleanup(self.w.close)
+        self.row, self.path = self.w.photo(DAY)
+        self.other_row, self.other_path = self.w.photo(DAY)
+        self.w.commit()
+        self.c = self.w.client()
+        self.inbox = self.w.dir / "inbox"
+        self.applied = self.inbox / "applied"
+        self.applied.mkdir(parents=True)
+        self.pending = self.inbox / "cull-decisions.tsv"
+        self.file = Path(self.path).name
+
+    def poll(self):
+        self.w.bp.ingest_lightroom_reports()
+
+    def decision(self):
+        return self.w.labels("cull_decisions")[0]
+
+    def post(self, path, body):
+        response = self.c.post(f"/m/api/{path}", json=body, headers=H)
+        self.assertEqual(response.status_code, 200, response.get_json())
+        return response.get_json()
+
+    def send(self, stars, note):
+        self.post("decide", {"day": DAY, "action_id": note, "changes": [
+            {"id": self.row, "flag": "pick", "stars": stars, "via": "card", "note": note}]})
+        self.assertEqual(self.post(f"day/{DAY}/send", {})["queued"], 1)
+        return self.decision()["send_version"]
+
+    def write_receipt(self, stamp, token=None):
+        suffix = f"\t{token}" if token else ""
+        return (self.applied / f"{stamp}-receipt.tsv").write_text(
+            f"#cull-receipt v1\n2026-10-01\t{self.file}\tapplied\tpick{suffix}\n")
+
+    def test_resending_same_flag_requires_the_new_version(self):
+        old = self.send(1, "first note")
+        current = self.send(5, "second note")
+        self.assertNotEqual(old, current)
+        self.write_receipt("20261010-120000", old)
+        self.poll()
+        self.poll()
+        self.assertEqual(self.decision()["state"], "queued")
+        self.assertIn("second note", self.pending.read_text())
+        self.write_receipt("20261010-120001", current)
+        self.poll()
+        self.assertEqual(self.decision()["state"], "queued")
+        self.poll()
+        self.assertEqual(self.decision()["state"], "landed")
+
+    @unittest.skipUnless(shutil.which("lua5.1"), "needs lua5.1")
+    def test_versionless_receipt_recovers_on_next_plugin_sync(self):
+        token = self.send(5, "new version")
+        with contextlib.closing(self.w.anno()) as con, con:
+            con.execute("UPDATE cull_decisions SET sent_at='2026-10-10T11:00:00'")
+        self.pending.unlink()  # an older plugin archived the versioned batch without echoing its token
+        self.write_receipt("20261010-120000")
+        self.poll()
+        self.poll()
+        self.assertEqual(self.decision()["state"], "queued")
+        self.assertIn(f"#version\t2026-10-01\t{self.file}\t{token}", self.pending.read_text())
+        catalog = {f"{MAC_DIR}{self.file}": (0, 0, "")}
+        photos = run_lightroom(self.w.dir, catalog, self.pending)
+        self.assertEqual(photos[self.file][:3], ["1", "5", "new version"])
+        self.assertFalse(self.pending.exists())
+        self.poll()
+        self.poll()
+        self.assertEqual(self.decision()["state"], "landed")
+
+    def test_changing_and_malformed_catalogs_and_transient_io(self):
+        from unittest.mock import patch
+        catalog = self.applied / "20261010-120000-catalog.tsv"
+        bad_stamp = self.applied / "20269999-990000-receipt.tsv"
+        bad_encoding = self.applied / "20261011-120000-receipt.tsv"
+        first = f"#cull-catalog v1\n2026-10-01\t{self.file}\t1\t4\tyou\tyou\n"
+        second = f"2026-10-01\t{Path(self.other_path).name}\t-1\t0\tyou\t\n"
+        bad_stamp.write_text("#cull-receipt v1\n")
+        bad_encoding.write_bytes(b"\xff")
+        catalog.write_text(first)
+        self.poll()
+        catalog.write_text(first + second)
+        with self.assertLogs("mobile", "WARNING") as messages:
+            self.poll()
+        self.assertIn(bad_stamp.name, "\n".join(messages.output))
+        self.assertIn(bad_encoding.name, "\n".join(messages.output))
+        self.assertEqual(self.w.labels("lr_state"), [])
+        original = Path.read_bytes
+
+        def read_bytes(path):
+            if path == catalog:
+                raise OSError("temporary SMB failure")
+            return original(path)
+
+        with patch.object(Path, "read_bytes", read_bytes), self.assertLogs("mobile", "WARNING"):
+            self.poll()
+        self.assertEqual(self.w.labels("lr_state"), [])
+        self.poll()
+        self.assertEqual({r["path"] for r in self.w.labels("lr_state")}, {self.path, self.other_path})
+        self.assertEqual({r["name"]: r["rows"] for r in self.w.labels("cull_receipts")},
+                         {catalog.name: 2, bad_stamp.name: -1, bad_encoding.name: -1})
+
+        # A legacy writer can pause for several polls at a row boundary and resume later.
+        catalog.write_text(first)
+        self.poll()
+        self.poll()
+        self.assertEqual(next(r["rows"] for r in self.w.labels("cull_receipts") if r["name"] == catalog.name), 1)
+        catalog.write_text(first + second)
+        self.poll()
+        self.poll()
+        self.assertEqual(next(r["rows"] for r in self.w.labels("cull_receipts") if r["name"] == catalog.name), 2)
+
+    def test_stalled_report_scan_does_not_block_decide_or_day(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+        from unittest.mock import patch
+        entered, release = Event(), Event()
+        iterdir = Path.iterdir
+
+        def stall(path):
+            if path == self.applied:
+                entered.set()
+                release.wait(5)
+            return iterdir(path)
+
+        with patch.object(Path, "iterdir", stall), ThreadPoolExecutor(max_workers=2) as pool:
+            scanning = pool.submit(self.poll)
+            try:
+                self.assertTrue(entered.wait(2))
+                reading = pool.submit(lambda: self.w.app.test_client().get(f"/m/api/day/{DAY}"))
+                self.assertEqual(reading.result(timeout=2).status_code, 200)
+                writing = pool.submit(lambda: self.w.app.test_client().post("/m/api/decide", headers=H, json={
+                    "day": DAY, "action_id": "offline-report-scan", "changes": [
+                        {"id": self.row, "flag": "pick", "via": "card"}]}))
+                self.assertEqual(writing.result(timeout=2).status_code, 200)
+            finally:
+                release.set()
+            scanning.result(timeout=2)
 
 
 @unittest.skipUnless(shutil.which("lua5.1"), "needs lua5.1")

@@ -299,8 +299,8 @@ reads, and the plug-in's receipts move them on (see `decision.state`).
 ### Day
 
 `GET /m/api/day/<day>` → `{day, folder, date?, summary?, budget, stacks: [Stack], progress?}`
-(404 `{error}` for an unknown day). Reading it also reads any new plug-in receipts, so a
-decision's `state` is current.
+(404 `{error}` for an unknown day). The background Lightroom report scan updates decision
+state after a receipt has stabilized.
 
 | Field | Type | Meaning |
 |---|---|---|
@@ -374,10 +374,10 @@ DayMatch:
 ### Writes
 
 Every write needs `X-Culling-Bay: 1` (`403 {error}` without it) and `Content-Type: application/json`.
-An existing body sent without a JSON content type also gets `403 {error}`.
+A body sent without a JSON content type gets `403 {error}`. Requests over 2 MiB get `413`.
 A missing, invalid, null or non-object JSON body gets `400 {error}`. `send` and `reset` accept `{}`.
 Errors are `{error: string}` unless more fields are listed. A `400` means the request itself is wrong: do not retry it.
-Booleans do not count as ints.
+Database ids and cursors are signed 64-bit integers. Booleans do not count as ints.
 
 **`POST /m/api/decide`**: one tap.
 
@@ -387,15 +387,15 @@ Booleans do not count as ints.
 
 | Field | Meaning |
 |---|---|
-| `action_id` | Any unique non-empty string you make up (the web app uses time plus 12 random bytes in hex). Keep it: it is what `undo` takes. |
+| `action_id` | A unique non-empty string of up to 200 characters (the web app uses time plus 12 random bytes in hex). Keep it: it is what `undo` takes. |
 | `day` | Non-empty day id string; every change must be a frame of that day |
-| `label` | String kept with the action; `""` if omitted or null. The web app puts the toast text, e.g. `Kept DSC05050 ★3 · 1 rejected with a note`. Nothing reads it back. |
-| `changes` | Non-empty list of objects |
+| `label` | String of up to 500 characters kept with the action; `""` if omitted or null. The web app puts the toast text, e.g. `Kept DSC05050 ★3 · 1 rejected with a note`. Nothing reads it back. |
+| `changes` | List of 1 to 500 objects |
 | `changes[].id` | A frame `id` (or a `partner_ids` entry). Required, an int. |
 | `changes[].flag` | `pick`, `reject` or `none` (`none` takes a flag back off) |
 | `changes[].via` | `card` (a decision on the card), `burst` (from the burst picker), `rescue` (a photo pulled back from the reject pile) or `sweep` (the web app no longer sends it) |
 | `changes[].stars` | For `pick`, an int from 1 to 5, null or omitted. For `reject` and `none` it is dropped. |
-| `changes[].note` | String; `""` if omitted or null. The web app writes `Burst reject · kept DSC05050, DSC05051` on the rejected frames of a burst it kept frames of. |
+| `changes[].note` | String of up to 500 characters; `""` if omitted or null. The web app writes `Burst reject · kept DSC05050, DSC05051` on the rejected frames of a burst it kept frames of. |
 
 → `{ok: true}`. A change replaces whatever decision the frame had and sets it to `draft`. All changes in one
 call are one action. A pick or reject on a RAW is also written for its `partners` at Send time.
@@ -410,7 +410,8 @@ body still gets 400. To decide again after an undo, use a new `action_id`.
 
 **`POST /m/api/undo`**: `{action_id}` → `{ok: true}`. Puts the rows back exactly as they were before that
 action (a frame that had no decision loses it). `{ok: true, replay: true}` if already undone; `404` for an
-unknown `action_id`. `400` if `action_id` is not a non-empty string. It reads new plug-in receipts first.
+unknown `action_id`. `400` if `action_id` is not a non-empty string. Applied decisions are recognized
+when the background Lightroom report scan processes the receipt.
 Current `queued` rows and their partners
 are withdrawn. Restored `queued` decisions go back into the inbox.
 `409 {error, applied}` if `applied` current decisions from this action are `landed` or `conflict`;
@@ -493,7 +494,7 @@ including RAW. If stripping or verification fails, the route returns `415 {error
 A successful `gps=0` response carries `X-Culling-Bay-Location: removed` and `Cache-Control: no-store`.
 Omitting `gps` or using `gps=1` keeps the usual export metadata.
 
-Unknown ids give `404` JSON `{error}`; a file that won't decode gives `415` JSON `{error}`.
+Unknown ids give `404 {error}`. Unavailable source storage gives `503 {error: "photo storage unavailable"}` so clients can retry. A readable file that cannot be decoded gives `415 {error}`.
 
 ## Import status
 
@@ -522,7 +523,7 @@ the response. A missing or unreadable status file gives `200` with `state: "idle
 
 `GET /m/api/pipeline-health` returns `{status: ok|warn|bad, alerts: [{level, title, detail, fix}], index, model,
 last_ingest, recent, checked_at}`. Every alert is worked out from the pipeline's current state, so it clears
-itself once fixed. The failed-photo alerts and the `index` fields that go with them:
+itself once fixed. An inactive ingest timer generates a bad alert. The failed-photo alerts and the `index` fields that go with them:
 
 | Alert | When | `index` field |
 |---|---|---|

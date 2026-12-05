@@ -75,6 +75,9 @@ struct SettingsView: View {
                 Text(offlineStatus)
                     .font(.footnote)
                     .foregroundStyle(.secondary)
+                if let warning = services.offline.recoveryWarning {
+                    Text(warning).font(.footnote).foregroundStyle(.secondary)
+                }
                 NavigationLink("Choose days") { OfflineDaysView() }
             }
             Toggle("Work offline", isOn: workOffline)
@@ -118,6 +121,7 @@ private struct ServerAddressView: View {
     @Environment(AppServices.self) private var services
     @Environment(\.dismiss) private var dismiss
     @State private var model: ServerSettingsModel
+    @State private var pendingServer: URL?
 
     init(url: URL) {
         _model = State(initialValue: ServerSettingsModel(url: url))
@@ -144,11 +148,28 @@ private struct ServerAddressView: View {
         }
         .navigationTitle("Server address")
         .navigationBarTitleDisplayMode(.inline)
+        .alert("Taps waiting to save", isPresented: Binding(
+            get: { pendingServer != nil },
+            set: { if !$0 { pendingServer = nil } }
+        ), presenting: pendingServer) { url in
+            Button("Switch server") {
+                services.setServer(url)
+                dismiss()
+            }
+            Button("Cancel", role: .cancel) { }
+        } message: { _ in
+            Text("These taps stay on this phone and resume when you switch back to this server.")
+        }
         .toolbar {
             ToolbarItem(placement: .confirmationAction) {
                 Button("Save") {
-                    if let url = model.validURL { services.setServer(url) }
-                    dismiss()
+                    guard let url = model.validURL else { return }
+                    if url != services.serverURL, services.cullQueue.pending > 0 {
+                        pendingServer = url
+                    } else {
+                        services.setServer(url)
+                        dismiss()
+                    }
                 }
                 .disabled(model.validURL == nil)
             }

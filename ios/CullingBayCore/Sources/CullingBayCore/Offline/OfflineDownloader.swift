@@ -54,7 +54,9 @@ public final class OfflineDownloader: Sendable {
     public func download(
         _ day: Day, includeCrops: Bool, topUp: Bool = false, progress: Progress = { _, _ in }
     ) async throws {
-        let body = try await get(URLBuilding.url(base: baseURL, path: "/m/api/day/\(day.day)"))
+        let dayURL = URLBuilding.url(base: baseURL, path: "/m/api/day/\(day.day)")
+        let revision = store.dayRevision(day.day)
+        let body = try await get(dayURL)
         let cull: CullDay
         do {
             cull = try JSONDecoder().decode(CullDay.self, from: body)
@@ -78,9 +80,17 @@ public final class OfflineDownloader: Sendable {
             files.append(File(kind: .thumb, id: id, center: nil))
         }
 
+        try Task.checkCancellation()
         try store.begin(
             day: day.day, frames: day.frames, photos: Array(framesSeen.sorted()) + rowOnly, keepingComplete: topUp)
-        try store.writeDay(day.day, body)
+        if try !store.writeDay(day.day, body, atRevision: revision) {
+            let current = store.dayRevision(day.day)
+            let refreshed = try await get(dayURL)
+            try Task.checkCancellation()
+            guard try store.writeDay(day.day, refreshed, atRevision: current) else {
+                throw CullingBayError.unavailable(message: "This day changed while it was being saved. Try again.")
+            }
+        }
 
         let missing = files.filter { !store.hasImage($0.kind, id: $0.id) }
         let total = files.count
@@ -134,6 +144,8 @@ public final class OfflineDownloader: Sendable {
         }
     }
 
+    private struct ServerError: Decodable { let error: String }
+
     /// GETs `url`. Throws `.http` for any status outside 2xx, `.transport` if there was no answer.
     private func get(_ url: URL) async throws -> Data {
         var request = URLRequest(url: url)
@@ -152,6 +164,10 @@ public final class OfflineDownloader: Sendable {
             throw CullingBayError.transport(error.localizedDescription)
         }
         guard (200..<300).contains(response.statusCode) else {
+            if response.statusCode == 503 {
+                let message = (try? JSONDecoder().decode(ServerError.self, from: data))?.error
+                throw CullingBayError.unavailable(message: message)
+            }
             throw CullingBayError.http(status: response.statusCode, message: nil)
         }
         return data
