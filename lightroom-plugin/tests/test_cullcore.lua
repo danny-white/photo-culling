@@ -260,6 +260,14 @@ do
         C.reachableHost('MyCloudEX2Ultra._smb._tcp.local.'), 'MyCloudEX2Ultra.local')
     eq('mount: nc uses a plain host as it is', C.reachableHost('passport.local'), 'passport.local')
     eq('mount: nc uses an IPv6 address as it is', C.reachableHost('fe80::1234'), 'fe80::1234')
+    local entry = C.mountEntry('/dev/disk3s1 on / (apfs, local)\n//GUEST:@192.168.1.7/Passport on /Volumes/Passport (smbfs, nodev)\n', '/Volumes/Passport')
+    eq('mountEntry: finds SMB mount source', entry and entry.source, '//GUEST:@192.168.1.7/Passport')
+    eq('mountEntry: finds SMB mount fs', entry and entry.fs, 'smbfs')
+    eq('mountEntry: returns nil when unmounted', C.mountEntry('/dev/disk3s1 on / (apfs, local)\n', '/Volumes/Passport'), nil)
+    eq('mountEntry: ignores similarly named volume', C.mountEntry('//GUEST:@192.168.1.7/Passport on /Volumes/Passport-1 (smbfs, nodev)\n', '/Volumes/Passport'), nil)
+    eq('smbSourceHost: strips credentials and returns IP', C.smbSourceHost('//GUEST:@192.168.1.7/Passport'), '192.168.1.7')
+    eq('smbSourceHost: handles Bonjour host', C.smbSourceHost('//guest@SomeHost._smb._tcp.local/Passport'), 'SomeHost._smb._tcp.local')
+    eq('smbSourceHost: rejects non-SMB source', C.smbSourceHost('/dev/disk4s1'), nil)
 end
 
 -- People fallback to a unique twin only when there is no exact row.

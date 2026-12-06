@@ -1,6 +1,6 @@
 --[[
-  AI Cull Sync 2.4.2 for Lightroom Classic.
-  Offers waiting Culling Bay data at launch and from the Library menu.
+  AI Cull Sync 2.4.3 for Lightroom Classic.
+  Syncs waiting Culling Bay data on demand from the Library menu (no launch hook or auto-mount).
   The catalog's hidden fields track the metadata the plug-in writes.
 ]]
 return {
@@ -9,8 +9,6 @@ return {
     LrToolkitIdentifier = 'com.dannywhite.photocull.aicull',
     LrPluginName        = 'AI Cull Sync',
     LrMetadataProvider  = 'AICullMetadata.lua',
-    LrInitPlugin        = 'Startup.lua',     -- checks for waiting data when Lightroom starts
-    LrForceInitPlugin   = true,              -- ...which needs the plugin loaded at launch, not on first use
     LrLibraryMenuItems  = {
         {
             title = 'Sync with Culling Bay…',
@@ -21,5 +19,5 @@ return {
             file  = 'SemanticSearch.lua',
         },
     },
-    VERSION = { major = 2, minor = 4, revision = 2 },
+    VERSION = { major = 2, minor = 4, revision = 3 },
 }

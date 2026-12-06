@@ -1,8 +1,8 @@
-# AI Cull Sync 2.4.2 for Lightroom Classic
+# AI Cull Sync 2.4.3 for Lightroom Classic
 
-Syncs AI captions and keywords, phone culls, and named people from Culling Bay.
-At launch, Lightroom offers the work that applies to the open catalog. **Library →
-Plug-in Extras → Sync with Culling Bay…** runs the same check on demand.
+Syncs AI captions and keywords, phone culls, and named people from Culling Bay on demand via
+**Library → Plug-in Extras → Sync with Culling Bay…** (no startup hook, no background polling,
+and no NAS mounting inside Lightroom).
 The plug-in tracks the metadata it writes in [hidden catalog fields](AICull.lrplugin/AICullMetadata.lua).
 
 | Field | Owner |
@@ -26,19 +26,22 @@ different shoots.
    Add** and select the folder.
 2. To upgrade, quit Lightroom, replace the folder's contents, then reopen it. If Lightroom asks
    to update the catalog for the plug-in's hidden fields, accept the update.
-3. Connect Passport once in Finder with **Go → Connect to Server**. Run **Sync with Culling Bay…**
-   while `/Volumes/Passport/AICullInbox` is available so the plug-in can learn the address.
-   It stores the SMB address without a username or password. Later, it checks that the saved
-   host is reachable before trying to mount Passport.
+3. Mounting Passport is handled outside Lightroom (on the Mac via the home-network
+   `com.danny.mount-passport` LaunchAgent, or manually in Finder via **Go → Connect to Server**).
+   Lightroom starts normally whether Passport is mounted, unmounted, or unreachable. When you run
+   **Sync with Culling Bay…**, the plug-in checks `/sbin/mount` and probes the NAS SMB port with
+   a 2-second timeout before reading `/Volumes/Passport/AICullInbox`, reporting a clear message
+   if Passport isn't connected or the NAS isn't responding.
 
 The PC's [ingest watcher](../ops/watch_ingest.sh) adds AI rows to `pending.tsv` through the
 read-write inbox mount. Culling Bay writes `cull-decisions.tsv` and `people.tsv` there.
 
 ## Sync
 
-- Lightroom checks once at launch. It stays quiet when Passport is unavailable or the open
-  catalog has nothing to apply. It checks again when you choose **Sync with Culling Bay…**,
-  which also reports an unavailable inbox, an empty queue, or skipped files.
+- Sync is strictly manual: choose **Library → Plug-in Extras → Sync with Culling Bay…**. The
+  plug-in does not run at launch, poll in the background, or attempt to mount network shares.
+  When run by hand, it reports an unavailable inbox, an unreachable NAS, an empty queue, or
+  skipped files.
 - The question counts the waiting phone culls, photos with AI data, and photos with People
   changes. **Apply** syncs them together. **Not now** leaves the catalog and inbox files alone.
 - After a complete sync, the plug-in writes the whole catalog's flags and ratings to
@@ -124,13 +127,12 @@ wrote stays.
 
 The rules live in [`CullCore.lua`](AICull.lrplugin/CullCore.lua), which has no Lightroom imports;
 the sync is [`Sync.lua`](AICull.lrplugin/Sync.lua), run by the menu item
-([`SyncAICull.lua`](AICull.lrplugin/SyncAICull.lua)) and the launch offer
-([`Startup.lua`](AICull.lrplugin/Startup.lua)).
+([`SyncAICull.lua`](AICull.lrplugin/SyncAICull.lua)).
 Lightroom runs Lua 5.1, and so do the tests:
 
 ```bash
 lua5.1 lightroom-plugin/tests/test_cullcore.lua   # the rules
-lua5.1 lightroom-plugin/tests/test_sync.lua       # the menu sync and the launch offer, on a fake SDK
+lua5.1 lightroom-plugin/tests/test_sync.lua       # the manual menu sync and NAS/mount checks, on a fake SDK
 ```
 
 [`TESTING.md`](TESTING.md) has the 2.4 scratch-catalog checklist for Lightroom and Passport
@@ -158,5 +160,5 @@ sync command still reads the SMB-mounted TSV files.
 
 - If a photo has no matching row, check that the file name and its parent folder name match
   the inbox data. The plug-in uses the photo's path in the catalog.
-- If Passport is unavailable, reconnect it in Finder and run **Sync with Culling Bay…** to
-  refresh the saved address.
+- If Passport is unavailable or the NAS isn't responding, reconnect Passport on the home network
+  (or in Finder via **Go → Connect to Server**) and run **Sync with Culling Bay…** again.

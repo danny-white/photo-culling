@@ -202,7 +202,7 @@ F.catalog = catalog
 -- the rest of the SDK ----------------------------------------------------------------------
 F.dialog = { answers = {}, messages = {}, confirms = {}, details = {} }
 F.drive = { mounted = true, reachable = false, mountStatus = 1, mounts = '' }
-F.commands, F.sleeps, F.prefs, F.prefWrites = {}, {}, {}, {}
+F.commands, F.sleeps, F.prefs, F.prefWrites, F.existsCalls = {}, {}, {}, {}, {}
 local prefs = setmetatable({}, {
     __index = F.prefs,
     __newindex = function(_, key, value)
@@ -269,7 +269,11 @@ local modules = {
     end }),
     LrFileUtils = {
         exists = function(p)
+            F.existsCalls[#F.existsCalls + 1] = p
             if p == F.drive.inbox and not F.drive.mounted then return false end
+            if F.drive.overrideInbox and p == F.drive.overrideInbox then
+                return F.drive.mounted and 'directory' or false
+            end
             local dir = io.open(p .. '/.', 'r')
             if dir then dir:close(); return 'directory' end
             local file = io.open(p, 'r')

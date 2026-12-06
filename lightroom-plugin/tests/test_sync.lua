@@ -123,7 +123,7 @@ eq('decisions-only run applied', Fp.pickStatus, -1)
 eq('decisions-only run moved its input', exists(inbox .. '/cull-decisions.tsv'), false)
 eq('decisions-only input kept in applied/', exists(inbox .. '/applied/20261010-120003-cull-decisions.tsv'), true)
 
--- run 4: the launch offer (Startup.lua). Two shoots' rows wait; the catalog finds them by folder,
+-- run 4: manual menu sync with Not now vs Apply. Two shoots' rows wait; the catalog finds them
 -- without a selection. "Not now" leaves everything waiting; "Apply" runs the sync on them.
 local O1 = F.photo('/Volumes/Passport/Pictures/2026/2026-10-02/DSC06001.ARW')
 local O2 = F.photo('/Volumes/Passport/Pictures/2026/2026-10-03/DSC06101.ARW')
@@ -138,28 +138,28 @@ local ai = io.open(inbox .. '/pending.tsv', 'wb')
 ai:write('2026-10-02\tDSC06001.ARW\tRed\tTEST-AI\tTEST AI: launch.\n'); ai:close()
 local nConfirms = #F.dialog.confirms
 F.dialog.answers = { 'cancel' }
-dofile('lightroom-plugin/AICull.lrplugin/Startup.lua')
-eq('launch: asked once', #F.dialog.confirms, nConfirms + 1)
-eq('launch: names the culls', F.dialog.confirms[#F.dialog.confirms], 'Culling Bay has 2 phone culls and AI captions and keywords for 1 photo waiting. Apply now?')
-eq('launch: Not now applies nothing', O1.pickStatus .. ' ' .. O2.pickStatus, '0 0')
-eq('launch: Not now leaves the file waiting', exists(inbox .. '/cull-decisions.tsv'), true)
+dofile('lightroom-plugin/AICull.lrplugin/SyncAICull.lua')
+eq('manual offer: asked once', #F.dialog.confirms, nConfirms + 1)
+eq('manual offer: names the culls', F.dialog.confirms[#F.dialog.confirms], 'Culling Bay has 2 phone culls and AI captions and keywords for 1 photo waiting. Apply now?')
+eq('manual offer: Not now applies nothing', O1.pickStatus .. ' ' .. O2.pickStatus, '0 0')
+eq('manual offer: Not now leaves the file waiting', exists(inbox .. '/cull-decisions.tsv'), true)
 F.dialog.answers = { 'ok' }
-dofile('lightroom-plugin/AICull.lrplugin/Startup.lua')
-eq('launch: Apply rejects O1', O1.pickStatus, -1)
-eq('launch: Apply picks O2 with stars', O2.pickStatus .. ' ' .. tostring(O2.rating), '1 3')
-eq('launch: same file name in another shoot untouched', Other.pickStatus, 0)
-eq('launch: unrelated photo untouched', A.pickStatus, 1)
-eq('launch: input moved to applied/', exists(inbox .. '/cull-decisions.tsv'), false)
-eq('launch: the AI file archived', exists(inbox .. '/pending.tsv'), false)
-eq('launch: AI caption applied', O1.caption, 'TEST AI: launch.')
+dofile('lightroom-plugin/AICull.lrplugin/SyncAICull.lua')
+eq('manual offer: Apply rejects O1', O1.pickStatus, -1)
+eq('manual offer: Apply picks O2 with stars', O2.pickStatus .. ' ' .. tostring(O2.rating), '1 3')
+eq('manual offer: same file name in another shoot untouched', Other.pickStatus, 0)
+eq('manual offer: unrelated photo untouched', A.pickStatus, 1)
+eq('manual offer: input moved to applied/', exists(inbox .. '/cull-decisions.tsv'), false)
+eq('manual offer: the AI file archived', exists(inbox .. '/pending.tsv'), false)
+eq('manual offer: AI caption applied', O1.caption, 'TEST AI: launch.')
 local readback = assert(io.open(inbox .. '/applied/20261010-120004-catalog.tsv', 'rb'))
-eq('launch: unrelated shoot included in full catalog read-back',
+eq('manual offer: unrelated shoot included in full catalog read-back',
     readback:read('*a'):find('2025-10-02\tDSC06001.ARW\t0\t0', 1, true) ~= nil, true)
 readback:close()
-local nMsgs = #F.dialog.messages
-dofile('lightroom-plugin/AICull.lrplugin/Startup.lua')
-eq('launch: nothing waiting, nothing asked', #F.dialog.confirms, nConfirms + 2)
-eq('launch: and nothing said', #F.dialog.messages, nMsgs)
+dofile('lightroom-plugin/AICull.lrplugin/SyncAICull.lua')
+eq('manual offer: nothing waiting, nothing asked', #F.dialog.confirms, nConfirms + 2)
+eq('manual offer: reports nothing waiting', F.dialog.messages[#F.dialog.messages],
+    'AI Cull Sync: Nothing is waiting from Culling Bay.')
 
 -- people.tsv ----------------------------------------------------------------------------------------
 F.catalog.folders = nil
@@ -282,7 +282,7 @@ dofile('lightroom-plugin/AICull.lrplugin/SyncAICull.lua')
 eq('people 3: the wanted keyword is put back', names(P3), 'People > Alex; People > Pat; People > Sam')
 eq('people 3: nothing else changed', lastMessage():find('1 photo(s) changed, 1 keyword(s) added and 0 removed.', 1, true) ~= nil, true)
 
--- the launch offer for people: the shoots are found without a selection, and only photos whose names
+-- manual offer for people: the shoots are found without a selection, and only photos whose names
 -- differ from what we set are counted; people.tsv stays, so it must not be offered twice
 local Q1 = F.photo('/Volumes/Passport/Pictures/2026/2026-10-05/IMG_1001.ARW')
 local Q2 = F.photo('/Volumes/Passport/Pictures/2026/2026-10-05/IMG_1002.ARW')
@@ -292,45 +292,47 @@ F.catalog.folders = { F.folder('Pictures', { F.folder('2026', {
 F.catalog.photos = { P1, Q1, Q2, Q3 }
 putPeople({ '2026-10-05\tIMG_1001.ARW\tAlex', '2026-10-05\tIMG_1002.ARW\tSam', '2026-10-06\tIMG_1003.ARW\t',
             '2026-11-01\tNOTHERE.ARW\tAlex' })       -- the last shoot is not in this catalog
-nConfirms, nMsgs = #F.dialog.confirms, #F.dialog.messages
-F.dialog.answers = { 'cancel' }
-dofile('lightroom-plugin/AICull.lrplugin/Startup.lua')
-eq('launch people: asked once', #F.dialog.confirms, nConfirms + 1)
-eq('launch people: counts the two photos that would change',
-    F.dialog.confirms[#F.dialog.confirms], 'Culling Bay has names for 2 photos waiting. Apply now?')
-eq('launch people: Not now applies nothing', names(Q1) .. names(Q2), '')
-eq('launch people: Not now leaves the file', exists(inbox .. '/people.tsv'), true)
-F.dialog.answers = { 'ok' }
-dofile('lightroom-plugin/AICull.lrplugin/Startup.lua')
-eq('launch people: Apply adds Alex', names(Q1), 'People > Alex')
-eq('launch people: Apply adds Sam', names(Q2), 'People > Sam')
-eq('launch people: an empty row never set by us does nothing', names(Q3), '')
-eq('launch people: the file stays in the inbox', exists(inbox .. '/people.tsv'), true)
-eq('launch people: the unrelated photo is untouched', names(P1), 'People > Alex; People > Zed')
 nConfirms = #F.dialog.confirms
-dofile('lightroom-plugin/AICull.lrplugin/Startup.lua')
-eq('launch people: nothing differs now, so nothing is asked', #F.dialog.confirms, nConfirms)
+F.dialog.answers = { 'cancel' }
+dofile('lightroom-plugin/AICull.lrplugin/SyncAICull.lua')
+eq('people offer: asked once', #F.dialog.confirms, nConfirms + 1)
+eq('people offer: counts the two photos that would change',
+    F.dialog.confirms[#F.dialog.confirms], 'Culling Bay has names for 2 photos waiting. Apply now?')
+eq('people offer: Not now applies nothing', names(Q1) .. names(Q2), '')
+eq('people offer: Not now leaves the file', exists(inbox .. '/people.tsv'), true)
+F.dialog.answers = { 'ok' }
+dofile('lightroom-plugin/AICull.lrplugin/SyncAICull.lua')
+eq('people offer: Apply adds Alex', names(Q1), 'People > Alex')
+eq('people offer: Apply adds Sam', names(Q2), 'People > Sam')
+eq('people offer: an empty row never set by us does nothing', names(Q3), '')
+eq('people offer: the file stays in the inbox', exists(inbox .. '/people.tsv'), true)
+eq('people offer: the unrelated photo is untouched', names(P1), 'People > Alex; People > Zed')
+nConfirms = #F.dialog.confirms
+dofile('lightroom-plugin/AICull.lrplugin/SyncAICull.lua')
+eq('people offer: nothing differs now, so nothing is asked', #F.dialog.confirms, nConfirms)
 
 -- a phone cull and a people change at once: one question, one pass
 putPeople({ '2026-10-05\tIMG_1001.ARW\tAlex|Sam', '2026-10-05\tIMG_1002.ARW\tSam', '2026-10-06\tIMG_1003.ARW\t' })
 put('cull-decisions.tsv', '#cull-decisions v1\n2026-10-06\tIMG_1003.ARW\treject\t\t\n')
 F.dialog.answers = { 'ok' }
-dofile('lightroom-plugin/AICull.lrplugin/Startup.lua')
+dofile('lightroom-plugin/AICull.lrplugin/SyncAICull.lua')
 local title = F.dialog.confirms[#F.dialog.confirms]
-eq('launch both: the offer counts each kind', title,
+eq('combined offer: the offer counts each kind', title,
     'Culling Bay has 1 phone cull and names for 1 photo waiting. Apply now?')
-eq('launch both: Q3 rejected', Q3.pickStatus, -1)
-eq('launch both: Q1 gets Sam too', names(Q1), 'People > Alex; People > Sam')
-eq('launch both: the phone file is filed under applied/', exists(inbox .. '/cull-decisions.tsv'), false)
-eq('launch both: the people file is not', exists(inbox .. '/people.tsv'), true)
-eq('launch both: the summary has both',
+eq('combined offer: Q3 rejected', Q3.pickStatus, -1)
+eq('combined offer: Q1 gets Sam too', names(Q1), 'People > Alex; People > Sam')
+eq('combined offer: the phone file is filed under applied/', exists(inbox .. '/cull-decisions.tsv'), false)
+eq('combined offer: the people file is not', exists(inbox .. '/people.tsv'), true)
+eq('combined offer: the summary has both',
     lastMessage():find('1 flag(s) set', 1, true) ~= nil and lastMessage():find('1 photo(s) changed, 1 keyword(s) added', 1, true) ~= nil, true)
 
--- only shoots this catalog doesn't have: silent
+-- only shoots this catalog doesn't have: nothing offered
 putPeople({ '2026-11-01\tNOTHERE.ARW\tAlex' })
 nConfirms = #F.dialog.confirms
-dofile('lightroom-plugin/AICull.lrplugin/Startup.lua')
-eq('launch people: shoots not in the catalog are not offered', #F.dialog.confirms, nConfirms)
+dofile('lightroom-plugin/AICull.lrplugin/SyncAICull.lua')
+eq('people offer: shoots not in the catalog are not offered', #F.dialog.confirms, nConfirms)
+eq('people offer: menu reports nothing waiting for absent shoots', lastMessage(),
+    'AI Cull Sync: Nothing is waiting from Culling Bay.')
 
 -- the menu sync takes the phone file along with people.tsv and files only that one
 putPeople({ '2026-10-05\tIMG_1002.ARW\tSam|Alex' })
@@ -347,9 +349,6 @@ eq('menu: one receipt holds both',
 
 local function runMenu()
     dofile('lightroom-plugin/AICull.lrplugin/SyncAICull.lua')
-end
-local function runLaunch()
-    dofile('lightroom-plugin/AICull.lrplugin/Startup.lua')
 end
 local function contents(name)
     local f = assert(io.open(inbox .. '/' .. name, 'rb'))
@@ -379,8 +378,8 @@ put(Core.PEOPLE_FILE, people)
 nConfirms, writes0 = #F.dialog.confirms, F.writes
 local stamp0 = F.stampN
 F.dialog.answers = { 'cancel' }
-runLaunch()
-eq('all inputs offered in a single launch question', #F.dialog.confirms - nConfirms, 1)
+runMenu()
+eq('all inputs offered in a single question', #F.dialog.confirms - nConfirms, 1)
 eq('all inputs counted', F.dialog.confirms[#F.dialog.confirms],
     'Culling Bay has 1 phone cull, AI captions and keywords for 1 photo, and names for 1 photo waiting. Apply now?')
 eq('Not now makes no writes', F.writes, writes0)
@@ -390,7 +389,7 @@ eq('Not now leaves waiting intact', contents(Core.WAITING_FILE), older .. muchLa
 eq('Not now leaves decisions intact', contents(Core.DECISIONS_FILE), phone)
 eq('Not now leaves People intact', contents(Core.PEOPLE_FILE), people)
 runMenu()
-eq('menu and launch use the same question', F.dialog.confirms[#F.dialog.confirms], F.dialog.confirms[nConfirms + 1])
+eq('re-running menu uses the same question', F.dialog.confirms[#F.dialog.confirms], F.dialog.confirms[nConfirms + 1])
 eq('Apply needs one confirmation', #F.dialog.confirms - nConfirms, 2)
 eq('Apply writes AI caption', L.caption, 'Here.')
 eq('Apply writes phone flag and rating', L.pickStatus .. '/' .. L.rating, '1/4')
@@ -403,14 +402,12 @@ eq('pending is archived as a complete snapshot',
 eq('pending is no longer in the inbox', exists(inbox .. '/' .. Core.AI_FILE), false)
 eq('waiting is written with a rename', F.commands[#F.commands]:find("'/bin/mv' '-f'", 1, true) == 1, true)
 
-nConfirms, nMsgs = #F.dialog.confirms, #F.dialog.messages
-runLaunch()
-eq('unimported AI rows and unchanged People produce no launch question', #F.dialog.confirms, nConfirms)
-eq('unimported AI rows and unchanged People produce no launch message', #F.dialog.messages, nMsgs)
+nConfirms = #F.dialog.confirms
 runMenu()
+eq('unimported AI rows and unchanged People produce no confirmation', #F.dialog.confirms, nConfirms)
 eq('menu reports nothing waiting for this catalog', lastMessage(), 'AI Cull Sync: Nothing is waiting from Culling Bay.')
 F.catalog.photos = { L, Twin, Later }
-runLaunch()
+runMenu()
 eq('later import has one waiting AI photo', F.dialog.confirms[#F.dialog.confirms],
     'Culling Bay has AI captions and keywords for 1 photo waiting. Apply now?')
 eq('waiting row applied after import', Later.caption, 'Latest.')
@@ -434,10 +431,9 @@ put(Core.DECISIONS_FILE, 'here\tHERE.ARW\treject\t\t\n')
 put(Core.AI_FILE, catalogFile)
 put(Core.WAITING_FILE, Core.PEOPLE_HEADER .. '\nhere\tHERE.ARW\tAlex\n')
 put(Core.PEOPLE_FILE, phone)
-nConfirms, nMsgs, writes0 = #F.dialog.confirms, #F.dialog.messages, F.writes
-runLaunch()
-eq('only wrong files stays silent at launch', #F.dialog.confirms .. '/' .. #F.dialog.messages, nConfirms .. '/' .. nMsgs)
+nConfirms, writes0 = #F.dialog.confirms, F.writes
 runMenu()
+eq('only wrong files produces no confirmation', #F.dialog.confirms, nConfirms)
 eq('menu reports all wrong filenames', lastMessage(), 'AI Cull Sync: Nothing is waiting from Culling Bay.\n\n'
     .. 'Skipped inbox files: cull-decisions.tsv, pending.tsv, pending-waiting.tsv, people.tsv.')
 eq('wrong files never write catalog changes', F.writes, writes0)
@@ -531,8 +527,8 @@ do
     put(Core.REPAIR_FILE, repairs)
     local before = F.writes
     F.dialog.answers = { 'cancel' }
-    runLaunch()
-    eq('repair-only launch offer', F.dialog.confirms[#F.dialog.confirms],
+    runMenu()
+    eq('repair-only offer', F.dialog.confirms[#F.dialog.confirms],
         'Culling Bay has repairs for 2 captions from the 29 Nov sync waiting. Apply now?')
     eq('repair Not now writes nothing', F.writes, before)
     eq('repair Not now keeps the input', contents(Core.REPAIR_FILE), repairs)
@@ -588,66 +584,86 @@ do
     F.catalog.photos = { L, Twin, Later, MuchLater }
 end
 
--- Passport learns a clean URL, then mounts it only after a successful port check.
-F.drive.mounts = '//danny:p%40ssword@SomeHost._smb._tcp.local/Passport on /Volumes/Passport (smbfs, nodev)\n'
-local url = 'smb://SomeHost._smb._tcp.local/Passport'
-nConfirms, nMsgs = #F.dialog.confirms, #F.dialog.messages
-runLaunch()
-eq('empty inbox is quiet at launch', #F.dialog.confirms .. '/' .. #F.dialog.messages, nConfirms .. '/' .. nMsgs)
-eq('already connected learns the sanitized URL', F.prefs.passportURL, url)
-eq('only the sanitized URL was stored', #F.prefWrites, 1)
-eq('credentials were never written', F.prefWrites[1].value, url)
-local mountCommand = F.commands[#F.commands]
-eq('mount table temp file is private', mountCommand:match('^umask 077;') ~= nil, true)
-eq('mount table temp file is deleted', exists(assert(mountCommand:match(" > '([^']+)'$"))), false)
-runMenu()
-eq('empty menu check has a message', lastMessage(), 'AI Cull Sync: Nothing is waiting from Culling Bay.')
-
-local disconnected = "AI Cull Sync: Passport isn't connected. Connect it once in Finder "
-    .. '(Go > Connect to Server) and the plug-in will remember it.'
-F.drive.mounted = false
-F.prefs.passportURL = nil
-local commandCount = #F.commands
-nConfirms, nMsgs = #F.dialog.confirms, #F.dialog.messages
-runLaunch()
-eq('disconnected launch without address is silent', #F.dialog.confirms .. '/' .. #F.dialog.messages,
-    nConfirms .. '/' .. nMsgs)
-runMenu()
-eq('no saved address runs no commands', #F.commands, commandCount)
-eq('no saved address tells the user how to connect', lastMessage(), disconnected)
-
-F.prefs.passportURL = url
-runMenu()
-eq('unreachable host only gets the port check', #F.commands - commandCount, 1)
-eq('port check uses a short timeout and the Bonjour service\'s .local name',
-    F.commands[#F.commands]:find("'/usr/bin/nc' '-z' '-G' '2' 'SomeHost.local' '445'", 1, true) == 1, true)
-eq('unreachable host is reported by hand', lastMessage(), disconnected)
-
-F.drive.reachable = true
-commandCount = #F.commands
-runMenu()
-eq('reachable host allows the mount command', #F.commands - commandCount, 2)
-eq('mount command uses the sanitized URL',
-    F.commands[#F.commands]:find([['mount volume "smb://SomeHost._smb._tcp.local/Passport"']], 1, true) ~= nil, true)
-eq('failed mount is reported by hand', lastMessage(), disconnected)
-
-F.drive.mountStatus = 0
-local sleepCount = #F.sleeps
-runMenu()
-eq('successful mount with no inbox stops waiting after ten seconds', #F.sleeps - sleepCount, 20)
-eq('missing inbox after mount is reported by hand', lastMessage(), disconnected)
-F.drive.mountDelay = 1
-F.drive.mountRequested = false
-put(Core.AI_FILE, 'here\tHERE.ARW\t\tAI\tMounted.\n')
-sleepCount = #F.sleeps
-nConfirms = #F.dialog.confirms
-runMenu()
-eq('successful mount waits for the inbox', #F.sleeps - sleepCount, 2)
-eq('mount then asks about waiting data', #F.dialog.confirms - nConfirms, 1)
-eq('the mounted inbox syncs normally', L.caption, 'Mounted.')
-for _, write in ipairs(F.prefWrites) do
-    eq('saved Passport preferences contain no credentials', write.value, url)
+-- Startup hook is removed and the plug-in never mounts Passport or writes mount preferences.
+do
+    local info = assert(loadfile('lightroom-plugin/AICull.lrplugin/Info.lua'))()
+    eq('Info.lua has no LrInitPlugin startup hook', info.LrInitPlugin, nil)
+    eq('Info.lua has no LrForceInitPlugin flag', info.LrForceInitPlugin, nil)
+    eq('Info.lua version bumped to 2.4.3',
+        string.format('%d.%d.%d', info.VERSION.major, info.VERSION.minor, info.VERSION.revision), '2.4.3')
+    eq('Startup.lua is removed', exists('lightroom-plugin/AICull.lrplugin/Startup.lua'), false)
 end
+
+-- Offline, stale-mount, and missing-inbox checks on /Volumes/Passport/AICullInbox without mounting.
+do
+    local realInbox = '/Volumes/Passport/AICullInbox'
+    Sync.INBOX = realInbox
+    F.drive.overrideInbox = realInbox
+
+    local notConnected = "AI Cull Sync: Passport isn't connected. Connect it on the home network "
+        .. '(or in Finder via Go > Connect to Server) and try again.'
+    local nasDown = "AI Cull Sync: Passport is mounted, but the NAS isn't responding. "
+        .. 'Check the NAS connection and try again.'
+    local inboxMissing = "AI Cull Sync: The Culling Bay inbox isn't available at " .. realInbox
+        .. '. Check that Passport is connected and try again.'
+
+    -- 1. Unmounted: /sbin/mount check only; never probes nc or touches /Volumes/Passport VFS.
+    F.drive.mounts = '/dev/disk3s1 on / (apfs, local)\n'
+    F.drive.mounted = false
+    local cmd0, exists0 = #F.commands, #F.existsCalls
+    runMenu()
+    eq('unmounted: only /sbin/mount runs', #F.commands - cmd0, 1)
+    local mountCmd = F.commands[#F.commands]
+    eq('unmounted: mount table temp file is private', mountCmd:match('^umask 077;') ~= nil, true)
+    eq('unmounted: mount table temp file is deleted', exists(assert(mountCmd:match(" > '([^']+)'$"))), false)
+    eq('unmounted: never touches /Volumes/Passport VFS', #F.existsCalls - exists0, 0)
+    eq('unmounted: actionable message shown', lastMessage(), notConnected)
+
+    -- 2. Mounted via SMB, but NAS port 445 unreachable (stale mount): fails fast via nc without touching VFS.
+    F.drive.mounts = '//GUEST:@192.168.1.7/Passport on /Volumes/Passport (smbfs, nodev, nosuid)\n'
+    F.drive.reachable = false
+    cmd0, exists0 = #F.commands, #F.existsCalls
+    runMenu()
+    eq('stale SMB mount: runs /sbin/mount and bounded nc only', #F.commands - cmd0, 2)
+    eq('stale SMB mount: nc probes IP with 2s timeout',
+        F.commands[#F.commands]:find("'/usr/bin/nc' '-z' '-G' '2' '192.168.1.7' '445'", 1, true) == 1, true)
+    eq('stale SMB mount: never touches /Volumes/Passport VFS', #F.existsCalls - exists0, 0)
+    eq('stale SMB mount: actionable message shown', lastMessage(), nasDown)
+
+    -- 3. Mounted via Bonjour SMB service name, NAS unreachable: probes .local name.
+    F.drive.mounts = '//danny:p%40ss@SomeHost._smb._tcp.local/Passport on /Volumes/Passport (smbfs, nodev)\n'
+    F.drive.reachable = false
+    cmd0 = #F.commands
+    runMenu()
+    eq('Bonjour stale mount: probes .local name',
+        F.commands[#F.commands]:find("'/usr/bin/nc' '-z' '-G' '2' 'SomeHost.local' '445'", 1, true) == 1, true)
+    eq('Bonjour stale mount: actionable message shown', lastMessage(), nasDown)
+
+    -- 4. Mounted and NAS reachable, but inbox directory missing.
+    F.drive.reachable = true
+    F.drive.mounted = false
+    cmd0, exists0 = #F.commands, #F.existsCalls
+    runMenu()
+    eq('missing inbox: checks mount, nc, and exists', #F.commands - cmd0, 2)
+    eq('missing inbox: checks inbox existence once reachable', #F.existsCalls - exists0, 1)
+    eq('missing inbox: actionable message shown', lastMessage(), inboxMissing)
+
+    -- 5. Mounted, reachable, and inbox exists (empty): reports nothing waiting.
+    F.drive.mounted = true
+    runMenu()
+    eq('healthy mount with empty inbox reports nothing waiting', lastMessage(),
+        'AI Cull Sync: Nothing is waiting from Culling Bay.')
+
+    Sync.INBOX = inbox
+    F.drive.overrideInbox = nil
+end
+
+-- Invariants: the plug-in never calls osascript to mount, never writes prefs, and never sleeps.
+for _, cmd in ipairs(F.commands) do
+    eq('never invokes osascript: ' .. cmd, cmd:find('osascript', 1, true), nil)
+end
+eq('never writes plugin prefs', #F.prefWrites, 0)
+eq('never sleeps waiting on mounts', #F.sleeps, 0)
 
 for _, message in ipairs(F.dialog.messages) do
     if message:match('^AI Cull Sync error:') then eq('unexpected sync error', message, nil) end

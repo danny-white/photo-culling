@@ -84,17 +84,34 @@ function M.reachableHost(host)
     return instance and (instance .. '.local') or host
 end
 
-function M.parsePassportMount(mounts)
+function M.mountEntry(mounts, mountPoint)
+    if type(mounts) ~= 'string' or type(mountPoint) ~= 'string' then return nil end
     for line in mounts:gmatch('[^\n]+') do
-        local source, fs = line:match('^(.-) on /Volumes/Passport %(([^,)]+)')
-        if fs == 'smbfs' then
-            local authority, share = source:match('^//([^/]+)/([^/]+)$')
-            if authority then
-                authority = authority:gsub('^.*@', '')
-                share = share:gsub('[^%w._~%%%-]', function(c) return string.format('%%%02X', c:byte()) end)
-                local url = 'smb://' .. authority .. '/' .. share
-                if M.passportHost(url) then return url end
-            end
+        local source, target, fs = line:match('^(.-) on (.-) %(([^,)]+)')
+        if target == mountPoint then
+            return { source = source, fs = fs }
+        end
+    end
+end
+
+function M.smbSourceHost(source)
+    if type(source) ~= 'string' then return nil end
+    local authority, share = source:match('^//([^/]+)/([^/]+)$')
+    if not authority then return nil end
+    authority = authority:gsub('^.*@', '')
+    share = share:gsub('[^%w._~%%%-]', function(c) return string.format('%%%02X', c:byte()) end)
+    return M.passportHost('smb://' .. authority .. '/' .. share)
+end
+
+function M.parsePassportMount(mounts)
+    local entry = M.mountEntry(mounts, '/Volumes/Passport')
+    if entry and entry.fs == 'smbfs' then
+        local authority, share = entry.source:match('^//([^/]+)/([^/]+)$')
+        if authority then
+            authority = authority:gsub('^.*@', '')
+            share = share:gsub('[^%w._~%%%-]', function(c) return string.format('%%%02X', c:byte()) end)
+            local url = 'smb://' .. authority .. '/' .. share
+            if M.passportHost(url) then return url end
         end
     end
 end

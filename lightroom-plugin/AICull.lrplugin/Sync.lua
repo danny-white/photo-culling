@@ -1,8 +1,9 @@
 --[[
-  AI Cull Sync 2.4.2 checks the Passport inbox at launch and from the Library menu.
+  AI Cull Sync 2.4.3 checks the Passport inbox on demand from the Library menu.
   One offer covers phone culls, AI captions and keywords, and People keywords.
   CullCore protects hand-set metadata. A complete sync writes a receipt when needed
   and a whole-catalog read-back. AI rows for absent photos stay in pending-waiting.tsv.
+  Mounting Passport is handled outside Lightroom; this plug-in never runs at startup or mounts shares.
 ]]
 
 local LrApplication     = import 'LrApplication'
@@ -12,14 +13,12 @@ local LrTasks           = import 'LrTasks'
 local LrProgressScope   = import 'LrProgressScope'
 local LrFileUtils       = import 'LrFileUtils'
 local LrPathUtils       = import 'LrPathUtils'
-local LrPrefs           = import 'LrPrefs'
 local LrUUID            = import 'LrUUID'
 
 local Core = require 'CullCore'
 
 local M = {}
 M.INBOX               = '/Volumes/Passport/AICullInbox'
-M.LAUNCH_DELAY        = 5    -- seconds after Lightroom starts before the launch offer looks
 local COLLECTION_NAME = 'Burst rejects, similar kept'
 local BATCH_SIZE      = 100  -- photos per write transaction; yield + update progress between batches
                              -- (the SDK disallows yielding while holding write access, so a batch
@@ -56,40 +55,41 @@ local function inboxExists()
     return LrFileUtils.exists(M.INBOX) == 'directory'
 end
 
-local function learnPassport(prefs)
+local function readMountTable()
     local temp = LrPathUtils.child(LrPathUtils.getStandardFilePath('temp'), 'aicull-' .. LrUUID.generateUUID())
     local ok, mounts = LrTasks.pcall(function()
         local command = 'umask 077; ' .. shellCommand('/sbin/mount') .. ' > ' .. shellQuote(temp)
         if LrTasks.execute(command) == 0 then return readContents(temp) end
     end)
     LrFileUtils.delete(temp)
-    if ok and mounts then
-        local url = Core.parsePassportMount(mounts)
-        if url then prefs.passportURL = url end
-    end
+    if ok then return mounts end
+    return nil
 end
 
 local function reachInbox()
-    local prefs = LrPrefs.prefsForPlugin()
-    local url = prefs.passportURL
-    local host = Core.passportHost(url)
-    if url and not host then prefs.passportURL = nil end
-
-    if not inboxExists() then
-        if not host or LrTasks.execute(shellCommand('/usr/bin/nc', '-z', '-G', '2', Core.reachableHost(host), '445')
-            .. ' >/dev/null 2>&1') ~= 0 then return false end
-
-        local script = 'mount volume "' .. url .. '"'
-        local command = shellCommand('/usr/bin/osascript', '-e', 'with timeout of 8 seconds',
-            '-e', script, '-e', 'end timeout') .. ' >/dev/null 2>&1'
-        if LrTasks.execute(command) ~= 0 and not inboxExists() then return false end
-        for _ = 1, 20 do
-            if inboxExists() then break end
-            LrTasks.sleep(0.5)
+    local vol = M.INBOX:match('^(/Volumes/[^/]+)')
+    if vol then
+        local mounts = readMountTable()
+        if mounts then
+            local entry = Core.mountEntry(mounts, vol)
+            if not entry then
+                return false, "Passport isn't connected. Connect it on the home network "
+                    .. '(or in Finder via Go > Connect to Server) and try again.'
+            end
+            if entry.fs == 'smbfs' then
+                local host = Core.reachableHost(Core.smbSourceHost(entry.source))
+                if host and LrTasks.execute(shellCommand('/usr/bin/nc', '-z', '-G', '2', host, '445')
+                    .. ' >/dev/null 2>&1') ~= 0 then
+                    return false, "Passport is mounted, but the NAS isn't responding. "
+                        .. 'Check the NAS connection and try again.'
+                end
+            end
         end
-        if not inboxExists() then return false end
     end
-    LrTasks.pcall(learnPassport, prefs)
+    if not inboxExists() then
+        return false, "The Culling Bay inbox isn't available at " .. M.INBOX
+            .. '. Check that Passport is connected and try again.'
+    end
     return true
 end
 
@@ -631,11 +631,12 @@ local function offerText(phone, ai, people, repairs)
 end
 
 local function check(context, interactive)
-    local ok, reachable = LrTasks.pcall(reachInbox)
+    local ok, reachable, reason = LrTasks.pcall(reachInbox)
     if not ok or not reachable then
         if interactive then
-            LrDialogs.message('AI Cull Sync', "Passport isn't connected. Connect it once in Finder "
-                .. '(Go > Connect to Server) and the plug-in will remember it.')
+            local msg = (ok and reason)
+                or ("Could not check the Culling Bay inbox: " .. tostring(reachable))
+            LrDialogs.message('AI Cull Sync', msg)
         end
         return
     end
@@ -741,12 +742,13 @@ end
 
 local checking = false
 function M.checkAndOffer(context, opts)
+    local interactive = not opts or opts.interactive ~= false
     if checking then
-        if opts.interactive then LrDialogs.message('AI Cull Sync', 'A sync check is already running.') end
+        if interactive then LrDialogs.message('AI Cull Sync', 'A sync check is already running.') end
         return
     end
     checking = true
-    local ok, err = LrTasks.pcall(check, context, opts.interactive)
+    local ok, err = LrTasks.pcall(check, context, interactive)
     checking = false
     if not ok then
         LrDialogs.message('AI Cull Sync error', tostring(err), 'critical')
