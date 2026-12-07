@@ -2282,9 +2282,21 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
                     look: str | None = None) -> tuple[bytes, str] | None:
         """A JPEG with the capture time and optional GPS. edge: longest side, None = full size."""
         con = db_ro()
+        faces: list[tuple[float, float, float, float, float]] = []
         try:
             r = con.execute("SELECT path, filename, capture_ts, gps_lat, gps_lon FROM images WHERE rowid=?",
                             (rowid,)).fetchone()
+            if r and look == "auto" and Path(r["path"]).suffix.lower() in stacks.RAW_EXTENSIONS:
+                try:
+                    faces = [
+                        (float(f["x0"]), float(f["y0"]), float(f["x1"]), float(f["y1"]), float(f["score"]))
+                        for f in con.execute(
+                            "SELECT x0, y0, x1, y1, score FROM faces WHERE path=? AND score >= 0.65",
+                            (r["path"],),
+                        )
+                    ]
+                except sqlite3.OperationalError:
+                    faces = []
         finally:
             con.close()
         if not r:
@@ -2296,7 +2308,7 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
                 with perf.stage("auto_decode"):
                     linear = raw_render.decode_raw_headroom(src)
                 with perf.stage("auto_look"):
-                    im = Image.fromarray(autolook.auto_look(linear))
+                    im = Image.fromarray(autolook.auto_look(linear, faces=faces or None))
                 del linear
         else:
             im = full_decode(r["path"])
@@ -2305,6 +2317,8 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
                 if not apply_auto:
                     im = im.copy()
                 im.thumbnail((edge, edge), Image.LANCZOS)
+                if apply_auto:
+                    im = autolook.output_sharpen(im)
         exif = Image.Exif()
         if r["capture_ts"]:
             stamp = datetime.fromtimestamp(r["capture_ts"]).strftime("%Y:%m:%d %H:%M:%S")

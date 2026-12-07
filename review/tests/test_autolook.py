@@ -74,3 +74,38 @@ class AutoLookTests(unittest.TestCase):
         toned = auto_look(linear_rgb(srgb)).astype(np.int16)
         np.testing.assert_allclose(toned[..., 0] - toned[..., 1],
                                    2 * (toned[..., 1] - toned[..., 2]), atol=2)
+
+    def test_backlit_face_fill_lifts_shadowed_face_only_when_backlit(self):
+        # Backlit portrait: bright 0.94 sky/rim on top/sides, dark 0.16 face in center.
+        backlit = np.full((200, 200, 3), 0.92, dtype=np.float32)
+        backlit[40:180, 30:170] = 0.16
+        face_box = [(0.30, 0.30, 0.70, 0.70, 0.90)]
+        without_face = auto_look(linear_rgb(backlit)) / 255
+        with_face = auto_look(linear_rgb(backlit), faces=face_box) / 255
+        self.assertGreater(with_face[80:120, 80:120].mean(), without_face[80:120, 80:120].mean() + 0.03)
+        # Bright background stays below hard clip.
+        self.assertLess(with_face[:20, :20].mean(), 0.99)
+
+    def test_non_backlit_moody_portrait_is_not_over_brightened_by_face_box(self):
+        # Moody portrait: low-contrast dark frame (max ~0.55) with dark face (0.14).
+        moody = np.full((200, 200, 3), 0.45, dtype=np.float32)
+        moody[40:160, 40:160] = 0.14
+        face_box = [(0.25, 0.25, 0.75, 0.75, 0.92)]
+        without_face = auto_look(linear_rgb(moody))
+        with_face = auto_look(linear_rgb(moody), faces=face_box)
+        np.testing.assert_array_equal(with_face, without_face)
+
+    def test_noise_gated_sharpening_and_shadow_chroma_denoise(self):
+        rng = np.random.default_rng(290)
+        # Clean step edge should gain crisp local contrast; noisy dark patch should smooth chroma noise.
+        clean = np.full((160, 160, 3), 0.42, dtype=np.float32)
+        clean[:, 80:] = 0.52
+        clean_out = auto_look(linear_rgb(clean)).astype(np.float32) / 255
+        self.assertGreater(clean_out[80, 81, 0] - clean_out[80, 78, 0], 0.10)
+
+        noisy_dark = np.clip(0.10 + rng.normal(0.0, 0.045, (160, 160, 3)), 0.0, 1.0).astype(np.float32)
+        from review.autolook import AutoSettings
+        denoised = auto_look(linear_rgb(noisy_dark)).astype(np.float32) / 255
+        raw_chroma = auto_look(linear_rgb(noisy_dark), AutoSettings(shadow_chroma_denoise=0.0)).astype(np.float32) / 255
+        self.assertLess((denoised[..., 0] - denoised[..., 2]).std(),
+                        (raw_chroma[..., 0] - raw_chroma[..., 2]).std())
