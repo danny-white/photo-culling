@@ -16,6 +16,30 @@ struct RootView: View {
         @Bindable var services = services
         let importStatus = services.importStatus
         let canMonitorImport = scenePhase == .active && services.link.isOnline
+        VStack(spacing: 0) {
+            // Reserve a row so the banner cannot cover the tabs' navigation bars.
+            if let banner = importStatus.banner {
+                Label(banner, systemImage: "square.and.arrow.down")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 5)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity)
+                    .background(.thinMaterial)
+            }
+            tabs
+        }
+        .task(id: canMonitorImport ? ObjectIdentifier(importStatus) : nil) {
+            if canMonitorImport { await importStatus.monitor() }
+        }
+        .sheet(isPresented: $services.showsSettings) {
+            SettingsView()
+        }
+    }
+
+    private var tabs: some View {
         TabView(selection: $tab) {
             GalleryTab()
                 .id(services.generation)
@@ -33,24 +57,6 @@ struct RootView: View {
                 .id(services.generation)
                 .tabItem { Label("People", systemImage: "person.2") }
                 .tag(Tab.people)
-        }
-        .safeAreaInset(edge: .top, spacing: 0) {
-            if let banner = importStatus.banner {
-                Label(banner, systemImage: "square.and.arrow.down")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 5)
-                    .frame(maxWidth: .infinity)
-                    .background(.thinMaterial)
-            }
-        }
-        .task(id: canMonitorImport ? ObjectIdentifier(importStatus) : nil) {
-            if canMonitorImport { await importStatus.monitor() }
-        }
-        .sheet(isPresented: $services.showsSettings) {
-            SettingsView()
         }
     }
 }
