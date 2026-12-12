@@ -16,7 +16,7 @@ public struct UndoContext: Codable, Sendable, Hashable {
         let decision: Decision?
     }
 
-    let day: String
+    public let day: String
     let before: [FrameDecision]
     let changes: [CullChange]
 }
