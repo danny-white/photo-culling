@@ -544,8 +544,25 @@ struct CullSessionModelTests {
         #expect(rig.queue.lastDrop?.message == "Not saved: again")
         #expect(rig.queue.failure?.taps == 2)
         #expect(model.decisions[100]?.flag == .pick)                          // a closed session stops listening
-        rig.queue.dismissFailure()
+        rig.queue.discardFailedWrites()
         #expect(rig.queue.failure == nil)
+    }
+
+    @Test func retryRestoresTheRefusedDecisionToTheOpenCardAndHistory() async {
+        let (model, rig) = await open(singles())
+        rig.server.on("POST /m/api/decide") { count in
+            count == 0 ? Reply(status: 400, body: #"{"error":"refused"}"#) : Reply()
+        }
+        model.keep(stars: 3)
+        #expect(await eventually { await rig.queue.canRetryFailedWrites })
+        #expect(model.decisions[100] == nil)
+        rig.queue.retryFailedWrites()
+        #expect(model.decisions[100] == draft(.pick, stars: 3) && model.canUndo)
+        await rig.settle()
+        #expect(rig.queue.failure == nil)
+        #expect(rig.server.calls("/m/api/decide").count == 2)
+        model.undo()
+        #expect(model.decisions[100] == nil)
     }
 
     // MARK: Feedback

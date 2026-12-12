@@ -75,11 +75,23 @@ public final class CullWriteQueue {
     /// The latest write the server refused; nil until one is.
     public private(set) var lastDrop: Drop?
 
-    public private(set) var failure: CullSaveFailure?
+    public var failure: CullSaveFailure? {
+        guard let latest = failedWrites.last else { return legacyFailure }
+        return CullSaveFailure(taps: failedWrites.count + (legacyFailure?.taps ?? 0), reason: latest.reason)
+    }
+
+    public var canRetryFailedWrites: Bool { failedWrites.contains(where: \.canRetry) }
+
+    public var failedWritesThatCannotBeRetried: Int {
+        failedWrites.count { !$0.canRetry } + (legacyFailure?.taps ?? 0)
+    }
+
     public private(set) var refusal: String?
     public let recoveryWarning: String?
 
     private var writes: [CullWrite]
+    private var failedWrites: [CullFailedWrite]
+    private var legacyFailure: CullSaveFailure?
 
     @ObservationIgnored private let onSaved: @MainActor (CullWrite) -> Void
     @ObservationIgnored private var stopped = false
@@ -106,6 +118,7 @@ public final class CullWriteQueue {
 
     private struct DropObserver {
         weak var owner: AnyObject?
+        let onRetry: @MainActor ([CullWrite]) -> Void
         let handler: @MainActor (Drop) -> Void
     }
 
@@ -121,7 +134,8 @@ public final class CullWriteQueue {
         self.sleep = sleep
         self.onSaved = onSaved
         self.writes = Self.coalesced(store.load())
-        self.failure = store.failure
+        self.legacyFailure = store.failure
+        self.failedWrites = store.failedWrites
         self.recoveryWarning = store.recoveryWarning
     }
 
@@ -131,6 +145,14 @@ public final class CullWriteQueue {
     /// Adds a write to the end and tries to send.
     public func enqueue(_ write: CullWrite) {
         guard !stopped else { return }
+        if write.isTap {
+            // A new choice wins, even if its upload has not succeeded yet. Persist that fact
+            // so retrying an older multi-frame tap after a relaunch cannot undo the new choice.
+            let frames = Set(write.frameIDs)
+            for i in failedWrites.indices where !frames.isDisjoint(with: failedWrites[i].write.frameIDs) {
+                failedWrites[i].superseded = true
+            }
+        }
         if case .progress(let day, _, _, _, _) = write {
             writes.removeAll { old in
                 !old.isTap && old.day == day && old != inFlight
@@ -181,8 +203,21 @@ public final class CullWriteQueue {
         for id in Array(waiters.keys) { finishWaiter(id, drained: false) }
     }
 
-    public func dismissFailure() {
-        failure = nil
+    public func retryFailedWrites() {
+        guard !stopped, canRetryFailedWrites else { return }
+        let retry = failedWrites.filter(\.canRetry).flatMap { [$0.write] + ($0.undo.map { [$0] } ?? []) }
+        failedWrites.removeAll(where: \.canRetry)
+        writes.append(contentsOf: retry)
+        persist()
+        observers.removeAll { $0.owner == nil }
+        for observer in observers { observer.onRetry(retry) }
+        resume()
+    }
+
+    public func discardFailedWrites() {
+        guard !stopped else { return }
+        failedWrites.removeAll()
+        legacyFailure = nil
         persist()
     }
 
@@ -216,9 +251,13 @@ public final class CullWriteQueue {
 
     /// Calls `handler` for each write the server refuses, until `owner` goes away or calls
     /// `stopObservingDrops(_:)`. The Cull session uses it to put back an undo the server refused.
-    public func observeDrops(_ owner: AnyObject, _ handler: @escaping @MainActor (Drop) -> Void) {
+    public func observeDrops(
+        _ owner: AnyObject,
+        onRetry: @escaping @MainActor ([CullWrite]) -> Void = { _ in },
+        _ handler: @escaping @MainActor (Drop) -> Void
+    ) {
         observers.removeAll { $0.owner == nil }
-        observers.append(DropObserver(owner: owner, handler: handler))
+        observers.append(DropObserver(owner: owner, onRetry: onRetry, handler: handler))
     }
 
     public func stopObservingDrops(_ owner: AnyObject) {
@@ -228,7 +267,7 @@ public final class CullWriteQueue {
     // MARK: Sending
 
     private enum Outcome {
-        case sent
+        case sent(CullAck)
         case offline
         case refused(CullingBayError)
         case drop(CullingBayError)
@@ -259,18 +298,17 @@ public final class CullWriteQueue {
             }
             isOffline = false
             switch outcome {
-            case .sent:
-                onSaved(write)
-                remove(write)
-            case .drop(let error):
-                report(write, error)
-                if case .decide(let actionID, _, _, _) = write {
-                    writes.removeAll { pending in
-                        if case .undo(let target, _) = pending { return target == actionID }
-                        return false
-                    }
+            case .sent(let ack):
+                switch write {
+                case .undo where ack.replay:
+                    // The server did not change the day. Any completion since that Undo stands.
+                    break
+                default:
+                    onSaved(write)
                 }
                 remove(write)
+            case .drop(let error):
+                recordFailure(write, error)
             case .refused(let error):
                 // A newer position has already superseded this one.
                 if superseded {
@@ -330,7 +368,7 @@ public final class CullWriteQueue {
                 ack = try await client.saveProgress(
                     day: day, pass: pass, cursor: cursor, finished: finished, lead: lead)
             }
-            return ack.ok ? .sent : .drop(.decoding("The PC did not confirm the save."))
+            return ack.ok ? .sent(ack) : .drop(.decoding("The PC did not confirm the save."))
         } catch let error as CullingBayError {
             switch error {
             case .transport: return .offline
@@ -355,7 +393,8 @@ public final class CullWriteQueue {
 
     private func persist() {
         guard !stopped else { return }
-        store.failure = failure
+        store.failure = legacyFailure
+        store.failedWrites = failedWrites
         store.save(writes)
     }
 
@@ -376,17 +415,30 @@ public final class CullWriteQueue {
         waiters.removeValue(forKey: id)?.continuation.resume(returning: drained)
     }
 
-    private func report(_ write: CullWrite, _ error: CullingBayError) {
+    private func recordFailure(_ write: CullWrite, _ error: CullingBayError) {
+        let reason = CullFormat.errorText(error)
+        if write.isTap {
+            let later = writes.drop { $0 != write }.dropFirst()
+            let undo = later.first { pending in
+                if case .decide(let actionID, _, _, _) = write, case .undo(let target, _) = pending {
+                    return target == actionID
+                }
+                return false
+            }
+            let frames = Set(write.frameIDs)
+            let superseded = later.contains { $0 != undo && !frames.isDisjoint(with: $0.frameIDs) }
+            failedWrites.append(CullFailedWrite(write: write, undo: undo, reason: reason, superseded: superseded))
+            if let undo { writes.removeAll { $0 == undo } }
+        } else if failure == nil {
+            legacyFailure = CullSaveFailure(taps: 0, reason: reason)
+        }
+        remove(write)
+
         dropCount += 1
         let drop = Drop(
             id: dropCount, write: write, error: error,
-            message: "Not saved: " + CullFormat.errorText(error))
+            message: "Not saved: " + reason)
         lastDrop = drop
-        if write.isTap {
-            failure = CullSaveFailure(taps: (failure?.taps ?? 0) + 1, reason: CullFormat.errorText(error))
-        } else if failure == nil {
-            failure = CullSaveFailure(taps: 0, reason: CullFormat.errorText(error))
-        }
         observers.removeAll { $0.owner == nil }
         for observer in observers { observer.handler(drop) }
     }

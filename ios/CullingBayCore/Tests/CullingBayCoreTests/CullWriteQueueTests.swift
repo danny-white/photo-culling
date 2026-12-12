@@ -249,6 +249,117 @@ struct CullWriteQueueTests {
         #expect(rig.queue.lastDrop?.message == "Not saved: HTTP 403")
     }
 
+    @Test func failedDecisionAndItsUndoSurviveRelaunchAndServerSwitch() async throws {
+        let rig = rig()
+        let otherRig = self.rig()
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let original = directory.appending(path: "original")
+        let other = directory.appending(path: "other")
+        func open(_ server: URL, client: CullingBayClient? = nil) -> CullWriteQueue {
+            CullWriteQueue(client: client ?? rig.client, store: FileCullWriteStore(directory: server))
+        }
+        rig.server.on("POST /m/api/decide") { count in
+            count == 0 ? Reply(status: 400, body: #"{"error":"refused"}"#) : Reply()
+        }
+        let first = open(original)
+        first.enqueue(decide("failed"))
+        first.enqueue(.undo(actionID: "failed"))
+        #expect(await eventually { await first.canRetryFailedWrites })
+        #expect(first.pending == 0)
+        #expect(rig.server.calls("/m/api/undo").isEmpty)
+        first.stop()
+        first.retryFailedWrites()
+        first.discardFailedWrites()
+
+        let switched = open(other, client: otherRig.client)
+        switched.start()
+        #expect(switched.failure == nil)
+        #expect(otherRig.server.allCalls.isEmpty)
+        #expect(rig.server.calls("/m/api/decide").count == 1)
+
+        let returned = open(original)
+        returned.start()
+        #expect(returned.failure?.reason == "refused" && returned.canRetryFailedWrites)
+        #expect(returned.pending == 0)
+        returned.retryFailedWrites()
+        #expect(await eventually { await returned.pending == 0 })
+        #expect(rig.server.allCalls.map(\.path) == ["/m/api/decide", "/m/api/decide", "/m/api/undo"])
+        #expect(rig.server.allCalls[0].body == rig.server.allCalls[1].body)
+        #expect(rig.server.allCalls[2].json["action_id"] as? String == "failed")
+        #expect(open(original).failure == nil)
+    }
+
+    @Test func aVersionOneQueueRetainsPendingTapsAndItsCountOnlyReport() throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = FileCullWriteStore(directory: directory)
+        let pending = decide("pending")
+        let encoded = String(decoding: try JSONEncoder().encode([pending]), as: UTF8.self)
+        try Data(#"{"schemaVersion":1,"writes":\#(encoded),"failure":{"taps":2,"reason":"old failure"}}"#.utf8)
+            .write(to: store.fileURL)
+        let queue = CullWriteQueue(client: rig().client, store: store)
+        #expect(queue.queuedWrites == [pending])
+        #expect(queue.failure?.taps == 2)
+        #expect(!queue.canRetryFailedWrites)
+        queue.discardFailedWrites()
+        #expect(FileCullWriteStore(directory: directory).load() == [pending])
+    }
+
+    @Test func aNewerChoiceMakesAnOlderFailureUnsafeToRetryAcrossRelaunch() async {
+        let rig = rig()
+        rig.server.on("POST /m/api/decide") { count in
+            count < 2 ? Reply(status: 400, body: #"{"error":"refused"}"#) : Reply()
+        }
+        rig.queue.enqueue(decide("first", frame: 1))
+        rig.queue.enqueue(decide("unrelated", frame: 2))
+        await rig.settle()
+        #expect(rig.queue.canRetryFailedWrites)
+        rig.queue.enqueue(decide("newer", frame: 1))
+        await rig.settle()
+        let relaunched = CullWriteQueue(client: rig.client, store: rig.store)
+        #expect(relaunched.failedWritesThatCannotBeRetried == 1)
+        relaunched.retryFailedWrites()
+        #expect(await eventually { await relaunched.pending == 0 })
+        #expect(rig.server.calls("/m/api/decide").compactMap { $0.json["action_id"] as? String }
+                == ["first", "unrelated", "newer", "unrelated"])
+        #expect(relaunched.failure?.taps == 1)
+        relaunched.discardFailedWrites()
+        #expect(CullWriteQueue(client: rig.client, store: rig.store).failure == nil)
+    }
+
+    @Test func aNewerChoiceQueuedDuringRefusalAlsoSupersedesTheFailedWrite() async {
+        let rig = rig()
+        rig.server.on("POST /m/api/decide") { count in
+            count == 0 ? Reply(status: 400, body: #"{"error":"refused"}"#) : Reply()
+        }
+        rig.queue.enqueue(decide("older"))
+        rig.queue.enqueue(decide("newer"))
+        await rig.settle()
+        #expect(!rig.queue.canRetryFailedWrites)
+        #expect(rig.queue.failedWritesThatCannotBeRetried == 1)
+    }
+
+    @Test func aStandaloneFailedUndoCanBeRetriedButReplayDoesNotChangeTheLocalCopy() async {
+        let rig = rig()
+        rig.server.on("POST /m/api/undo") { count in
+            count == 0 ? Reply(status: 409, body: #"{"error":"refused"}"#)
+                : Reply(body: #"{"ok":true,"replay":true}"#)
+        }
+        var saved: [CullWrite] = []
+        let queue = CullWriteQueue(client: rig.client, store: rig.store, onSaved: { saved.append($0) })
+        let undo = CullWrite.undo(actionID: "saved", context: UndoContext(
+            day: day, before: [.init(id: 1, decision: nil)], changes: [CullChange(id: 1, flag: .pick, via: .card)]))
+        queue.enqueue(undo)
+        #expect(await eventually { await queue.canRetryFailedWrites })
+        queue.retryFailedWrites()
+        #expect(await eventually { await queue.pending == 0 })
+        #expect(rig.server.calls("/m/api/undo").count == 2)
+        #expect(queue.failure == nil)
+        #expect(saved.isEmpty)
+    }
+
     @Test func anAnswerThatCannotBeReadDoesNotCountAsSaved() async {
         let rig = rig()
         rig.server.on("POST /m/api/decide") { _ in Reply(status: 200, body: "<html>") }

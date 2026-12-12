@@ -148,7 +148,7 @@ private struct ServerAddressView: View {
         }
         .navigationTitle("Server address")
         .navigationBarTitleDisplayMode(.inline)
-        .alert("Taps waiting to save", isPresented: Binding(
+        .alert("Taps still on this phone", isPresented: Binding(
             get: { pendingServer != nil },
             set: { if !$0 { pendingServer = nil } }
         ), presenting: pendingServer) { url in
@@ -158,13 +158,14 @@ private struct ServerAddressView: View {
             }
             Button("Cancel", role: .cancel) { }
         } message: { _ in
-            Text("These taps stay on this phone and resume when you switch back to this server.")
+            Text("Waiting taps resume when you switch back. Any refused taps stay with this server for you to review.")
         }
         .toolbar {
             ToolbarItem(placement: .confirmationAction) {
                 Button("Save") {
                     guard let url = model.validURL else { return }
-                    if url != services.serverURL, services.cullQueue.pending > 0 {
+                    if url != services.serverURL,
+                       services.cullQueue.pending > 0 || (services.cullQueue.failure?.taps ?? 0) > 0 {
                         pendingServer = url
                     } else {
                         services.setServer(url)

@@ -51,7 +51,9 @@ public protocol CullWriteStore: AnyObject {
     func load() -> [CullWrite]
     func save(_ writes: [CullWrite])
     var recoveryWarning: String? { get }
+    /// An older build retained only a count and its last error. These taps have no payload.
     var failure: CullSaveFailure? { get set }
+    var failedWrites: [CullFailedWrite] { get set }
 }
 
 extension CullWriteStore {
@@ -63,12 +65,24 @@ public struct CullSaveFailure: Codable, Sendable, Equatable {
     public let reason: String
 }
 
+/// A refused tap and any queued Undo of that same tap. Retrying the two together preserves
+/// what the user ultimately chose, including after an ambiguous response to the first write.
+public struct CullFailedWrite: Codable, Sendable, Equatable {
+    let write: CullWrite
+    let undo: CullWrite?
+    let reason: String
+    var superseded: Bool
+
+    var canRetry: Bool { !superseded && !write.frameIDs.isEmpty }
+}
+
 /// A store in memory, for tests and previews. Sharing one between two queues stands in for a
 /// relaunch.
 @MainActor
 public final class InMemoryCullWriteStore: CullWriteStore {
     public private(set) var writes: [CullWrite]
     public var failure: CullSaveFailure?
+    public var failedWrites: [CullFailedWrite] = []
 
     public init(writes: [CullWrite] = []) {
         self.writes = writes
@@ -85,12 +99,14 @@ public final class FileCullWriteStore: CullWriteStore {
     public let fileURL: URL
     public private(set) var recoveryWarning: String?
     public var failure: CullSaveFailure?
+    public var failedWrites: [CullFailedWrite] = []
     private var canReplace = true
 
     private struct Snapshot: Codable {
         let schemaVersion: Int
         let writes: RecoverableItems<CullWrite>
         let failure: CullSaveFailure?
+        let failedWrites: RecoverableItems<CullFailedWrite>?
     }
 
     public init(directory: URL, fileName: String = "cull-write-queue.json") {
@@ -100,16 +116,23 @@ public final class FileCullWriteStore: CullWriteStore {
     public func load() -> [CullWrite] {
         let decoder = JSONDecoder()
         var items = RecoverableItems<CullWrite>([])
+        failure = nil
+        failedWrites = []
         if FileManager.default.fileExists(atPath: fileURL.path) {
             do {
                 let data = try Data(contentsOf: fileURL)
-                if let snapshot = try? decoder.decode(Snapshot.self, from: data), snapshot.schemaVersion == 1 {
+                let skippedFailures: Int
+                if let snapshot = try? decoder.decode(Snapshot.self, from: data),
+                   (1...2).contains(snapshot.schemaVersion) {
                     items = snapshot.writes
                     failure = snapshot.failure
+                    failedWrites = snapshot.failedWrites?.items ?? []
+                    skippedFailures = snapshot.failedWrites?.skipped ?? 0
                 } else {
                     items = try decoder.decode(RecoverableItems<CullWrite>.self, from: data)
+                    skippedFailures = 0
                 }
-                if items.skipped > 0 {
+                if items.skipped > 0 || skippedFailures > 0 {
                     archive()
                     save(items.items)
                 }
@@ -138,7 +161,8 @@ public final class FileCullWriteStore: CullWriteStore {
         encoder.outputFormatting = .sortedKeys
         guard canReplace,
               let data = try? encoder.encode(Snapshot(
-                schemaVersion: 1, writes: RecoverableItems(writes), failure: failure))
+                schemaVersion: 2, writes: RecoverableItems(writes), failure: failure,
+                failedWrites: RecoverableItems(failedWrites)))
         else { return }
         try? FileManager.default.createDirectory(
             at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)

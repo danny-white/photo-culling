@@ -139,7 +139,9 @@ public final class CullSessionModel {
         self.workingOffline = workingOffline
         self.warmer = warmer
         self.newActionID = newActionID
-        queue.observeDrops(self) { [weak self] drop in self?.queueDropped(drop) }
+        queue.observeDrops(self, onRetry: { [weak self] writes in self?.queueRetried(writes) }) {
+            [weak self] drop in self?.queueDropped(drop)
+        }
     }
 
     /// Call when the day's screen goes away. A position save still waiting goes out anyway.
@@ -241,7 +243,7 @@ public final class CullSessionModel {
         day = body
         var decisions = arranged.decisions
         history = []
-        let queuedPosition = layQueued(over: &decisions, day: body.day, stacks: arranged.stacks)
+        let queuedPosition = layQueued(queue.queuedWrites, over: &decisions, day: body.day, stacks: arranged.stacks)
         board = CullBoard(stacks: arranged.stacks, decisions: decisions, budget: body.budget.stacks)
         matches = arranged.matches
         picker = nil
@@ -276,10 +278,10 @@ public final class CullSessionModel {
     /// over it in order, an undo taking back its decide, as `apply` and `undo` did at the time.
     /// Returns the newest position still queued for the day.
     private func layQueued(
-        over decisions: inout [Int: Decision], day: String, stacks: [Stack]
+        _ writes: [CullWrite], over decisions: inout [Int: Decision], day: String, stacks: [Stack]
     ) -> (cursor: Int, lead: Int?)? {
         var position: (cursor: Int, lead: Int?)?
-        for write in queue.queuedWrites {
+        for write in writes {
             switch write {
             case .decide(let actionID, let writeDay, let label, let changes) where writeDay == day || writeDay == dayID:
                 let ids = Set(changes.map(\.id))
@@ -805,6 +807,20 @@ public final class CullSessionModel {
         screen = .cards
         saveProgress()
         warmCards()
+    }
+
+    private func queueRetried(_ writes: [CullWrite]) {
+        guard let day else { return }
+        var decisions = board.decisions
+        _ = layQueued(writes, over: &decisions, day: day.day, stacks: board.stacks)
+        guard decisions != board.decisions else { return }
+        board.decisions = decisions
+        edits += 1
+        if screen == .summary, let i = board.firstOpen(from: cursor) {
+            cursor = i
+            screen = .cards
+            warmCards()
+        }
     }
 
     private func queueDropped(_ drop: CullWriteQueue.Drop) {

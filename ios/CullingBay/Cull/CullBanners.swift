@@ -8,6 +8,7 @@ import UIKit
 struct CullOfflineBanner: View {
     @Environment(AppServices.self) private var services
     let queue: CullWriteQueue
+    @State private var confirmsDiscard = false
 
     var body: some View {
         VStack(spacing: 3) {
@@ -20,17 +21,7 @@ struct CullOfflineBanner: View {
                 if queue.pending > 0 { status("\(queue.pending) waiting to save") }
             }
             if let failure = queue.failure {
-                HStack {
-                    Text(failure.taps == 0 ? "Position not saved" :
-                        failure.taps == 1 ? "1 tap not saved" : "\(failure.taps) taps not saved")
-                        .fontWeight(.semibold)
-                    Spacer()
-                    Button("Dismiss") { queue.dismissFailure() }
-                        .frame(minHeight: 44)
-                }
-                Text("PC refused: \(failure.reason)")
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.bottom, 6)
+                failureBanner(failure)
             }
             if let warning = queue.recoveryWarning { status(warning) }
             if let warning = services.offline.recoveryWarning { status(warning) }
@@ -38,6 +29,38 @@ struct CullOfflineBanner: View {
         .font(.caption.weight(.medium))
         .foregroundStyle(Color.yellow)
         .padding(.horizontal, 12)
+        .confirmationDialog("Discard these failed taps?", isPresented: $confirmsDiscard, titleVisibility: .visible) {
+            Button("Discard failed taps", role: .destructive) { queue.discardFailedWrites() }
+        }
+    }
+
+    private func failureBanner(_ failure: CullSaveFailure) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(failure.taps == 0 ? "Position not saved" :
+                 failure.taps == 1 ? "1 tap not saved" : "\(failure.taps) taps not saved")
+                .fontWeight(.semibold)
+                .accessibilityIdentifier("cull.failedTaps")
+            Text("PC refused: \(failure.reason)")
+            if queue.failedWritesThatCannotBeRetried > 0 {
+                Text("Some of these taps cannot be retried safely and can be discarded.")
+            }
+            HStack(spacing: 16) {
+                if queue.canRetryFailedWrites {
+                    Button("Retry") { queue.retryFailedWrites() }
+                        .accessibilityIdentifier("cull.retryFailedTaps")
+                        .frame(minHeight: 44)
+                }
+                if failure.taps > 0 {
+                    Button("Discard", role: .destructive) { confirmsDiscard = true }
+                        .accessibilityIdentifier("cull.discardFailedTaps")
+                        .frame(minHeight: 44)
+                } else {
+                    Button("Dismiss") { queue.discardFailedWrites() }
+                        .frame(minHeight: 44)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func status(_ text: String) -> some View {
