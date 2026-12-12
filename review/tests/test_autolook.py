@@ -1,4 +1,5 @@
 import unittest
+from hashlib import sha256
 
 import numpy as np
 from PIL import Image
@@ -16,7 +17,34 @@ def gray_frame(values):
     return linear_rgb(np.repeat(gray[..., None], 3, axis=-1))
 
 
+def autolook_frames():
+    rng = np.random.default_rng(302)
+    yield "random", rng.integers(0, 65536, (267, 319, 3), dtype=np.uint16), None
+
+    ramp = np.r_[np.linspace(0.004, 0.18, 288), np.linspace(0.65, 0.98, 45)]
+    light = ramp[None, :] * np.linspace(0.86, 1.0, 301)[:, None]
+    backlit = linear_rgb(light[..., None] * [1.03, 1.0, 0.97])
+    yield "backlit", backlit, [(0.25, 0.25, 0.6, 0.7, 0.94)]
+
+    # Width exercises the two-pass sharpening and noise triggers chroma denoising.
+    noisy = np.clip(0.10 + rng.normal(0, 0.045, (151, 4001, 3)), 0.0, 1.0)
+    yield "noisy_dark", linear_rgb(noisy), None
+    yield "tiny", rng.integers(0, 65536, (9, 13, 3), dtype=np.uint16)[:, ::-1], None
+
+
 class AutoLookTests(unittest.TestCase):
+    def test_matches_pre_refactor_output_bytes(self):
+        # Captured before splitting auto_look, using sha256(auto_look(...).tobytes()).
+        expected = {
+            "random": "5ef1e181acd394a3a73894841143f5627e08f57ef616472f1660e92b90531cc8",
+            "backlit": "ab078a6c3f09e64df40453faf2243132dd90f83afa46b083c00589538b7ed866",
+            "noisy_dark": "8c76e2ccf0ce5a655f49ab6ff24a197133014b36246f3dd74117255805012fe9",
+            "tiny": "df3634cd7f9770ae91f4ae615f2f93f7d58a8320c069c1ee1bbe2e149f86361e",
+        }
+        for name, rgb, faces in autolook_frames():
+            with self.subTest(frame=name):
+                self.assertEqual(sha256(auto_look(rgb, faces=faces).tobytes()).hexdigest(), expected[name])
+
     def test_low_key_frame_stays_dark(self):
         values = np.r_[np.linspace(0.008, 0.14, 250), np.linspace(0.26, 0.48, 6)]
         toned = auto_look(gray_frame(values))

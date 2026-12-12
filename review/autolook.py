@@ -30,6 +30,34 @@ class AutoSettings:
 ColorCoefficients = tuple[tuple[float, float], ...]
 FaceBox = Sequence[float]
 
+
+@dataclass(frozen=True)
+class AutoPlan:
+    """Scene-dependent inputs to the full-resolution Auto render."""
+
+    curve: np.ndarray
+    flat: float
+    shadow_str: float
+    hi_str: float
+    clarity_str: float
+    shd_clarity_str: float
+    shd_tex_str: float
+    sharpen_str: float
+    do_local: bool
+    do_med_tex: bool
+    do_sharpen: bool
+    do_chroma_dn: bool
+    dn_scale: float
+    sharp_passes: int
+    sharp_thresh: float
+    sharp_l_floor: float
+    pad: int
+    mean_a_s: np.ndarray | None
+    mean_b_s: np.ndarray | None
+    mean_a_m: np.ndarray | None
+    mean_b_m: np.ndarray | None
+
+
 # Red and blue corrections per unit of chroma; green balances their luminance.
 # Red, yellow, green, cyan, blue, magenta in darker tones, then in brighter tones.
 AUTO_V3_COLOR: ColorCoefficients = (
@@ -239,6 +267,15 @@ def auto_look(
     faces: Sequence[FaceBox] | None = None,
 ) -> np.ndarray:
     """Render a non-empty uint16 linear sRGB frame to uint8 sRGB."""
+    return apply_auto_look(rgb, plan_auto_look(rgb, settings, faces=faces), settings)
+
+
+def plan_auto_look(
+    rgb: np.ndarray,
+    settings: AutoSettings,
+    faces: Sequence[FaceBox] | None = None,
+) -> AutoPlan:
+    """Analyze a linear RGB frame and prepare its tone and detail controls."""
     if rgb.dtype != np.uint16 or rgb.ndim != 3 or rgb.shape[2] != 3 or not rgb.size:
         raise ValueError("Auto look needs a non-empty uint16 linear RGB image")
 
@@ -315,19 +352,42 @@ def auto_look(
     sharp_thresh = 0.003 + 0.9 * noise_est
     sharp_l_floor = 0.03 if noise_atten > 0.8 else 0.08
 
-    a_img = b_img = a_med_img = b_med_img = None
+    mean_a_s = mean_b_s = mean_a_m = mean_b_m = None
     if do_local:
         mean_a_s, mean_b_s = _fast_guided_coeffs(sample_toned, radius_frac=0.05, eps=0.022, work_max=384)
-        a_img = Image.fromarray(mean_a_s, mode="F")
-        b_img = Image.fromarray(mean_b_s, mode="F")
     if do_med_tex:
         mean_a_m, mean_b_m = _fast_guided_coeffs(sample_toned, radius_frac=0.014, eps=0.005, work_max=512)
-        a_med_img = Image.fromarray(mean_a_m, mode="F")
-        b_med_img = Image.fromarray(mean_b_m, mode="F")
+    pad = (2 * max(sharp_passes, 2 if do_chroma_dn else 1)) if (do_sharpen or do_chroma_dn) else 0
+    return AutoPlan(
+        curve=curve, flat=flat,
+        shadow_str=shadow_str, hi_str=hi_str, clarity_str=clarity_str,
+        shd_clarity_str=shd_clarity_str, shd_tex_str=shd_tex_str, sharpen_str=sharpen_str,
+        do_local=do_local, do_med_tex=do_med_tex, do_sharpen=do_sharpen, do_chroma_dn=do_chroma_dn,
+        dn_scale=dn_scale, sharp_passes=sharp_passes, sharp_thresh=sharp_thresh, sharp_l_floor=sharp_l_floor,
+        pad=pad, mean_a_s=mean_a_s, mean_b_s=mean_b_s, mean_a_m=mean_a_m, mean_b_m=mean_b_m,
+    )
 
+
+def apply_auto_look(rgb: np.ndarray, plan: AutoPlan, settings: AutoSettings) -> np.ndarray:
+    """Apply the planned look to the frame used to create it."""
+    h, w = rgb.shape[:2]
+    curve, flat = plan.curve, plan.flat
+    shadow_str, hi_str, clarity_str = plan.shadow_str, plan.hi_str, plan.clarity_str
+    shd_clarity_str, shd_tex_str, sharpen_str = plan.shd_clarity_str, plan.shd_tex_str, plan.sharpen_str
+    do_local, do_med_tex = plan.do_local, plan.do_med_tex
+    do_sharpen, do_chroma_dn = plan.do_sharpen, plan.do_chroma_dn
+    dn_scale = plan.dn_scale
+    sharp_passes, sharp_thresh, sharp_l_floor = plan.sharp_passes, plan.sharp_thresh, plan.sharp_l_floor
+    a_img = b_img = a_med_img = b_med_img = None
+    if do_local:
+        a_img = Image.fromarray(plan.mean_a_s, mode="F")
+        b_img = Image.fromarray(plan.mean_b_s, mode="F")
+    if do_med_tex:
+        a_med_img = Image.fromarray(plan.mean_a_m, mode="F")
+        b_med_img = Image.fromarray(plan.mean_b_m, mode="F")
     out = np.empty(rgb.shape, dtype=np.uint8)
     tile_rows = 128 if (do_local or do_sharpen or do_chroma_dn) else 16
-    pad = (2 * max(sharp_passes, 2 if do_chroma_dn else 1)) if (do_sharpen or do_chroma_dn) else 0
+    pad = plan.pad
 
     for y0 in range(0, h, tile_rows):
         y1 = min(h, y0 + tile_rows)
