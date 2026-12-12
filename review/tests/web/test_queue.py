@@ -2,11 +2,13 @@
 CullSessionModel.queueDropped / layQueued). Refusals and dropped connections come from Playwright
 route interception; everything else reaches the test server."""
 import json
+import re
 import unittest
 
 from webharness import DAY, BrowserCase
 
 REFUSED_UNDO = {"error": "1 decision(s) from this action are already in Lightroom; change those there", "applied": 1}
+OTHER = "2019/2019-08-13"
 
 
 def answer(status, body):
@@ -194,6 +196,65 @@ class TwoTabs(QueueCase):
         self.assertEqual(self.flags("2019/2019-08-13")[1], ["reject"])
         sent = self.server.sql("SELECT COUNT(*) FROM cull_actions")[0][0]
         self.assertEqual(sent, 3, "each tap reached the PC once")
+
+    def test_failed_day_pauses_without_blocking_another_day_and_can_be_retried(self):
+        failing = True
+        sent = []
+
+        def route_write(route):
+            url, body = route.request.url, route.request.post_data_json
+            kind = url.rsplit("/", 1)[-1]
+            day = body.get("day") or (DAY if kind == "undo" or f"/{DAY}/" in url else OTHER)
+            sent.append((day, kind, body.get("action_id")))
+            if failing and day == DAY and kind == "decide":
+                answer(503, {"error": "Day is temporarily unavailable"})(route)
+            else:
+                route.continue_()
+
+        self.context.route(re.compile(r"/m/api/(decide|undo|day/.+/progress)$"), route_write)
+        a = self.open_day()
+        b = self.open_day(OTHER, self.new_page())
+        self.key("x", a)
+        self.wait_net("PC refused: Day is temporarily unavailable", a)
+        self.key("Control+z", a)
+        self.wait_toast("Undone", a)
+        self.key("x", a)
+        self.wait_toast("Rejected DSC05036", a)
+        self.key("x", b)
+        self.wait_toast("Rejected", b)
+        b.wait_for_function("day => !JSON.parse(localStorage.getItem('cbm-queue')).some(it => it.day === day)",
+                            arg=OTHER, timeout=4000)
+        self.assertEqual(self.flags(OTHER)[0], ["reject"])
+
+        self.wait_net("Automatic retries paused", a)
+        self.wait_net("Automatic retries paused", b)
+        original, undo, later, progress = self.queued(a)
+        first_id, later_id = original["body"]["action_id"], later["body"]["action_id"]
+        failures = [(DAY, "decide", first_id)] * 3
+        self.assertEqual([entry for entry in sent if entry[0] == DAY], failures)
+        self.assertEqual([it["kind"] for it in (original, undo, later, progress)], ["decide", "undo", "decide", "progress"])
+        self.assertEqual(undo["body"]["action_id"], first_id)
+        self.assertEqual(self.flags()[0], [None])
+
+        a.reload()
+        a.wait_for_selector(".detail-rail")
+        self.wait_net("Automatic retries paused", a)
+        self.assertIn("st-reject", self.film(0, a))
+        a.evaluate("dispatchEvent(new Event('online'))")
+        b.evaluate("dispatchEvent(new Event('online'))")
+        a.wait_for_timeout(4400)
+        self.assertEqual([entry for entry in sent if entry[0] == DAY], failures)
+
+        failing = False
+        b.click("#net [data-act=retry-paused]")
+        self.drain(a)
+        a.wait_for_selector("#net", state="hidden")
+        b.wait_for_selector("#net", state="hidden")
+        self.assertEqual([entry for entry in sent if entry[0] == DAY], failures + [
+            (DAY, "decide", first_id), (DAY, "undo", first_id), (DAY, "decide", later_id), (DAY, "progress", None),
+        ])
+        self.assertEqual(self.flags()[0], ["reject"])
+        self.assertEqual(self.server.sql("SELECT COUNT(*) FROM cull_actions")[0][0], 3)
 
 
 class TwoTabsWithoutLocks(TwoTabs):

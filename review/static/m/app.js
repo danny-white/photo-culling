@@ -66,12 +66,13 @@ const write = (method, url, body) => timed(url, { method, headers: { 'Content-Ty
 
 /* ---------------------------------------------------------------- the write queue
    Every tap goes through one queue in localStorage (cbm-queue), shared by all the app's tabs and
-   sent strictly in order, so a decide followed by its undo can never arrive the other way round.
+   sent in order within each day, so a decide followed by its undo cannot arrive the other way round.
    Each item has an id, and every change re-reads the key, changes it and writes it back, so two
    tabs never wipe each other's taps. Only one tab sends at a time: navigator.locks where the
    browser has it (https or localhost), else a lease key the sending tab keeps renewing.
    - no answer in 15 s, or no connection: "Offline", tried again every 4 s;
-   - 5xx: "PC refused: <its reason>", tried again every 4 s;
+   - 5xx: keep the write and its reason, and retry twice at 4 s intervals. Other days can proceed
+     while this one is waiting. After that, the user can retry it from the banner;
    - 409 on an undo: the tap is still in force (it reached Lightroom), so it goes back on the card
      and in Undo: "Not undone: <reason>" (the iPhone's queueDropped);
    - another 4xx on a decide: the request itself is wrong and is dropped; the card goes back to
@@ -81,8 +82,9 @@ const write = (method, url, body) => timed(url, { method, headers: { 'Content-Ty
    the newest queued position per day is kept, and the banner counts taps, not positions. */
 const QKEY = 'cbm-queue', LEASE = 'cbm-queue-lease', LOST = 'cbm-lost', DROP = 'cbm-drop';
 const LEASE_MS = WRITE_TIMEOUT + 5000;
+const RETRY_MS = 4000, MAX_ATTEMPTS = 3;
 const TAB = newId();
-const Q = { busy: false, state: 'ok', reason: '', retryT: 0 };   // state: ok, offline or refused
+const Q = { busy: false, offline: false, retryT: 0 };
 const kindOf = url => (/\/decide$/.test(url) ? 'decide' : /\/undo$/.test(url) ? 'undo' : /\/progress$/.test(url) ? 'progress' : 'other');
 const dayOfUrl = url => { const m = url.match(/\/day\/(.+)\/progress$/); try { return m ? decodeURIComponent(m[1]) : null; } catch (_) { return null; } };
 function qRead() {
@@ -90,17 +92,25 @@ function qRead() {
   if (!Array.isArray(items)) items = [];
   items = items.filter(it => it && typeof it.url === 'string');
   if (items.some(it => !it.id)) {   // saved by an older version: give each an id, once
-    items = items.map(it => (it.id ? it : Object.assign({ id: newId(), kind: kindOf(it.url), day: it.body && it.body.day || dayOfUrl(it.url) }, it)));
+    const actionDays = new Map(items.filter(it => kindOf(it.url) === 'decide').map(it => [it.body?.action_id, it.body?.day]));
+    items = items.map(it => it.id ? it : { ...it, id: newId(), kind: kindOf(it.url),
+      day: it.day || it.body?.day || dayOfUrl(it.url) || actionDays.get(it.body?.action_id) });
     store(QKEY, items);
   }
   return items;
 }
 function qChange(fn) { const items = fn(qRead()); store(QKEY, items); return items; }
 const tapsIn = items => items.filter(it => it.kind === 'decide' || it.kind === 'undo').length;
+const paused = it => it.refusal?.attempts >= MAX_ATTEMPTS;
 function send(method, url, body, day) {
   const it = { id: newId(), kind: kindOf(url), method, url, body, day };
-  qChange(items => (it.kind === 'progress'   // the first item may be on its way: leave it
-    ? items.filter((x, i) => i === 0 || x.kind !== 'progress' || x.day !== day) : items).concat(it));
+  qChange(items => {
+    if (it.kind === 'progress') {
+      const first = items.find(x => x.day === day);   // this day's first write may be in flight
+      items = items.filter(x => x === first || x.kind !== 'progress' || x.day !== day);
+    }
+    return items.concat(it);
+  });
   showNet();
   pump();
 }
@@ -120,20 +130,46 @@ async function pump() {
   if (Q.busy) return;
   Q.busy = true;
   clearTimeout(Q.retryT);
-  let sent;
-  try { sent = await withQueueLock(sendQueued); } finally { Q.busy = false; }
-  if (sent === false && qRead().length) Q.retryT = setTimeout(pump, 1000);   // another tab is on it
+  let wake;
+  try { wake = await withQueueLock(sendQueued); } finally { Q.busy = false; }
+  if (wake === false && qRead().length) wake = Date.now() + 1000;   // another tab is on it
+  if (typeof wake === 'number') Q.retryT = setTimeout(pump, Math.max(0, wake - Date.now()));
+}
+function nextWrite(items) {
+  const seen = new Set(), now = Date.now();
+  let wake = null;
+  for (const it of items) {
+    // An older queued Undo without a day is a barrier until earlier writes have finished.
+    if (!it.day && seen.size) break;
+    if (seen.has(it.day)) continue;
+    seen.add(it.day);
+    if (!paused(it)) {
+      const retryAt = it.refusal?.retryAt || 0;
+      if (retryAt <= now) return { it };
+      wake = wake === null ? retryAt : Math.min(wake, retryAt);
+    }
+    if (!it.day) break;
+  }
+  return { wake };
 }
 async function sendQueued() {
   for (;;) {
-    const it = qRead()[0];
-    if (!it) { setNet('ok'); return true; }
+    const { it, wake } = nextWrite(qRead());
+    if (!it) { showNet(); return wake; }
     renewLease();
     const r = await write(it.method, it.url, it.body);
-    if (!r || r.status >= 500) {
-      setNet(r ? 'refused' : 'offline', r ? await errorOf(r) : '');
-      Q.retryT = setTimeout(pump, 4000);
-      return true;
+    Q.offline = !r;
+    if (!r) {
+      showNet();
+      return Date.now() + RETRY_MS;
+    }
+    if (r.status >= 500) {
+      const reason = await errorOf(r);
+      qChange(items => items.map(x => x.id === it.id ? { ...x, refusal: {
+        attempts: (x.refusal?.attempts || 0) + 1, retryAt: Date.now() + RETRY_MS, reason,
+      } } : x));
+      showNet();
+      continue;
     }
     const err = r.ok ? null : await errorOf(r);
     // a decide the PC refused takes its queued undo with it (that would only be refused too)
@@ -141,19 +177,22 @@ async function sendQueued() {
       !(err && it.kind === 'decide' && x.kind === 'undo' && x.body.action_id === it.body.action_id)));
     if (err) dropped(it, r.status, err);
     else if (it.kind === 'undo' && S.days?.some(d => d.day === it.day && d.finished)) refreshDayList();
-    setNet('ok');
+    showNet();
   }
 }
-function setNet(state, reason) {
-  if (Q.state === state && (Q.reason || '') === (reason || '')) return showNet();
-  Q.state = state; Q.reason = reason || '';
+function retryPaused() {
+  qChange(items => items.map(it => paused(it) ? { ...it, refusal: { ...it.refusal, attempts: 0, retryAt: 0 } } : it));
   showNet();
+  pump();
 }
 // The banners: Offline or PC refused (with the taps still waiting), and taps the PC refused.
 function netInner() {
-  const n = tapsIn(qRead()), lost = recall(LOST, null);
+  const items = qRead(), n = tapsIn(items), lost = recall(LOST, null);
+  const blocked = items.find(paused), failed = blocked || items.find(it => it.refusal);
   const wait = n ? ' · ' + n + ' waiting to save' : '';
-  return (Q.state === 'offline' ? '<p>Offline' + wait + '</p>' : Q.state === 'refused' ? '<p>PC refused: ' + esc(Q.reason) + wait + '</p>' : '') +
+  return (Q.offline && items.length ? '<p>Offline' + wait + '</p>' : '') +
+    (failed ? '<p>PC refused: ' + esc(failed.refusal.reason) + wait + (blocked
+      ? ' · Automatic retries paused <button class="link" data-act="retry-paused">Retry paused writes</button>' : '') + '</p>' : '') +
     (lost && lost.n ? '<p class="lost">' + lost.n + (lost.n === 1 ? ' tap' : ' taps') + ' not saved: ' + esc(lost.reason) +
       '. Look at ' + (lost.n === 1 ? 'that stack' : 'those stacks') + ' again. <button class="link" data-act="lost-ok">Dismiss</button></p>' : '');
 }
@@ -162,7 +201,8 @@ function showNet() {
   const el = $('#net', view);
   if (!el) return;
   const h = netInner();
-  el.innerHTML = h; el.hidden = !h;
+  if (el.innerHTML !== h) el.innerHTML = h;
+  el.hidden = !h;
 }
 // A write the PC refused for good. The tab that sent it tells the others (the storage event), so
 // the tab where the tap was made puts its card back.
@@ -718,7 +758,7 @@ async function sendAll() {
   if (!days.length || A.sending) return;
   A.sending = true; A.message = ''; drawSendAll();
   try {
-    if (!await drained()) { A.message = stillOffline('Send once they are in.'); return; }
+    if (!await drained(days)) { A.message = 'Decisions are still waiting to save for the selected days. Try sending again once they are saved.'; return; }
     const r = await writeNow('/m/api/send', { days });
     A.sent = true;
     A.message = r.queued ? 'Queued ' + r.queued + ' decision' + (r.queued === 1 ? '' : 's') + ' from ' + days.length + ' day' + (days.length === 1 ? '' : 's') +
@@ -1485,14 +1525,13 @@ async function openDay(day, match) {   // match: {ids, label} from a search, who
   if (location.hash !== hash) history.replaceState(null, '', hash);
   draw();
 }
-// Send: every queued tap must reach the server first, so the day is sent whole.
-// Waits up to 10 s for every queued write to reach the PC; false if some are still waiting.
-async function drained() {
+// Send and Start over wait up to 10 s for queued taps for the days they operate on.
+async function drained(days) {
+  const waiting = () => qRead().some(it => !it.day || days.includes(it.day));
   pump();
-  for (let i = 0; i < 40 && qRead().length; i++) await sleep(250);
-  return !qRead().length;
+  for (let i = 0; i < 40 && waiting(); i++) await sleep(250);
+  return !waiting();
 }
-const stillOffline = then => 'Still offline: ' + (tapsIn(qRead()) || 'some') + ' taps waiting to save. ' + then;
 // A write that is not queued (Send, Start over): its answer, or an error to show.
 async function writeNow(url, body) {
   const r = await write('POST', url, body);
@@ -1502,11 +1541,13 @@ async function writeNow(url, body) {
   return out;
 }
 async function sendDay(btn) {
+  const day = S.day.day;
   btn.disabled = true;
-  if (!await drained()) { btn.disabled = false; return toast(stillOffline('Send once they are in.')); }
+  if (!await drained([day])) { btn.disabled = false; return toast('This day still has changes waiting to save. Try sending again once they are saved.'); }
   let body;
-  try { body = await writeNow('/m/api/day/' + dayPath(S.day.day) + '/send', {}); }
+  try { body = await writeNow('/m/api/day/' + dayPath(day) + '/send', {}); }
   catch (e) { btn.disabled = false; return toast(notSent(e)); }
+  if (S.day?.day !== day) return;
   for (const d of Object.values(S.dec)) if (canSendDecision(d)) { d.state = 'queued'; delete d.resendable; }
   S.edits++;
   toast(body.queued ? 'Queued ' + body.queued + ' for Lightroom. On the Mac: Sync AI Cull Data.' : 'Nothing new to send.');
@@ -1531,10 +1572,10 @@ function resetAsk() {
   S.sheet = true;
 }
 async function resetDo(btn) {
+  const day = S.day.day;
   btn.disabled = true;
   clearTimeout(progressT);                          // a position save still pending would bring the day back
-  if (!await drained()) { btn.disabled = false; return toast(stillOffline('Try again once they are in.')); }   // taps must land first
-  const day = S.day.day;
+  if (!await drained([day])) { btn.disabled = false; return toast('This day still has changes waiting to save. Try again once they are saved.'); }
   let body;
   try { body = await writeNow('/m/api/day/' + dayPath(day) + '/reset', {}); }
   catch (e) { btn.disabled = false; closeSheet(); return toast('Not reset: ' + e.message); }
@@ -1651,6 +1692,7 @@ document.addEventListener('click', e => {
       return draw();
     }
     case 'send': return sendDay(b);
+    case 'retry-paused': return retryPaused();
     case 'lost-ok': localStorage.removeItem(LOST); return showNet();
     case 'send-all': return openSendAll();
     case 'sa-tick': { const A = S.sendAll, d = b.dataset.day; if (A.sel.has(d)) A.sel.delete(d); else A.sel.add(d); return drawSendAll(); }
