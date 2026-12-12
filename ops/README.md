@@ -197,7 +197,7 @@ the PC was off then). It copies what cannot be rebuilt cheaply to the NAS, then 
 GitHub.
 
 **What is saved.** One folder per day, `/mnt/nas_drive/backups/culling-bay/<YYYY-MM-DD>/`
-(Drive share; in FileBrowser it is `My Drive` > `backups` > `culling-bay`). The newest 14 days are
+(on the NAS Drive share). The newest 14 days are
 kept; older dated folders are deleted. Each folder holds:
 
 | File | What it is |
