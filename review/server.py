@@ -578,7 +578,7 @@ def main():
         for host in hosts if host not in ("0.0.0.0", "::", "*"))]
     configure_logging()
     CFG["db"] = a.db
-    CFG["annotations"] = a.annotations or a.db.with_suffix(".annotations.db")
+    CFG["annotations"] = a.annotations or a.db.with_name("annotations.db")
     CFG["log"] = a.log
     CFG["pidfile"] = a.pidfile
     CFG["folders"] = a.folders

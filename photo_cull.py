@@ -26,7 +26,7 @@ Design notes (why it's built this way — validated on an 8 GB RTX 2070 S):
 Workflow:
     python photo_cull.py run  /path/to/ARW/library        # process (resumable)
     python photo_cull.py status                           # totals + error breakdown
-    python photo_cull.py export --xmp                     # write cull.csv + .xmp sidecars
+    python photo_cull.py export --xmp                     # write trial_out/report.csv + .xmp sidecars
     python photo_cull.py run  /path/to/library --redrive  # retry failed images
 
 Then in Lightroom Classic: select the photos -> Metadata > Read Metadata from File.
@@ -64,8 +64,8 @@ logging.getLogger("exifread").setLevel(logging.CRITICAL)
 # Configuration (tunable)
 # ----------------------------------------------------------------------------
 
-DB_DEFAULT = "cull.db"
-CSV_DEFAULT = "cull.csv"
+DB_DEFAULT = "trial_out/trial.db"   # the one canonical cull DB (review/server.py, dbshell.sh, ops/ use it too)
+CSV_DEFAULT = "trial_out/report.csv"   # beside the DB; ops/watch_ingest.sh writes the same file
 
 MODEL_PRIMARY = "qwen3.5:9b"      # best quality; fits 8 GB once the image is downscaled
 MODEL_FALLBACK = "qwen3.5:4b"     # faster / smaller; used by --fast and as an OOM fallback
@@ -1732,7 +1732,7 @@ def cmd_run(args):
         if left_pending:
             print(f"Ollama stopped answering; {left_pending} photos left pending", file=sys.stderr)
             sys.exit(EXIT_OLLAMA_DOWN)
-        print("\nNext: `photo_cull.py export --xmp` to write cull.csv + XMP sidecars.")
+        print("\nNext: `photo_cull.py export --xmp` to write trial_out/report.csv + XMP sidecars.")
     finally:
         if pidfile:
             try:

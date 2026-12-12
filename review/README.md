@@ -26,7 +26,7 @@ address. Repeat `--host` for each address to listen on. Add `--trusted-host` for
 name clients use to reach the server.
 
 - Reads the cull DB **read-only** (WAL-safe while a run is in progress).
-- The phone app's decisions go to a **separate** annotations DB (default `<db>.annotations.db`),
+- The phone app's decisions go to a **separate** annotations DB (default `annotations.db` beside the `--db` file),
   so there is zero write-contention with the running culler.
 - Thumbnails are generated from the embedded RAW previews and cached in `review/cache/`.
 - `--folders` enables **Resume / Redrive** on the monitor.

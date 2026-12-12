@@ -12,7 +12,7 @@ For every photo it produces:
 - **keywords**, a caption, subject and scene, and
 - **best-of-burst** picks (so a 10-frame burst doesn't become 10 keepers).
 
-Everything is written to a **SQLite database** (`cull.db`) that is the source of truth,
+Everything is written to a **SQLite database** (`trial_out/trial.db`) that is the source of truth,
 so runs are resumable, failures are tracked, and the CSV report + XMP sidecars can be
 regenerated any time.
 
@@ -27,8 +27,7 @@ dbshell.sh                    interactive SQLite helper for the DB.
 
 trial_out/        2. OUTPUT — a run's working dir. The DB (trial.db) is the source of
     trial.db                  truth; also holds run.log, XMP/CSV exports, and RUNBOOK.md.
-                              ("trial_out" is just this run's dir; the default is cull.db
-                              in the project root.)
+                              (trial_out/trial.db is the default DB everywhere.)
 
 review/           3. REVIEW — two complementary auditors of the culler's output:
     server.py                 (a) HUMAN web app — the "Culling Bay". Serves a local,
@@ -131,12 +130,12 @@ ever written *into* your RAW files. If your RAWs live on a read-only / network v
 
 - Runs are resumable: re-running `run` continues where it left off.
 - The DB uses **WAL** mode, so `status` / `export` / ad-hoc queries work **while a run is in progress**.
-- The run writes its PID to `<db>.pid` — stop it any time with `kill -INT $(cat cull.db.pid)` (safe: state commits after every image).
-- `cull.db` is a normal SQLite file — inspect it directly:
+- The run writes its PID to `<db>.pid` — stop it any time with `kill -INT $(cat trial_out/trial.db.pid)` (safe: state commits after every image).
+- `trial_out/trial.db` is a normal SQLite file — inspect it directly:
 
   ```bash
-  sqlite3 cull.db "SELECT error_class, COUNT(*) FROM images WHERE status='error' GROUP BY 1;"
-  sqlite3 cull.db "SELECT filename, reason FROM images WHERE verdict='keep' ORDER BY quality_stars DESC;"
+  sqlite3 trial_out/trial.db "SELECT error_class, COUNT(*) FROM images WHERE status='error' GROUP BY 1;"
+  sqlite3 trial_out/trial.db "SELECT filename, reason FROM images WHERE verdict='keep' ORDER BY quality_stars DESC;"
   ```
 
 - To run overnight and detach: `nohup ./venv/bin/python photo_cull.py run /path/to/photos &`
