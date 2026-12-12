@@ -472,12 +472,14 @@ public final class CullSessionModel {
         let decided = all.compactMap { board.decisions[$0.id] }
         func by(_ state: DecisionState) -> Int { decided.filter { $0.state == state }.count }
         let missing = by(.missing)
-        let unsent = by(.draft) + missing
-        let queued = by(.queued), landed = by(.landed), conflicts = by(.conflict)
+        let unsent = decided.count(where: \.isUnsent)
+        let overdue = decided.count(where: \.receiptOverdue)
+        let queued = by(.queued) - overdue, landed = by(.landed), conflicts = by(.conflict)
 
         var lines: [String] = []
         if landed > 0 { lines.append("\(landed) in Lightroom") }
         if queued > 0 { lines.append("\(queued) waiting for the next Sync AI Cull Data") }
+        if overdue > 0 { lines.append("\(overdue) with overdue receipts, ready to send again") }
         if missing > 0 { lines.append("\(missing) not found in the last sync, will go again") }
         if skipped > 0 {
             lines.append(
@@ -912,8 +914,10 @@ public final class CullSessionModel {
             return
         }
         do {
+            let submitted = board.decisions.filter { $0.value.isUnsent }
             let result = try await client.send(day: day.day)
-            for (id, d) in board.decisions where d.state == .draft || d.state == .missing {
+            edits += 1
+            for (id, d) in submitted where board.decisions[id] == d {
                 board.decisions[id] = Decision(
                     flag: d.flag, stars: d.stars, note: d.note, state: .queued, outcome: d.outcome)
             }

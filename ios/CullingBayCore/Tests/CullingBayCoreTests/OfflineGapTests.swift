@@ -150,6 +150,21 @@ struct OfflineGapTests {
         })
     }
 
+    @Test func undoClearsFinishedInTheSavedDaysListAndABeforeUndoReadCannotRestoreIt() throws {
+        let root = TempRoot()
+        let store = root.store()
+        let day = listDay("2026-10-01", decided: 3, finished: true)
+        let old = Data(daysJSON([day]).utf8)
+        try store.writeDays(old)
+        let revision = store.daysRevision
+        try store.recordSavedWrite(.undo(actionID: "old", context: UndoContext(day: day.day, before: [], changes: [])))
+        try store.writeDays(old, atRevision: revision)
+        let saved = try #require(store.readDays())
+        struct Days: Decodable { let days: [Day] }
+        let days = try JSONDecoder().decode(Days.self, from: saved).days
+        #expect(days.first?.finished == false)
+    }
+
     @Test func aSavedDayReopenedOfflineShowsTheTapsThatWereSentOnline() async throws {
         // ios.md: "A saved day opens offline with the decisions and position it had when it was
         // last fetched, not what Danny did since" (card B6). Only a GET of the day rewrites the

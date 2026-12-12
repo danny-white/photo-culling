@@ -73,6 +73,17 @@ struct CullDaysModelTests {
         #expect(one.years[0].subtitle == "1 day · 1 frames")
     }
 
+    @Test func clearingFinishedMovesTheDayBackToInProgress() async {
+        let day = listDay("2026-10-09", decided: 4, finished: true)
+        let (model, _) = makeModel([day])
+        await model.load()
+        #expect(model.inProgress.isEmpty)
+        #expect(model.years.first?.months.first?.rows.first?.tag?.text == "Done")
+        model.clearFinished(day.day)
+        #expect(model.inProgress.map(\.day.day) == [day.day])
+        #expect(model.inProgress.first?.day.finished == false)
+    }
+
     @Test func theNewestYearStartsOpenAndTheRestAreToggled() async {
         let (model, _) = makeModel([listDay("2026-10-10"), listDay("2025-10-10")])
         await model.load()

@@ -44,7 +44,7 @@ its reports are logged as `device: "iphone"`, `app: "ios"`.
 | `summary` | string? | One-line summary of the day |
 | `decided`, `sent`, `landed`, `conflicts`, `lr_done` | int | Cull progress (Cull tab) |
 | `finished` | bool | Day finished in the cull |
-| `unsent` | int | Decisions not yet sent to Lightroom: draft, or missing from the last sync. The web app's day rows show it ("N unsent", and "Finished, not sent" on a finished day) |
+| `unsent` | int | Decisions available to send to Lightroom: drafts, photos missing from the last sync, and deliveries with no receipt after three hours. |
 | `sent_at` | string? | When the day was last sent to Lightroom |
 
 ## Gallery
@@ -328,7 +328,7 @@ Frame:
 | `af` | [number]? | `[u, v]`: autofocus point as fractions of the upright frame; null when the camera did not record one |
 | `badges` | [string] | Measured hints, at most one: `Blown` (over 15% pure white), `Dark` (mean brightness under 35 of 255), `Softer` (under 35% of the sharpest frame in its burst). Always empty inside a bracket. Show as given. |
 | `lr` | `{pick, rating, by, stars_by}?` | What Lightroom held at the last sync that covered the photo; null if none did |
-| `decision` | `{flag, stars?, note, state, outcome?}?` | The phone's decision; null if none |
+| `decision` | `{flag, stars?, note, state, outcome?, resendable?}?` | The phone's decision. Null if none. |
 | `lens`, `caption`, `place` | string? | As in Photo |
 | `blown_pct`, `mean_lum` | number? | Share of pure-white pixels (0 to 100), mean brightness (0 to 255) |
 
@@ -344,7 +344,7 @@ has any. `decision.note` is `""` when empty. `decision.state`:
 | state | Meaning |
 |---|---|
 | `draft` | Saved on the phone only. Every `decide` sets it back to `draft` and clears `outcome`. |
-| `queued` | Sent: written to the inbox file, waiting for the Mac's next Lightroom sync |
+| `queued` | Sent to the inbox. If no receipt arrives after three hours, `resendable: true` marks the decision as available to send again. |
 | `landed` | The plug-in applied it. `outcome` is null or `your N kept` (Lightroom already had your own star rating, which was kept). |
 | `conflict` | Your own flag in Lightroom was kept instead. `outcome` is the plug-in's text for what it kept. |
 | `missing` | The photo was not in the Lightroom selection. `outcome` is `not in the Lightroom selection`. It is sent again by the next Send. |
@@ -408,8 +408,8 @@ body still gets 400. To decide again after an undo, use a new `action_id`.
 
 `400` for missing or invalid fields above; an unknown frame id, or one from another day.
 
-**`POST /m/api/undo`**: `{action_id}` → `{ok: true}`. Puts the rows back exactly as they were before that
-action (a frame that had no decision loses it). `{ok: true, replay: true}` if already undone; `404` for an
+**`POST /m/api/undo`**: `{action_id}` → `{ok: true}`. Restores the decisions from before the action
+and clears the day's finished flag. `{ok: true, replay: true}` if already undone. `404` for an
 unknown `action_id`. `400` if `action_id` is not a non-empty string. Applied decisions are recognized
 when the background Lightroom report scan processes the receipt.
 Current `queued` rows and their partners
@@ -425,12 +425,13 @@ The server stores that photo's library path. On the next day read, `progress.cur
 of the stack containing that photo, including as a pair partner. If the path is absent, it falls back to the
 saved integer cursor. Omitting `lead` (or sending null) clears the path and saves only the integer cursor, as older clients do.
 `finished`, if present, must be a bool (`400` otherwise). `finished: true` marks the day
-finished (the `finished` field in Days). It can't be turned off again except by `reset`; `finished: false` leaves
-it as it was. The web app saves 600 ms after the last move, and at once with `finished: true` when the last
+finished (the `finished` field in Days). A successful undo or reset clears the flag. Sending `finished: false`
+leaves it as it was. The web app saves 600 ms after the last move, and at once with `finished: true` when the last
 open stack is decided. On opening a day it jumps to the stack whose `id` is `progress.cursor`.
 
-**`POST /m/api/day/<day>/send`**: body `{}` → `{ok: true, queued, file_rows}`. Queues the day's `draft` and `missing`
-decisions for the next Lightroom sync (they become `queued`). `queued` is the number of decisions; `file_rows` the
+**`POST /m/api/day/<day>/send`**: body `{}` → `{ok: true, queued, file_rows}`. Queues the day's drafts, missing
+decisions, and deliveries with overdue receipts for the next Lightroom sync. Each gets a new receipt version.
+`queued` is the number of decisions. `file_rows` is the number of
 rows written to the inbox file, which counts pair partners too. Both are 0 when nothing was new, and that
 is still `ok`. Also stamps `sent_at` on the day. `503 {error}` when the inbox share is not mounted; nothing is
 sent. The web app waits for its own queued writes to land first, so the day is sent whole.

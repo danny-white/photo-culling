@@ -380,14 +380,23 @@ public struct Decision: Codable, Sendable, Hashable {
     /// What the Lightroom sync reported: for `.landed` nil or `your N kept`, for `.missing`
     /// `not in the Lightroom selection`, for `.conflict` the plug-in's text for what it kept.
     public let outcome: String?
+    /// A queued decision whose Lightroom receipt is overdue and can be sent again.
+    public let resendable: Bool?
 
-    public init(flag: CullFlag, stars: Int? = nil, note: String = "", state: DecisionState, outcome: String? = nil) {
+    public init(
+        flag: CullFlag, stars: Int? = nil, note: String = "", state: DecisionState,
+        outcome: String? = nil, resendable: Bool? = nil
+    ) {
         self.flag = flag
         self.stars = stars
         self.note = note
         self.state = state
         self.outcome = outcome
+        self.resendable = resendable
     }
+
+    var receiptOverdue: Bool { state == .queued && resendable == true }
+    var isUnsent: Bool { state == .draft || state == .missing || receiptOverdue }
 }
 
 /// One day of a day search (`GET /m/api/search`, `GET /m/api/like/<id>`).

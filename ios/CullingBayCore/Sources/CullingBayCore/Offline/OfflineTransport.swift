@@ -45,9 +45,10 @@ public struct OfflineTransport: HTTPTransport {
             }
             return try await base.send(request)
         case .days:
+            let revision = store.daysRevision
             return try await networkFirst(
                 request, saved: { store.readDays() }, keepsCopy: true,
-                save: { try? store.writeDays($0) })
+                save: { try? store.writeDays($0, atRevision: revision) })
         case .day(let day):
             let isSaved = store.isSaved(day)
             let revision = store.dayRevision(day)

@@ -180,6 +180,16 @@ public final class CullDaysModel {
         await fetch()
     }
 
+    /// A newly committed Undo clears the server's completion marker. Update the local list
+    /// before any subsequent fetch, including when the phone goes offline right after Undo.
+    public func clearFinished(_ day: String) {
+        guard let i = days.firstIndex(where: { $0.day == day }), days[i].finished else { return }
+        generation += 1
+        var updated = days
+        updated[i].finished = false
+        apply(updated)
+    }
+
     /// Fetches again (a 304 makes it cheap). The current result stays on screen meanwhile and,
     /// if the fetch fails, afterwards; `refreshError` says why.
     public func refresh() async {

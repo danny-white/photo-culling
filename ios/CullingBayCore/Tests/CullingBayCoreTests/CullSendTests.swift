@@ -77,6 +77,24 @@ struct CullSendTests {
         #expect(model.toast?.text == "Nothing new to send.")
     }
 
+    @Test func anOverdueReceiptIsUnsentUntilTheDecisionGoesAgain() async throws {
+        let decoder = JSONDecoder()
+        let waiting = try decoder.decode(Decision.self, from: Data(#"{"flag":"pick","note":"","state":"queued"}"#.utf8))
+        let overdue = try decoder.decode(Decision.self, from: Data(#"{"flag":"pick","note":"","state":"queued","resendable":true}"#.utf8))
+        let day = cullDay([
+            cullStack(0, .single, [cullFrame(1, decision: waiting)]),
+            cullStack(1, .single, [cullFrame(2, decision: overdue)]),
+        ])
+        let (model, rig) = await open(day)
+        #expect(model.summary.unsent == 1 && model.summary.queued == 1)
+        #expect(model.summary.lightroomLines.contains("1 with overdue receipts, ready to send again"))
+        #expect(model.summary.canSend)
+        answerSend(rig, queued: 1)
+        await model.send()
+        #expect(model.summary.unsent == 0 && model.summary.queued == 2)
+        #expect(model.decisions[2]?.resendable == nil)
+    }
+
     @Test func aRefusedSendSaysWhyAndChangesNothing() async {
         let (model, rig) = await open(singles())
         rig.server.on("POST send") { _ in Reply(status: 503, body: #"{"error":"inbox share is not mounted"}"#) }

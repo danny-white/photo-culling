@@ -69,7 +69,7 @@ extension CullingBayClient {
     }
 
     /// Saves where the session stopped. `pass` is 1 or 2 and `cursor` a `Stack.id`. `finished`
-    /// marks the day finished; it can't be turned off again except by `reset`. `lead` is that
+    /// marks the day finished; a successful Undo or reset clears it. `lead` is that
     /// stack's `Stack.lead`: the server keeps it, so the cursor stays on the same stack when
     /// photos are added to the day. It is left out of the request when nil.
     @discardableResult

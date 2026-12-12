@@ -2,6 +2,7 @@
 annotations.db, cache and state dir. Skipped when trial.db is missing. Run from the repo root:
     ./venv/bin/python -m unittest discover -s review/tests -t .
 """
+import errno
 import io
 import json
 import os
@@ -15,6 +16,7 @@ import threading
 import time
 import unittest
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -2140,6 +2142,76 @@ class PipelineHealthWatcher(HealthFixture):
         d = self.health()
         self.assertEqual([r["step"] for r in d["recent"]], ["export"])
         self.assertIn("Ingest export failing", [a["title"] for a in d["alerts"]])
+
+
+class PanoramaConfirmation(unittest.TestCase):
+    def setUp(self):
+        self.world = World(days={})
+        self.addCleanup(self.world.close)
+        ids = []
+        for index, phash in enumerate(("0" * 16, "f" * 16, "0" * 16)):
+            row, _ = self.world.photo(DAY, ts=1_700_000_000 + index)
+            self.world.con.execute("UPDATE images SET phash=?, camera='test' WHERE rowid=?", (phash, row))
+            ids.append(row)
+        self.world.commit()
+        self.pano_key = ",".join(map(str, ids))
+        self.cache = self.world.dir / "state" / "pano.json"
+        self.pc = FakePC()
+        self.client = self.world.client(pc_module=self.pc)
+
+    def stack_kind(self):
+        response = self.client.get(f"/m/api/day/{DAY}")
+        self.assertEqual(response.status_code, 200)
+        return response.get_json()["stacks"][0]["kind"]
+
+    def test_pano_retries_after_source_storage_recovers(self):
+        self.pc.load_error = OSError(errno.EIO, "photo storage temporarily unavailable")
+        self.assertEqual(self.stack_kind(), "burst")
+        self.assertFalse(self.cache.exists())
+
+        self.pc.load_error = None
+        with patch("stacks.pano_confirmed", return_value=True) as confirm:
+            self.assertEqual(self.stack_kind(), "pano")
+            self.assertEqual(self.stack_kind(), "pano")
+            confirm.assert_called_once()
+
+    def test_pano_ignores_legacy_negatives_but_keeps_conclusive_results(self):
+        other_key = "100,101,102"
+        self.cache.write_text(json.dumps({self.pano_key: False, other_key: True}))
+        with patch("stacks.pano_confirmed", return_value=False) as confirm:
+            self.assertEqual(self.stack_kind(), "burst")
+            self.assertEqual(self.stack_kind(), "burst")
+            confirm.assert_called_once()
+        self.assertEqual(json.loads(self.cache.read_text())["results"], {
+            self.pano_key: False,
+            other_key: True,
+        })
+
+    def test_pano_source_read_does_not_block_an_unrelated_decision(self):
+        other_day = "2026/2026-10-02"
+        other_frame, _ = self.world.photo(other_day)
+        self.world.commit()
+        entered, release = threading.Event(), threading.Event()
+        load = self.pc.load_source
+
+        def stall(path):
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError("simulated photo storage read was not released")
+            return load(path)
+
+        with patch.object(self.pc, "load_source", side_effect=stall), ThreadPoolExecutor(max_workers=2) as pool:
+            opening = pool.submit(self.stack_kind)
+            try:
+                self.assertTrue(entered.wait(2))
+                deciding = pool.submit(lambda: self.world.app.test_client().post(
+                    "/m/api/decide", headers={"X-Culling-Bay": "1"}, json={
+                        "day": other_day, "action_id": "during-pano-check", "changes": [
+                            {"id": other_frame, "flag": "pick", "via": "card"}]}))
+                self.assertEqual(deciding.result(timeout=2).status_code, 200)
+            finally:
+                release.set()
+            self.assertEqual(opening.result(timeout=2), "burst")
 
 
 @unittest.skipUnless(TRIAL_DB.exists(), "needs trial_out/trial.db")

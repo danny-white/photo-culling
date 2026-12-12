@@ -140,6 +140,7 @@ async function sendQueued() {
     qChange(items => items.filter(x => x.id !== it.id &&
       !(err && it.kind === 'decide' && x.kind === 'undo' && x.body.action_id === it.body.action_id)));
     if (err) dropped(it, r.status, err);
+    else if (it.kind === 'undo' && S.days?.some(d => d.day === it.day && d.finished)) refreshDayList();
     setNet('ok');
   }
 }
@@ -915,6 +916,9 @@ function vGrid() {
     '<p class="note"><button class="link" data-act="reset-ask">Start this day over</button></p></div>';
 }
 
+const overdueReceipt = d => d.state === 'queued' && d.resendable === true;
+const canSendDecision = d => d.state === 'draft' || d.state === 'missing' || overdueReceipt(d);
+
 function vSummary() {
   let keep = 0, hero = 0, rej = 0, none = 0;
   const all = S.stacks.flatMap(s => s.frames);
@@ -940,10 +944,12 @@ function vSummary() {
   const open = firstOpen(0);
   const decided = all.map(f => S.dec[f.id]).filter(Boolean);
   const by = st => decided.filter(d => d.state === st).length;
-  const unsent = by('draft') + by('missing'), queued = by('queued'), landed = by('landed'), conflicts = by('conflict');
+  const unsent = decided.filter(canSendDecision).length, overdue = decided.filter(overdueReceipt).length;
+  const queued = by('queued') - overdue, landed = by('landed');
   const lr = [];
   if (landed) lr.push(landed + ' in Lightroom');
   if (queued) lr.push(queued + ' waiting for the next Sync AI Cull Data');
+  if (overdue) lr.push(overdue + (overdue === 1 ? ' Lightroom receipt overdue. Send this decision again.' : ' Lightroom receipts overdue. Send these decisions again.'));
   if (by('missing')) lr.push(by('missing') + ' not found in the last sync, will go again');
   if (skipped) lr.push(skipped + ' stack' + (skipped > 1 ? 's were' : ' was') + ' already flagged or rated in Lightroom and skipped');
   const b = budgetOf(), keptN = keptCount(), over = b ? keptN - b : 0;
@@ -1501,7 +1507,7 @@ async function sendDay(btn) {
   let body;
   try { body = await writeNow('/m/api/day/' + dayPath(S.day.day) + '/send', {}); }
   catch (e) { btn.disabled = false; return toast(notSent(e)); }
-  for (const id in S.dec) if (S.dec[id].state === 'draft' || S.dec[id].state === 'missing') S.dec[id].state = 'queued';
+  for (const d of Object.values(S.dec)) if (canSendDecision(d)) { d.state = 'queued'; delete d.resendable; }
   S.edits++;
   toast(body.queued ? 'Queued ' + body.queued + ' for Lightroom. On the Mac: Sync AI Cull Data.' : 'Nothing new to send.');
   draw();

@@ -13,7 +13,10 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event, get_ident
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "review"))
@@ -266,6 +269,138 @@ class ReceiptPolling(unittest.TestCase):
         return (self.applied / f"{stamp}-receipt.tsv").write_text(
             f"#cull-receipt v1\n2026-10-01\t{self.file}\tapplied\tpick{suffix}\n")
 
+    def day_status(self):
+        return {day["day"]: day for day in self.c.get("/m/api/days").get_json()["days"]}
+
+    def finish(self):
+        response = self.c.put(f"/m/api/day/{DAY}/progress", headers=H,
+                              json={"pass": 2, "cursor": 0, "finished": True})
+        self.assertEqual(response.status_code, 200)
+
+    def test_undo_reopens_a_finished_day_and_replay_preserves_a_later_finish(self):
+        self.post("decide", {"day": DAY, "action_id": "last-tap", "changes": [
+            {"id": self.row, "flag": "pick", "via": "card"}]})
+        self.finish()
+        self.assertTrue(self.day_status()[DAY]["finished"])
+        self.assertEqual(self.post("undo", {"action_id": "last-tap"}), {"ok": True})
+        self.assertFalse(self.day_status()[DAY]["finished"])
+        self.finish()
+        self.assertEqual(self.post("undo", {"action_id": "last-tap"}), {"ok": True, "replay": True})
+        self.assertTrue(self.day_status()[DAY]["finished"])
+
+    def test_receipt_during_undo_lock_wait_refuses_undo_and_preserves_finished(self):
+        import mobile
+
+        token = self.send(5, "landed")
+        self.finish()
+        waiting, release = Event(), Event()
+        main_thread = get_ident()
+        flock = mobile.fcntl.flock
+
+        def wait_for_inbox_lock(fd, operation):
+            if get_ident() != main_thread:
+                waiting.set()
+                if not release.wait(5):
+                    raise TimeoutError("simulated inbox lock wait was not released")
+            return flock(fd, operation)
+
+        with patch.object(mobile.fcntl, "flock", wait_for_inbox_lock), ThreadPoolExecutor(max_workers=1) as pool:
+            undoing = pool.submit(lambda: self.w.app.test_client().post(
+                "/m/api/undo", json={"action_id": "landed"}, headers=H))
+            try:
+                self.assertTrue(waiting.wait(2))
+                self.write_receipt("20261010-120000", token)
+                self.poll()
+                self.poll()
+            finally:
+                release.set()
+            self.assertEqual(undoing.result(timeout=2).status_code, 409)
+        self.assertEqual(self.decision()["state"], "landed")
+        self.assertTrue(self.day_status()[DAY]["finished"])
+
+    def test_overdue_decisions_are_resendable_in_days_send_and_send_all(self):
+        other_day = "2026/2026-10-02"
+        other, _ = self.w.photo(other_day)
+        self.w.commit()
+        old_token = self.send(3, "retry")
+        self.post("decide", {"day": other_day, "action_id": "bulk", "changes": [
+            {"id": other, "flag": "reject", "via": "card"}]})
+        self.assertEqual(self.post(f"day/{other_day}/send", {})["queued"], 1)
+
+        def first_decision():
+            day = self.c.get(f"/m/api/day/{DAY}").get_json()
+            return next(f["decision"] for s in day["stacks"] for f in s["frames"] if f["id"] == self.row)
+
+        self.assertEqual(self.day_status()[DAY]["unsent"], 0)
+        self.assertNotIn("resendable", first_decision())
+        self.assertEqual(self.post(f"day/{DAY}/send", {})["queued"], 0)
+        with contextlib.closing(self.w.anno()) as con, con:
+            con.execute("UPDATE cull_decisions SET sent_at='2000-01-01T11:00:00'")
+            con.execute("UPDATE cull_decisions SET sent_at=NULL, decided_at='2000-01-01T11:00:00', "
+                        "send_version=NULL WHERE day=?", (other_day,))
+        self.pending.unlink()  # the inbox was archived without the receipt reaching the PC
+        status = self.day_status()
+        self.assertEqual([status[d]["unsent"] for d in (DAY, other_day)], [1, 1])
+        decision = first_decision()
+        self.assertEqual(decision["state"], "queued")
+        self.assertTrue(decision["resendable"])
+        self.assertEqual(self.post(f"day/{DAY}/send", {})["queued"], 1)
+
+        token = next(d["send_version"] for d in self.w.labels("cull_decisions") if d["day"] == DAY)
+        self.assertNotEqual(token, old_token)
+        self.assertNotIn("resendable", first_decision())
+        self.assertEqual(self.post("send", {"days": [DAY, other_day]})["days"], [
+            {"day": DAY, "queued": 0}, {"day": other_day, "queued": 1}])
+        status = self.day_status()
+        self.assertEqual([status[d]["unsent"] for d in (DAY, other_day)], [0, 0])
+        bulk_token = next(d["send_version"] for d in self.w.labels("cull_decisions") if d["day"] == other_day)
+        self.assertIsNotNone(bulk_token)
+        inbox = self.pending.read_text()
+        self.assertIn(token, inbox)
+        self.assertIn(bulk_token, inbox)
+
+        self.write_receipt("20000101-120000", old_token)
+        self.poll()
+        self.poll()
+        self.assertEqual(first_decision()["state"], "queued")
+        self.write_receipt("20000101-120001", token)
+        self.poll()
+        self.poll()
+        self.assertEqual(first_decision()["state"], "landed")
+
+    def test_stalled_inbox_recovery_does_not_block_unrelated_draft_undo(self):
+        self.send(5, "queued-for-recovery")
+        self.post("decide", {"day": DAY, "action_id": "unrelated-draft", "changes": [
+            {"id": self.other_row, "flag": "pick", "via": "card"}]})
+        self.finish()
+        with contextlib.closing(self.w.anno()) as con, con:
+            con.execute("UPDATE cull_decisions SET sent_at='2000-01-01T11:00:00' WHERE state='queued'")
+        self.pending.unlink()
+        (self.applied / "20000101-120000-receipt.tsv").write_text("#cull-receipt v1\n")
+        self.poll()
+        entered, release = Event(), Event()
+        open_path = Path.open
+
+        def stall(path, *args, **kwargs):
+            if path == self.pending and kwargs.get("newline") == "":
+                entered.set()
+                if not release.wait(5):
+                    raise TimeoutError("simulated inbox read was not released")
+            return open_path(path, *args, **kwargs)
+
+        with patch.object(Path, "open", stall), ThreadPoolExecutor(max_workers=2) as pool:
+            recovering = pool.submit(self.poll)
+            try:
+                self.assertTrue(entered.wait(2))
+                undoing = pool.submit(lambda: self.w.app.test_client().post(
+                    "/m/api/undo", json={"action_id": "unrelated-draft"}, headers=H))
+                self.assertEqual(undoing.result(timeout=2).get_json(), {"ok": True})
+                self.assertFalse(self.day_status()[DAY]["finished"])
+            finally:
+                release.set()
+            recovering.result(timeout=2)
+        self.assertIn(self.file, self.pending.read_text())
+
     def test_resending_same_flag_requires_the_new_version(self):
         old = self.send(1, "first note")
         current = self.send(5, "second note")
@@ -301,7 +436,6 @@ class ReceiptPolling(unittest.TestCase):
         self.assertEqual(self.decision()["state"], "landed")
 
     def test_changing_and_malformed_catalogs_and_transient_io(self):
-        from unittest.mock import patch
         catalog = self.applied / "20261010-120000-catalog.tsv"
         bad_stamp = self.applied / "20269999-990000-receipt.tsv"
         bad_encoding = self.applied / "20261011-120000-receipt.tsv"
@@ -343,9 +477,6 @@ class ReceiptPolling(unittest.TestCase):
         self.assertEqual(next(r["rows"] for r in self.w.labels("cull_receipts") if r["name"] == catalog.name), 2)
 
     def test_stalled_report_scan_does_not_block_decide_or_day(self):
-        from concurrent.futures import ThreadPoolExecutor
-        from threading import Event
-        from unittest.mock import patch
         entered, release = Event(), Event()
         iterdir = Path.iterdir
 

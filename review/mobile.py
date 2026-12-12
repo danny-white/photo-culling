@@ -67,6 +67,9 @@ MAX_DAY_ID = 1000
 MAX_DECISION_TEXT = 500
 MAX_CHANGES = 500
 LOST_AFTER = timedelta(seconds=60)  # allow time for a sync to finish archiving its inbox
+RESEND_AFTER = timedelta(hours=3)
+OVERDUE_QUEUED_SQL = "(state='queued' AND COALESCE(sent_at, decided_at)<=?)"
+UNSENT_SQL = f"(state IN ('draft','missing') OR {OVERDUE_QUEUED_SQL})"
 IMG_EDGE = {"thumb": 320, "view": 1616}   # 1616 = the embedded preview's full width
 FACE_EDGE = {"small": 160, "large": 480}  # a face's square picture, in px
 FACE_PAD = 1.3           # a face's picture is its box enlarged by this much, so a little hair and chin show
@@ -158,6 +161,10 @@ VIAS = ("sweep", "card", "burst", "rescue")
 
 def now_iso() -> str:
     return datetime.now().isoformat(timespec="seconds")
+
+
+def resend_cutoff() -> str:
+    return (datetime.now() - RESEND_AFTER).isoformat(timespec="seconds")
 
 
 class InboxUnavailable(RuntimeError):
@@ -374,6 +381,7 @@ def make_blueprint(*, db_ro, anno, pc, cache_dir: Path, static_dir: Path, state_
     backup_status = backup_status if backup_status is not None else state_dir.parent / "backup-status.json"
     state_dir.mkdir(parents=True, exist_ok=True)
     pano_file = state_dir / "pano.json"
+    pano_lock = threading.Lock()
     practice_file = state_dir / "practice.json"
     practice_cache = {"stamp": object(), "items": [], "error": None}
     practice_lock = threading.Lock()
@@ -676,9 +684,16 @@ def make_blueprint(*, db_ro, anno, pc, cache_dir: Path, static_dir: Path, state_
 
     def load_pano() -> dict:
         try:
-            return json.loads(pano_file.read_text())
+            data = json.loads(pano_file.read_text())
         except (OSError, ValueError):
             return {}
+        if not isinstance(data, dict):
+            return {}
+        if data.get("version") == 2:
+            results = data.get("results")
+            return results if isinstance(results, dict) else {}
+        # Older caches also stored False when a source was unavailable.
+        return {key: value for key, value in data.items() if value is True}
 
     # Panoramas shot press by press: stacks.merge_press_sweeps measures each pair of neighbouring
     # presses once, from the 320 px thumbnails this PC keeps (no NAS read), and the result is kept
@@ -776,7 +791,7 @@ def make_blueprint(*, db_ro, anno, pc, cache_dir: Path, static_dir: Path, state_
         todo = [s for s in day_stacks if s["pano_candidate"]]
         if not todo:
             return
-        with lock:
+        with pano_lock:
             known = load_pano()
             changed = False
             for s in todo:
@@ -787,15 +802,21 @@ def make_blueprint(*, db_ro, anno, pc, cache_dir: Path, static_dir: Path, state_
                         same = len({im.size for im in ims}) == 1
                         known[key] = bool(same and stacks.pano_confirmed(
                             [np.asarray(im, dtype=float) for im in ims]))
-                    except Exception:  # unreadable frame: no hint, never an error
-                        known[key] = False
+                    except Exception:  # an incomplete check can be tried on the next open
+                        continue
                     changed = True
                 if known[key]:
                     s["kind"] = "pano"
             if changed:
-                tmp = pano_file.with_suffix(".tmp")
-                tmp.write_text(json.dumps(known))
-                tmp.replace(pano_file)
+                tmp = pano_file.with_name(f"{pano_file.name}.{uuid.uuid4().hex}.tmp")
+                try:
+                    tmp.write_text(json.dumps({"version": 2, "results": known}))
+                    tmp.replace(pano_file)
+                except OSError:
+                    log.warning("could not save %s", pano_file.name, exc_info=True)
+                finally:
+                    with contextlib.suppress(OSError):
+                        tmp.unlink(missing_ok=True)
 
     # ---------------------------------------------------------------- Lightroom round trip
     def inbox_problem() -> str | None:
@@ -1324,8 +1345,8 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
         try:
             decided = {r["day"]: (r["n"], r["sent"], r["landed"], r["conflicts"], r["unsent"]) for r in con.execute(
                 "SELECT day, COUNT(*) n, SUM(state!='draft') sent, SUM(state='landed') landed, "
-                "SUM(state='conflict') conflicts, SUM(state IN ('draft','missing')) unsent "
-                "FROM cull_decisions GROUP BY day")}
+                f"SUM(state='conflict') conflicts, SUM({UNSENT_SQL}) unsent "
+                "FROM cull_decisions GROUP BY day", (resend_cutoff(),))}
             days_state = {r["day"]: dict(r) for r in con.execute("SELECT * FROM cull_days")}
             # what you did in Lightroom: a reject flag rejects; a pick flag or any star rating
             # (without a reject) means you have already been through the photo
@@ -1379,7 +1400,8 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
         try:
             q = ",".join("?" * len(paths))
             dec = {r["path"]: dict(r) for r in con.execute(
-                f"SELECT path, flag, stars, note, state, outcome FROM cull_decisions WHERE path IN ({q})", paths)}
+                f"SELECT path, flag, stars, note, state, outcome, {OVERDUE_QUEUED_SQL} overdue "
+                f"FROM cull_decisions WHERE path IN ({q})", [resend_cutoff(), *paths])}
             ds = con.execute("SELECT * FROM cull_days WHERE day=?", (day,)).fetchone()
             lr = {r["path"]: dict(r) for r in con.execute(
                 "SELECT path, pick, rating, flag_by, stars_by FROM lr_state WHERE day=?", (day,))}
@@ -1413,6 +1435,8 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
                 d = dec.get(path)
                 f["decision"] = ({k: d[k] for k in ("flag", "stars", "note", "state", "outcome")}
                                  if d else None)
+                if d and d["overdue"]:
+                    f["decision"]["resendable"] = True
                 det = details.get(f["id"], {})
                 f["lens"] = det.get("lens")
                 f["caption"] = det.get("caption")
@@ -1501,43 +1525,51 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
         action_id = request.get_json(silent=True).get("action_id")
         if not action_id or not bounded_text(action_id, MAX_ACTION_ID):
             return jsonify({"error": "action_id must be a non-empty string"}), 400
-        with inbox_write_lock(), lock:
-            con = anno_db()
-            try:
-                a = con.execute("SELECT * FROM cull_actions WHERE action_id=?", (action_id,)).fetchone()
-                if not a:
-                    return jsonify({"error": "unknown action"}), 404
-                if a["undone"]:
-                    return jsonify({"ok": True, "replay": True})
-                before = json.loads(a["before"])
-                q = ",".join("?" * len(before))
-                current = [dict(r) for r in con.execute(
-                    f"SELECT path, state FROM cull_decisions WHERE path IN ({q})", list(before))]
-                applied = sum(r["state"] in ("landed", "conflict") for r in current)
-                if applied:
-                    return jsonify({"error": f"{applied} decision(s) from this action are already in Lightroom; "
-                                             "change those there", "applied": applied}), 409
-                restore_queued = [r for r in before.values() if r and r["state"] == "queued"]
-                if restore_queued or any(r["state"] == "queued" for r in current):
-                    problem = inbox_problem()
-                    if problem:
-                        return jsonify({"error": problem + "; nothing was undone"}), 503
-                con.execute("BEGIN IMMEDIATE")
-                withdraw_queued(a["day"], current)
-                for path, row in before.items():
-                    if row is None:
-                        con.execute("DELETE FROM cull_decisions WHERE path=?", (path,))
-                    else:
-                        cols = list(row)
-                        con.execute(
-                            f"INSERT OR REPLACE INTO cull_decisions({','.join(cols)}) VALUES ({','.join('?' * len(cols))})",
-                            [row[c] for c in cols])
-                if restore_queued:
-                    queue_decisions(con, restore_queued, restore=True)
-                con.execute("UPDATE cull_actions SET undone=1 WHERE action_id=?", (action_id,))
-                con.commit()
-            finally:
-                con.close()
+        with lock, contextlib.closing(anno_db()) as con:
+            result = undo_action(con, action_id, inbox_locked=False)
+            if result is not None:
+                return result
+        # An inbox mutation needs the file lock first. Recheck the action under
+        # both locks because a Send, receipt or other Undo could have run since.
+        with inbox_write_lock(), lock, contextlib.closing(anno_db()) as con:
+            return undo_action(con, action_id, inbox_locked=True)
+
+    def undo_action(con, action_id: str, *, inbox_locked: bool):
+        a = con.execute("SELECT * FROM cull_actions WHERE action_id=?", (action_id,)).fetchone()
+        if not a:
+            return jsonify({"error": "unknown action"}), 404
+        if a["undone"]:
+            return jsonify({"ok": True, "replay": True})
+        before = json.loads(a["before"])
+        q = ",".join("?" * len(before))
+        current = [dict(r) for r in con.execute(
+            f"SELECT path, state FROM cull_decisions WHERE path IN ({q})", list(before))]
+        applied = sum(r["state"] in ("landed", "conflict") for r in current)
+        if applied:
+            return jsonify({"error": f"{applied} decision(s) from this action are already in Lightroom; "
+                                     "change those there", "applied": applied}), 409
+        restore_queued = [r for r in before.values() if r and r["state"] == "queued"]
+        if restore_queued or any(r["state"] == "queued" for r in current):
+            if not inbox_locked:
+                return None
+            problem = inbox_problem()
+            if problem:
+                return jsonify({"error": problem + "; nothing was undone"}), 503
+        con.execute("BEGIN IMMEDIATE")
+        withdraw_queued(a["day"], current)
+        for path, row in before.items():
+            if row is None:
+                con.execute("DELETE FROM cull_decisions WHERE path=?", (path,))
+            else:
+                cols = list(row)
+                con.execute(
+                    f"INSERT OR REPLACE INTO cull_decisions({','.join(cols)}) VALUES ({','.join('?' * len(cols))})",
+                    [row[c] for c in cols])
+        if restore_queued:
+            queue_decisions(con, restore_queued, restore=True)
+        con.execute("UPDATE cull_actions SET undone=1 WHERE action_id=?", (action_id,))
+        con.execute("UPDATE cull_days SET finished_at=NULL WHERE day=?", (a["day"],))
+        con.commit()
         return jsonify({"ok": True})
 
     @bp.route("/api/day/<path:day>/progress", methods=["PUT"])
@@ -1593,12 +1625,13 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
         return jsonify({"ok": True, "queued": queued, "file_rows": rows})
 
     def send_days(con, days: list[str]) -> tuple[int, int, dict[str, int]]:
-        """Queue these days' unsent decisions (draft, or missing from the last sync) in one write
-        to the inbox file, and stamp each day sent. Returns (decisions, file rows, per day)."""
+        """Queue these days' unsent decisions in one write to the inbox and stamp each day sent.
+        Returns (decisions, file rows, per day)."""
         per_day, todo = {}, []
+        cutoff = resend_cutoff()
         for day in days:
             rows = [dict(r) for r in con.execute(
-                "SELECT * FROM cull_decisions WHERE day=? AND state IN ('draft','missing')", (day,))]
+                f"SELECT * FROM cull_decisions WHERE day=? AND {UNSENT_SQL}", (day, cutoff))]
             per_day[day] = len(rows)
             todo += rows
         file_rows = queue_decisions(con, todo) if todo else 0

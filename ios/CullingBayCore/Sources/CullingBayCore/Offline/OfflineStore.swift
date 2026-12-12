@@ -48,6 +48,7 @@ public final class OfflineStore: Sendable {
     private struct State {
         var records: [String: OfflineDayRecord]
         var dayRevisions: [String: Int] = [:]
+        var daysRevision = 0
         var protectsUntrackedFiles: Bool
         var canWriteManifest: Bool
     }
@@ -114,7 +115,18 @@ public final class OfflineStore: Sendable {
     /// The last `GET /m/api/days` body; nil if none was saved.
     public func readDays() -> Data? { try? Data(contentsOf: daysURL) }
 
-    public func writeDays(_ data: Data) throws { try Self.write(data, to: daysURL) }
+    public func writeDays(_ data: Data) throws {
+        try state.withLock { _ in try Self.write(data, to: daysURL) }
+    }
+
+    var daysRevision: Int { state.withLock { $0.daysRevision } }
+
+    func writeDays(_ data: Data, atRevision revision: Int) throws {
+        try state.withLock { state in
+            guard state.daysRevision == revision else { return }
+            try Self.write(data, to: daysURL)
+        }
+    }
 
     /// A day's `GET /m/api/day/<day>` body; nil if none was saved.
     public func readDay(_ day: String) -> Data? { try? Data(contentsOf: dayURL(day)) }
@@ -144,6 +156,10 @@ public final class OfflineStore: Sendable {
         guard let day = write.day else { return }
         try state.withLock { state in
             state.dayRevisions[day, default: 0] += 1
+            if case .undo = write {
+                state.daysRevision += 1
+                try clearFinishedInDays(day)
+            }
             guard state.records[day] != nil, let data = readDay(day),
                   var body = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                   var stacks = body["stacks"] as? [[String: Any]]
@@ -164,6 +180,17 @@ public final class OfflineStore: Sendable {
             }
             try Self.write(JSONSerialization.data(withJSONObject: body, options: .sortedKeys), to: dayURL(day))
         }
+    }
+
+    private func clearFinishedInDays(_ day: String) throws {
+        guard let data = readDays(),
+              var body = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              var days = body["days"] as? [[String: Any]],
+              let i = days.firstIndex(where: { $0["day"] as? String == day }),
+              days[i]["finished"] as? Bool == true else { return }
+        days[i]["finished"] = false
+        body["days"] = days
+        try Self.write(JSONSerialization.data(withJSONObject: body, options: .sortedKeys), to: daysURL)
     }
 
     private static func patchDecisions(_ decisions: [Int: Decision?], in stacks: inout [[String: Any]]) throws {
