@@ -78,16 +78,16 @@ class World:
         return cur.lastrowid, path
 
     def add_face(self, person, folder, *, vector=None, photo=None, score=0.9, sharp=100.0, version=None,
-                 caption="a photo", box=(0.3, 0.3, 0.5, 0.55)):
+                 caption="a photo", box=(0.3, 0.3, 0.5, 0.55), box_px=200.0):
         """A face of `person` (None: of nobody in particular) in `folder`, in its own photo unless `photo`
-        is a (rowid, path). Returns its face id."""
+        is a (rowid, path). version=pc.PET_VERSION makes it a pet. Returns its face id."""
         rowid, path = photo or self.photo(folder, caption)
         if vector is None:
             vector = mix(self.rng, [(self.person(person), 1.0)], NOISE) if person else unit(self.rng.normal(size=D))
         cur = self.con.execute(
             "INSERT INTO faces(path, face_version, x0, y0, x1, y1, kps, score, sharp, eye_px, box_px, vector, created_at) "
             "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (path, version or pc.FACE_VERSION, *box, "[]", score, sharp, 40.0, 200.0,
+            (path, version or pc.FACE_VERSION, *box, "[]", score, sharp, 40.0, box_px,
              pc.pack_vector(vector), "2026-01-01T00:00:00+00:00"))
         self.con.execute("INSERT OR REPLACE INTO faces_checked(path, face_version, faces, checked_at) VALUES(?,?,1,'t')",
                          (path, version or pc.FACE_VERSION))
@@ -156,7 +156,8 @@ class World:
         with self.con:
             self.con.execute("DELETE FROM face_groups")
             self.con.executemany("INSERT INTO face_groups(face_id, grp) VALUES(?,?)",
-                                 [(f["id"], of.get(f["id"])) for f in self.faces if f["version"] == pc.FACE_VERSION])
+                                 [(f["id"], of.get(f["id"])) for f in self.faces
+                                  if f["version"] in (pc.FACE_VERSION, pc.PET_VERSION)])
             self.con.execute("DELETE FROM face_groups_meta")
             self.con.executemany("INSERT INTO face_groups_meta(k, v) VALUES(?,?)",
                                  [("faces_count", str(len(self.faces))), ("faces_max_id", str(self.faces[-1]["id"])),

@@ -56,7 +56,7 @@ class FaceGroups(unittest.TestCase):
         con.close()
         m = self.meta()
         self.assertEqual((m["faces_count"], m["faces_max_id"], m["version"]),
-                         (str(len(self.w.faces)), str(self.w.faces[-1]["id"]), "g1"))
+                         (str(len(self.w.faces)), str(self.w.faces[-1]["id"]), "g2"))
         self.assertRegex(m["computed_at"], r"^\d{4}-\d\d-\d\dT[\d:.]+\+00:00$")
 
     def test_people_photographed_together_never_join(self):
@@ -135,9 +135,9 @@ class FaceGroups(unittest.TestCase):
         self.assertIn("Done:", self.w.group()[1])
         self.assertNotEqual(self.meta()["computed_at"], before)
         before = self.meta()["computed_at"]
-        with mock.patch.object(pc, "FACE_GROUP_VERSION", "g2"):
+        with mock.patch.object(pc, "FACE_GROUP_VERSION", "g3"):
             self.assertIn("Done:", self.w.group()[1])
-        self.assertEqual(self.meta()["version"], "g2")
+        self.assertEqual(self.meta()["version"], "g3")
         self.assertNotEqual(self.meta()["computed_at"], before)
 
     def test_a_group_keeps_its_key_when_it_grows_and_every_face_keeps_its_group(self):
@@ -198,7 +198,7 @@ def like(e, parts):
     return (v + np.sqrt(max(left, 0.0)) * e[parts["rest"]]).astype(np.float32)
 
 
-def make_state(vecs, *, grp=None, folder=None, yes=(), no=(), ignored=(), good=None, score=None):
+def make_state(vecs, *, grp=None, folder=None, yes=(), no=(), ignored=(), good=None, score=None, kind=None):
     """A State over faces numbered 1..n (photo id 10 * face id): yes [(face, person)], no [(face, person)];
     good: which faces are good (all, if not given); score: their detector scores. Without 50 faces scoring
     under 0.6 there is no junk direction, so the junk rule is off."""
@@ -207,7 +207,8 @@ def make_state(vecs, *, grp=None, folder=None, yes=(), no=(), ignored=(), good=N
     base = people.Base(ids, ids * 10, np.zeros(n, np.int64) if folder is None else np.array(folder),
                        np.full(n, -1) if grp is None else np.array(grp), np.zeros(n), np.zeros((n, 4), np.float32),
                        np.ones(n, np.float32), np.asarray(vecs, np.float32), "k",
-                       None if good is None else np.array(good, bool), None if score is None else np.array(score, float))
+                       None if good is None else np.array(good, bool), None if score is None else np.array(score, float),
+                       None if kind is None else np.array(kind, np.int8))
     who = {p for _, p in list(yes) + list(no)}
     labels = people.Labels({p: {"name": f"Person {p}", "cover_face": None, "created_at": "t", "updated_at": "t"}
                             for p in who},
@@ -1019,7 +1020,7 @@ class JunkGroups(unittest.TestCase):
         self.ix = w.index()
 
     def mean_vs_junk_dir(self, st, ids):
-        return float(unit(np.mean([self.w.vector(f) for f in ids], axis=0)) @ st.base.junk_dir)
+        return float(unit(np.mean([self.w.vector(f) for f in ids], axis=0)) @ st.base.junk_dir[:D])   # people: the first half
 
     def test_the_numbers_the_rule_rests_on_hold_in_this_library(self):
         st = self.ix.state()
@@ -1076,7 +1077,7 @@ class JunkGroupsWithADominantPerson(JunkGroups):
         st = self.ix.state()
         p0 = self.w.ids("p0")
         self.assertGreater(len(p0) / len(self.w.faces), 0.35)
-        all_mean = unit(st.base.vecs.mean(axis=0))
+        all_mean = unit(st.base.vecs[:, :D].mean(axis=0))
         self.assertGreaterEqual(float(unit(np.mean([self.w.vector(f) for f in p0], axis=0)) @ all_mean), people.JUNK_SIM)
         self.assertLess(self.mean_vs_junk_dir(st, p0), 0.2)
 

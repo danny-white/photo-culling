@@ -513,6 +513,37 @@ class RetryBackoff(WatcherCase):
         self.assertIsNone(self.marker_text(d))
         self.assertEqual(self.log_lines("export FAILED for "), [f"export FAILED for {d} -- leaving unmarked, will retry next poll"])
 
+    def test_the_pets_step_runs_with_its_own_python_between_faces_and_faces_group(self):
+        d = self.folder("2026-10-01")
+        self.assertEqual(self.poll(PETS_PY=self.py, CAPTURE_STATUS=1).returncode, 0)
+        names = self.step_names()
+        self.assertEqual(names[names.index("faces"):names.index("faces") + 3], ["faces", "pets", "faces-group"])
+        self.assertIn(f"photo_cull.py pets --db {self.db} --folder {d} --device auto", self.calls())
+        steps = [json.loads(line) for line in (self.stub / "steps.jsonl").read_text().splitlines()]
+        self.assertEqual([s["step"] for s in steps][3:6], ["faces", "pets", "face groups"])
+        self.assertEqual({s["step_total"] for s in steps}, {11})
+        self.assertEqual([s["step_number"] for s in steps], list(range(1, 12)))
+        self.assertEqual(self.marker_text(d), self.signature(d))
+
+    def test_a_failed_pets_step_is_logged_and_the_folder_still_finishes(self):
+        d = self.folder("2026-10-01")
+        (self.stub / "rc.pets").write_text("1")
+        self.poll(PETS_PY=self.py)
+        self.assertEqual(self.log_lines("pets FAILED for "), [f"pets FAILED for {d} (non-fatal, continuing)"])
+        self.assertEqual(self.marker_text(d), self.signature(d))
+        names = self.step_names()
+        self.assertEqual(names[names.index("pets"):names.index("pets") + 2], ["pets", "faces-group"])
+
+    def test_without_the_pets_python_the_step_is_skipped_with_a_log_line(self):
+        d = self.folder("2026-10-01")
+        gone = self.root / "no-such-venv" / "python"
+        self.assertEqual(self.poll(PETS_PY=gone, CAPTURE_STATUS=1).returncode, 0)
+        self.assertNotIn("pets", self.step_names())
+        self.assertEqual(self.log_lines("pets skipped for "), [f"pets skipped for {d}: no {gone}"])
+        steps = [json.loads(line) for line in (self.stub / "steps.jsonl").read_text().splitlines()]
+        self.assertEqual({s["step_total"] for s in steps}, {10})
+        self.assertEqual(self.marker_text(d), self.signature(d))
+
     def test_a_failed_faces_group_is_logged_and_the_folder_still_finishes(self):
         d = self.folder("2026-10-01")
         (self.stub / "rc.faces-group").write_text("1")

@@ -2291,8 +2291,9 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
                     faces = [
                         (float(f["x0"]), float(f["y0"]), float(f["x1"]), float(f["y1"]), float(f["score"]))
                         for f in con.execute(
-                            "SELECT x0, y0, x1, y1, score FROM faces WHERE path=? AND score >= 0.65",
-                            (r["path"],),
+                            "SELECT x0, y0, x1, y1, score FROM faces WHERE path=? AND score >= 0.65 "
+                            "AND face_version <> ?",      # a pet's box is not a face for the backlit fill
+                            (r["path"], pc.PET_VERSION),
                         )
                     ]
                 except sqlite3.OperationalError:
@@ -2712,7 +2713,8 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
         con = db_ro()
         try:
             r = con.execute("SELECT f.x0, f.y0, f.x1, f.y1, i.path, i.rowid FROM faces f JOIN images i "
-                            "ON i.path = f.path WHERE f.id=? AND f.face_version=?", (fid, pc.FACE_VERSION)).fetchone()
+                            "ON i.path = f.path WHERE f.id=? AND f.face_version IN (?, ?)",
+                            (fid, pc.FACE_VERSION, pc.PET_VERSION)).fetchone()
         finally:
             con.close()
         if not r:

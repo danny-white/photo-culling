@@ -244,7 +244,7 @@ CREATE TABLE IF NOT EXISTS faces (
     score         REAL,                   -- detector confidence
     sharp         REAL,                   -- Laplacian variance of the aligned 112 px face
     eye_px        REAL,                   -- eye distance in source pixels
-    box_px        REAL,                   -- box width in source pixels
+    box_px        REAL,                   -- box width in source pixels (a pet: its crop's longer side at PET_DET_LONG)
     vector        BLOB,                   -- 512 float32, pack_vector()
     created_at    TEXT
 );
@@ -964,7 +964,7 @@ FACE_NMS_IOU = 0.4
 # Face groups (`faces-group`): how the faces of the whole library are clustered into people-to-be.
 # Measured on a 300-photo spike (review/PEOPLE.md): the same person across days sat 0.55-0.88 alike,
 # different people at most 0.24, and sisters photographed together 0.48-0.50.
-FACE_GROUP_VERSION = "g1"
+FACE_GROUP_VERSION = "g2"   # g2: pets (PET_VERSION) are grouped too, apart from people
 FACE_GOOD_SCORE = 0.7    # a good face: detector score at least this ...
 FACE_GOOD_SHARP = 40.0   # ... and aligned-face sharpness at least this. Only good faces are clustered.
 FACE_DAY_CUT = 0.6       # within one folder, good faces join at cosine distance up to this (average linkage)
@@ -1133,6 +1133,128 @@ class Faces:
                 "score": float(scores[i]), "sharp": sharps[i], "eye_px": self.eye_px(kps[i]),
                 "box_px": x1 - x0, "vector": vecs[i]})
         return out
+
+
+# ----------------------------------------------------------------------------
+# Pets: dogs and cats are "faces" of another kind, so the same People screens name and file them.
+# YOLO11m-seg finds the animals (COCO cat 15, dog 16; the masks are not used) on the upright preview
+# shrunk to 1280 px, at confidence 0.25 or more. Each box, padded 8 % each side, is cropped, padded to a
+# square with the ImageNet mean colour and resized to 224 px; DINOv2 ViT-L/14 (fp32: fp16 drifts the
+# vectors) turns the crop into a CLS vector, which the stored projection (mean, 512 PCA components)
+# centres and reduces to a unit 512-d vector, the same BLOB format as a face's. The centring is what lets
+# People's thresholds (AUTO_SIM 0.55 and the rest) and faces-group's cuts work for pets unchanged:
+# measured on a labelled sample, 1.4 % of sightings landed in a group of another pet. A good sighting
+# (for grouping and covers) has score >= PET_GOOD_SCORE and box >= PET_GOOD_PX. The GPU gives the same
+# output as the CPU, 13x faster, in 1.86 GiB at most. Needs torch, ultralytics and timm: venv-pets only.
+# ----------------------------------------------------------------------------
+
+PET_VERSION = "pets-yolo11m-dinov2l-v1"   # face_version of its rows in `faces` and `faces_checked`
+PET_DIR = Path(__file__).resolve().parent / "models" / "pets"   # yolo11m-seg.pt and projection.npz, not in git
+PET_DET_FILE = "yolo11m-seg.pt"
+PET_EMBED_MODEL = "vit_large_patch14_dinov2.lvd142m"   # timm; its weights come from the Hugging Face cache
+PET_DET_LONG = 1280      # detect on the picture shrunk to this long side
+PET_DET_CONF = 0.25
+PET_PAD = 0.08           # the crop is the box plus this share of its size on each side
+PET_MIN_PX = 24          # a crop with a side under this is dropped
+PET_SIZE = 224           # the embedder's input
+PET_FILL = (124, 116, 104)   # ImageNet mean x 255, rounded: the square's padding
+PET_GOOD_SCORE = 0.5     # a good pet sighting: detector confidence at least this ...
+PET_GOOD_PX = 96         # ... and box_px at least this. A pet's box_px is the padded crop's longer side in the
+                         # PET_DET_LONG detection picture, the detail the embedder had (as measured on the sample);
+                         # a face's is the box width in source pixels
+PET_CLASSES = {15: "cat", 16: "dog"}
+PET_MEM_FREE = 2.5 * 2 ** 30   # "auto" picks the GPU only with this much of it free
+
+
+def pet_project(v, mean, components) -> np.ndarray:
+    """The stored pet vector: normalise((v - mean) @ components.T), unit float32 rows. `v` holds DINOv2's
+    L2-normalised CLS vectors (n x 1024), `mean` is (1024,) and `components` (512, 1024)."""
+    p = (np.asarray(v, np.float32) - mean) @ components.T
+    return (p / np.maximum(np.linalg.norm(p, axis=-1, keepdims=True), 1e-12)).astype(np.float32)
+
+
+def pet_square(im: Image.Image) -> Image.Image:
+    """`im` centred on a PET_FILL square (its longer side) and resized to the embedder's PET_SIZE."""
+    w, h = im.size
+    side = max(w, h)
+    sq = Image.new("RGB", (side, side), PET_FILL)
+    sq.paste(im, ((side - w) // 2, (side - h) // 2))
+    return sq.resize((PET_SIZE, PET_SIZE), Image.BICUBIC)
+
+
+class Pets:
+    """Dogs and cats in a picture: find() takes an upright RGB picture and returns one dict per animal, with
+    the columns of a `faces` row. The models load on first use (load()), and torch, ultralytics and timm
+    are imported only then, so photo_cull still runs without them. `device`: "auto" (the GPU when it has
+    PET_MEM_FREE free, else the CPU), "cuda" or "cpu". Runs are thread-safe (one at a time)."""
+
+    def __init__(self, device: str = "auto", model_dir: Path = PET_DIR):
+        self.dir, self.want, self.device = Path(model_dir), device, None
+        self._det = self._emb = self._proj = self._torch = None
+        self._lock = threading.Lock()      # loading
+        self._run = threading.Lock()       # the models themselves
+
+    def load(self) -> str:
+        """Load the models if they are not (ImportError if torch, ultralytics or timm is missing) and
+        return the device they run on."""
+        with self._lock:
+            if self._det is None:
+                import timm
+                import torch
+                from ultralytics import YOLO
+                dev = self.want
+                if dev == "auto":
+                    dev = "cuda" if torch.cuda.is_available() and torch.cuda.mem_get_info()[0] >= PET_MEM_FREE else "cpu"
+                emb = timm.create_model(PET_EMBED_MODEL, pretrained=True, num_classes=0, img_size=PET_SIZE)
+                z = np.load(self.dir / "projection.npz")
+                self._proj = (z["mean"].astype(np.float32), z["components"].astype(np.float32))
+                self._emb = emb.eval().to(dev, torch.float32)
+                self._torch, self.device = torch, dev
+                self._det = YOLO(str(self.dir / PET_DET_FILE))
+        return self.device
+
+    def embed(self, crops) -> np.ndarray:
+        """Unit 512-d vectors (n x 512) for the 224 px square crops, in one forward pass."""
+        if not crops:
+            return np.zeros((0, 512), np.float32)
+        mean, std = np.array([0.485, 0.456, 0.406], np.float32), np.array([0.229, 0.224, 0.225], np.float32)
+        a = (np.stack([np.asarray(c, np.float32) / 255.0 for c in crops]) - mean) / std
+        torch = self._torch
+        with self._run, torch.inference_mode():
+            x = torch.from_numpy(a.transpose(0, 3, 1, 2).copy()).to(self.device, torch.float32)
+            cls = self._emb.forward_features(x)[:, 0].float().cpu().numpy()
+        cls /= np.linalg.norm(cls, axis=1, keepdims=True)
+        return pet_project(cls, *self._proj)
+
+    def find(self, im: Image.Image) -> "list[dict]":
+        """Every cat and dog in `im` (upright RGB): box as fractions of the picture (the detector's own, not
+        the padded crop's), the detector's confidence as score, the crop's sharpness, box_px (the padded crop's
+        longer side in the detection picture: see PET_GOOD_PX), the vector, and `species` ("cat" or "dog").
+        kps and eye_px are None."""
+        self.load()
+        small = im.copy()
+        small.thumbnail((PET_DET_LONG, PET_DET_LONG))
+        W, H = small.size
+        with self._run:
+            res = self._det.predict(small, imgsz=PET_DET_LONG, conf=PET_DET_CONF, classes=list(PET_CLASSES),
+                                    verbose=False, device=self.device)[0]
+            boxes, conf, cls = (t.cpu().numpy() for t in (res.boxes.xyxy, res.boxes.conf, res.boxes.cls))
+        found, crops = [], []
+        for (x0, y0, x1, y1), c, k in zip(boxes, conf, cls):
+            px, py = (x1 - x0) * PET_PAD, (y1 - y0) * PET_PAD
+            crop_box = (int(max(0, x0 - px)), int(max(0, y0 - py)), int(min(W, x1 + px)), int(min(H, y1 + py)))
+            if min(crop_box[2] - crop_box[0], crop_box[3] - crop_box[1]) < PET_MIN_PX:
+                continue
+            sq = pet_square(small.crop(crop_box))
+            crops.append(sq)
+            found.append({"box": [min(1.0, max(0.0, float(v))) for v in (x0 / W, y0 / H, x1 / W, y1 / H)],
+                          "kps": None, "score": float(c), "sharp": Faces.sharpness(sq), "eye_px": None,
+                          "box_px": float(max(crop_box[2] - crop_box[0], crop_box[3] - crop_box[1])),
+                          "species": PET_CLASSES[int(k)]})
+        for f, v in zip(found, self.embed(crops)):
+            f["vector"] = v
+        return found
+
 
 
 # ----------------------------------------------------------------------------
@@ -2361,6 +2483,89 @@ def cmd_faces(args):
         sys.exit(1)
 
 
+def cmd_pets(args):
+    """Every dog and cat in each `ok` image into `faces` (face_version PET_VERSION), as the `faces` step
+    does for people: box, quality numbers and a 512-d vector, for Culling Bay's People. Reads each photo's
+    embedded preview as `faces` does; needs torch, ultralytics and timm (venv-pets/bin/python). A photo
+    checked with no animals still gets a `faces_checked` row, so the run is resumable. A photo that errors
+    gets none, so a later run retries it. Newest first."""
+    if not args.db.exists():
+        sys.exit(f"No database at {args.db}. Run `photo_cull.py run <folder>` first.")
+    missing = [f for f in (PET_DET_FILE, "projection.npz") if not (PET_DIR / f).exists()]
+    if missing:
+        sys.exit(f"No pet model files in {PET_DIR}: missing {', '.join(missing)}.")
+    from concurrent.futures import ThreadPoolExecutor
+    pets = Pets(device=args.device)
+    try:
+        device = pets.load()
+    except ImportError as e:
+        sys.exit(f"Pets need torch, ultralytics and timm ({e}). Run it with venv-pets/bin/python "
+                 f"(how to build it: requirements-pets.txt).")
+    conn = connect(args.db)
+    folders = [Path(f).resolve() for f in args.folder] if args.folder else None
+    done_paths = set() if args.force else {r["path"] for r in conn.execute(
+        "SELECT path FROM faces_checked WHERE face_version=?", (PET_VERSION,))}
+    paths = [r["path"] for r in conn.execute("SELECT path FROM images WHERE status='ok' ORDER BY path DESC")
+             if r["path"] not in done_paths]
+    if folders:
+        paths = [p for p in paths if any(_is_under(Path(p), f) for f in folders)]
+    if args.limit:
+        paths = paths[: args.limit]
+    if not paths:
+        print(f"Nothing to check (all ok images already at {PET_VERSION}).")
+        return
+    print(f"Finding pets in {len(paths)} picture(s) with {PET_VERSION} on {device} ({args.workers} readers) -> faces.")
+
+    def load(p):
+        try:
+            return p, load_source(Path(p)), None
+        except Exception as e:  # noqa: BLE001
+            return p, None, e
+
+    done = errs = nfound = 0
+    t0 = time.time()
+    chunk = 16   # read ahead a chunk at a time, so loaded pictures never pile up in memory
+    with ThreadPoolExecutor(args.workers) as ex:
+        for start in range(0, len(paths), chunk):
+            found = []   # (path, its animals) for the photos that read and ran well this chunk
+            for p, im, err in ex.map(load, paths[start:start + chunk]):
+                if err is None:
+                    try:
+                        found.append((p, pets.find(im)))
+                    except Exception as e:  # noqa: BLE001
+                        err = e
+                if err is not None:
+                    errs += 1
+                    print(f"{Path(p).name:24s} -> ERROR {_exc_text(err)[:70]}")
+                    continue
+            # one short write per chunk, rows and checked rows together, as in cmd_faces
+            now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            with conn:
+                for p, animals in found:
+                    if args.force:   # the one case that changes face ids: the photo's old rows go, new ones come
+                        conn.execute("DELETE FROM faces WHERE path=? AND face_version=?", (p, PET_VERSION))
+                    elif conn.execute("SELECT 1 FROM faces_checked WHERE path=? AND face_version=?",
+                                      (p, PET_VERSION)).fetchone():
+                        continue   # another run checked it meanwhile: keep its face ids
+                    conn.executemany(
+                        "INSERT INTO faces(path, face_version, x0, y0, x1, y1, kps, score, sharp, eye_px, box_px, "
+                        "vector, created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        [(p, PET_VERSION, *a["box"], None, a["score"], a["sharp"], None, a["box_px"],
+                          pack_vector(a["vector"]), now) for a in animals])
+                    conn.execute("INSERT OR REPLACE INTO faces_checked(path, face_version, faces, checked_at) "
+                                 "VALUES(?,?,?,?)", (p, PET_VERSION, len(animals), now))
+                    done += 1
+                    nfound += len(animals)
+            n = min(start + chunk, len(paths))
+            if n % 128 == 0 or n == len(paths):
+                elapsed = time.time() - t0
+                print(f"[{n}/{len(paths)}] checked  ({elapsed / n * 1000:.0f}ms/photo, {nfound} animals so far, "
+                      f"ETA {_fmt_eta(elapsed / n * (len(paths) - n))})", flush=True)
+    print(f"\nDone: {done} ok / {errs} error, {nfound} animals, in {_fmt_eta(time.time() - t0)}.")
+    if errs:   # non-zero, so the ingest watcher logs "pets FAILED"
+        sys.exit(1)
+
+
 def group_faces(vecs: np.ndarray, folders: np.ndarray, good: np.ndarray, ids: np.ndarray, say=lambda msg: None):
     """Cluster faces into groups: (grp, stats). `vecs` are the faces' unit vectors (n x 512), `folders`
     an int per face for the folder (day) it was shot in, `good` which faces are clustered at all and
@@ -2447,10 +2652,12 @@ def group_faces(vecs: np.ndarray, folders: np.ndarray, good: np.ndarray, ids: np
 
 
 def cmd_faces_group(args):
-    """Group every face at FACE_VERSION by who it looks like (see group_faces) into `face_groups`, which
-    the review server's People index reads. It never reads what Danny named, so a rerun can't undo a
-    correction. It looks at the whole library, not a folder, because a new shoot can join an old group.
-    Skipped when the faces are the same as at the last run (same count and highest id), unless --force."""
+    """Group every face at FACE_VERSION, and every pet at PET_VERSION, by who it looks like (see group_faces)
+    into `face_groups`, which the review server's People index reads. People and pets are grouped apart
+    (each version on its own, with its own idea of a good sighting) and written in one transaction. It never
+    reads what Danny named, so a rerun can't undo a correction. It looks at the whole library, not a folder,
+    because a new shoot can join an old group. Skipped when the faces and pets are the same as at the last
+    run (same counts and highest ids), unless --force."""
     if not args.db.exists():
         sys.exit(f"No database at {args.db}. Run `photo_cull.py run <folder>` first.")
     conn = connect(args.db)
@@ -2460,25 +2667,17 @@ def cmd_faces_group(args):
         conn.close()
 
 
-def _faces_group(conn, args):
-    t0 = time.time()
-    count, top = conn.execute("SELECT COUNT(*), MAX(id) FROM faces WHERE face_version=?", (FACE_VERSION,)).fetchone()
-    if not count:
-        print(f"No faces at {FACE_VERSION} yet. Run `faces` first.")
-        return
-    meta = {r["k"]: r["v"] for r in conn.execute("SELECT k, v FROM face_groups_meta")}
-    if (not args.force and meta.get("version") == FACE_GROUP_VERSION and meta.get("faces_count") == str(count)
-            and meta.get("faces_max_id") == str(top)):
-        print(f"Nothing to do: the {count} faces are as they were at the last grouping ({meta.get('computed_at')}).")
-        return
-
-    print(f"Loading {count} faces ...", flush=True)
-    ids, scores, sharps, folder_of = [], [], [], []
+def _group_version(conn, version: str, pet: bool, count: int, noun: str):
+    """(ids, grp) for the `count` faces at `version`: loaded, judged good (a person's face by detector score
+    and sharpness, a pet by score and box_px) and grouped with group_faces. `noun` names them in the
+    progress lines (the pets' stage lines start with it)."""
+    print(f"Loading {count} {noun} ...", flush=True)
+    ids, scores, quality, folder_of = [], [], [], []   # quality: a pet's box_px, a face's sharpness
     vecs = np.zeros((count + 4096, 512), np.float32)   # the backfill may add rows while we read: room for a few
     folders: dict[str, int] = {}
     n = 0
-    for r in conn.execute("SELECT id, path, score, sharp, vector FROM faces WHERE face_version=? ORDER BY id",
-                          (FACE_VERSION,)):
+    for r in conn.execute("SELECT id, path, score, sharp, box_px, vector FROM faces WHERE face_version=? ORDER BY id",
+                          (version,)):
         if n == len(vecs):
             vecs = np.concatenate([vecs, np.zeros_like(vecs)])
         blob, usable = r["vector"], r["vector"] is not None and len(r["vector"]) == 512 * 4
@@ -2486,30 +2685,63 @@ def _faces_group(conn, args):
             vecs[n] = unpack_vector(blob)
         ids.append(r["id"])
         scores.append(r["score"] if usable and r["score"] is not None else -1.0)   # no vector, or no score: never "good"
-        sharps.append(r["sharp"] if r["sharp"] is not None else -1.0)
+        q = r["box_px"] if pet else r["sharp"]
+        quality.append(q if q is not None else -1.0)
         folder_of.append(folders.setdefault(os.path.dirname(r["path"]), len(folders)))
         n += 1
     vecs = vecs[:n]
-    ids, scores, sharps, folder_of = (np.array(a) for a in (ids, scores, sharps, folder_of))
+    ids, scores, quality, folder_of = (np.array(a) for a in (ids, scores, quality, folder_of))
     norms = np.linalg.norm(vecs, axis=1)
     vecs /= np.maximum(norms, 1e-12)[:, None]
-    good = (scores >= FACE_GOOD_SCORE) & (sharps >= FACE_GOOD_SHARP) & (norms > 0)
-    print(f"Grouping {n} faces ({int(good.sum())} good) from {len(folders)} folders.", flush=True)
+    if pet:
+        good = (scores >= PET_GOOD_SCORE) & (quality >= PET_GOOD_PX) & (norms > 0)
+    else:
+        good = (scores >= FACE_GOOD_SCORE) & (quality >= FACE_GOOD_SHARP) & (norms > 0)
+    print(f"Grouping {n} {noun} ({int(good.sum())} good) from {len(folders)} folders.", flush=True)
+    say = (lambda m: print(f"pets {m}", flush=True)) if pet else (lambda m: print(m, flush=True))
+    grp, _ = group_faces(vecs, folder_of, good, ids, say=say)
+    return ids, grp
 
-    grp, _ = group_faces(vecs, folder_of, good, ids, say=lambda m: print(m, flush=True))
 
-    sizes = np.unique(grp[grp >= 0], return_counts=True)[1]
+def _faces_group(conn, args):
+    t0 = time.time()
+    count, top = conn.execute("SELECT COUNT(*), COALESCE(MAX(id), 0) FROM faces WHERE face_version=?",
+                              (FACE_VERSION,)).fetchone()
+    pcount, ptop = conn.execute("SELECT COUNT(*), COALESCE(MAX(id), 0) FROM faces WHERE face_version=?",
+                                (PET_VERSION,)).fetchone()
+    if not count and not pcount:
+        print(f"No faces at {FACE_VERSION} yet. Run `faces` first.")
+        return
+    meta = {r["k"]: r["v"] for r in conn.execute("SELECT k, v FROM face_groups_meta")}
+    if (not args.force and meta.get("version") == FACE_GROUP_VERSION and meta.get("faces_count") == str(count)
+            and meta.get("faces_max_id") == str(top) and meta.get("pets_count") == str(pcount)
+            and meta.get("pets_max_id") == str(ptop)):
+        what = f"{count} faces" + (f" and {pcount} pets" if pcount else "")
+        print(f"Nothing to do: the {what} are as they were at the last grouping ({meta.get('computed_at')}).")
+        return
+
+    groups = []   # (ids, grp, noun) per version that has any faces
+    if count:
+        groups.append((*_group_version(conn, FACE_VERSION, False, count, "faces"), "faces"))
+    if pcount:
+        groups.append((*_group_version(conn, PET_VERSION, True, pcount, "pets"), "pets"))
+    ids_of = {noun: ids for ids, _, noun in groups}
+    n, pn = len(ids_of.get("faces", ())), len(ids_of.get("pets", ()))
+
     computed_at = datetime.now(timezone.utc).isoformat(timespec="microseconds")   # a rerun in the same second still differs
     with conn:   # one transaction: the server sees the old grouping or the new one, never half
         conn.execute("DELETE FROM face_groups")
         conn.executemany("INSERT INTO face_groups(face_id, grp) VALUES(?,?)",
-                         [(int(i), int(g) if g >= 0 else None) for i, g in zip(ids, grp)])
+                         [(int(i), int(g) if g >= 0 else None) for ids, grp, _ in groups for i, g in zip(ids, grp)])
         conn.execute("DELETE FROM face_groups_meta")
         conn.executemany("INSERT INTO face_groups_meta(k, v) VALUES(?,?)",
-                         [("faces_count", str(n)), ("faces_max_id", str(int(ids.max()))),
+                         [("faces_count", str(n)), ("faces_max_id", str(int(ids_of["faces"].max()) if n else 0)),
+                          ("pets_count", str(pn)), ("pets_max_id", str(int(ids_of["pets"].max()) if pn else 0)),
                           ("version", FACE_GROUP_VERSION), ("computed_at", computed_at)])
-    print(f"\nDone: {len(sizes)} groups ({int((sizes >= 3).sum())} with 3 or more faces), "
-          f"{int(sizes.sum())} of {n} faces grouped, in {_fmt_eta(time.time() - t0)}.")
+    for ids, grp, noun in groups:
+        sizes = np.unique(grp[grp >= 0], return_counts=True)[1]
+        print(f"\nDone: {len(sizes)} {'' if noun == 'faces' else 'pet '}groups ({int((sizes >= 3).sum())} with 3 or more faces), "
+              f"{int(sizes.sum())} of {len(ids)} {noun} grouped, in {_fmt_eta(time.time() - t0)}.")
 
 
 # ----------------------------------------------------------------------------
@@ -3062,6 +3294,20 @@ def build_parser() -> argparse.ArgumentParser:
                          "inserted, which CHANGES THEIR FACE IDS (people and labels in annotations.db point "
                          "at them). Default: skip them, so a killed run resumes for free.")
     fa.set_defaults(func=cmd_faces)
+
+    pe = sub.add_parser("pets", help="Find every dog and cat in each ok image and store its vector into "
+                        "`faces` (face_version PET_VERSION), for People. Needs venv-pets/bin/python.")
+    pe.add_argument("--db", type=Path, default=Path(DB_DEFAULT))
+    pe.add_argument("--folder", type=Path, nargs="+", metavar="DIR", help="Limit to these folders.")
+    pe.add_argument("--limit", type=int, help="Check at most N images.")
+    pe.add_argument("--workers", type=int, default=4, help="Photos read from disk at once (default 4).")
+    pe.add_argument("--device", choices=("auto", "cuda", "cpu"), default="auto",
+                    help="Where the models run: auto = the GPU if it has 2.5 GiB free, else the CPU (default).")
+    pe.add_argument("--force", action="store_true",
+                    help="Check photos already done too: their old pet rows are deleted and fresh ones "
+                         "inserted, which CHANGES THEIR FACE IDS (labels in annotations.db point at them). "
+                         "Default: skip them, so a killed run resumes for free.")
+    pe.set_defaults(func=cmd_pets)
 
     fg = sub.add_parser("faces-group", help="Group every face (from `faces`) by who it looks like into "
                         "`face_groups`, for Culling Bay's People. Skipped when no face was added.")

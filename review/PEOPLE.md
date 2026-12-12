@@ -40,9 +40,33 @@ aligned 112 px face). In the spike, 685 of 1,458 faces were good.
 4. **Write.** `face_groups(face_id INTEGER PRIMARY KEY, grp INTEGER)` is rewritten in one
    transaction. `grp` is the smallest face id in the group, a key that stays put while the
    group's oldest face stays in it. Write `face_groups_meta(k TEXT PRIMARY KEY, v TEXT)` with
-   `faces_count`, `faces_max_id`, `version` (`FACE_GROUP_VERSION = "g1"`) and `computed_at`.
-   Skip the run when `faces_count` and `faces_max_id` are unchanged, unless `--force`.
-5. The watcher runs it after the `faces` step, non-fatal.
+   `faces_count`, `faces_max_id`, `pets_count`, `pets_max_id`, `version` (`FACE_GROUP_VERSION = "g2"`)
+   and `computed_at`. Skip the run when those counts and ids are unchanged, unless `--force`.
+5. The watcher runs it after the `faces` and `pets` steps, non-fatal.
+
+## Pets (`photo_cull.py pets`)
+
+Dogs and cats are faces of another kind: `pets` writes them into `faces` with `face_version =
+PET_VERSION`, and from there the same naming, "Is this <name>?", groups and fix screens apply. The iOS
+app sees more faces and groups, nothing new.
+
+- **Find and embed.** YOLO11m-seg (COCO cat and dog) on the upright preview shrunk to 1280 px, confidence
+  0.25 or more; the box padded 8 %, padded to a square with the ImageNet mean colour, 224 px; DINOv2
+  ViT-L/14 in fp32; the CLS vector centred and cut to 512 dimensions by `models/pets/projection.npz`
+  (`pet_project` in photo_cull.py), then made unit length. The centring is why People's thresholds
+  (0.55 and the rest) and faces-group's cuts work for pets unchanged. `kps` and `eye_px` are NULL; `sharp`
+  is the crop's Laplacian variance, but nothing compares it with a face's.
+- **Good sighting** (grouping, covers): `score >= 0.5` and `box_px >= 96`. A pet's cover is `score *
+  min(box_px, 400) / 400`.
+- **Grouping.** `faces-group` groups each version on its own with the same `group_faces`, so people group
+  exactly as before. Group keys are smallest face ids, so the two never collide.
+- **Never mixed.** In the index (`people.py`) a vector is 1024 wide: a person's face in columns 0..511, a
+  pet in 512..1023, the other half zero. A pet and a person score exactly 0 against each other, so no
+  rule can file or suggest one as the other. The junk direction is built from people's faces only.
+- **Run it** with `venv-pets/bin/python photo_cull.py pets --device auto` (the whole library, newest
+  first, resumable; `--folder` limits it). `auto` uses the GPU when 2.5 GiB of it is free, else the CPU.
+  The watcher runs it per folder before `faces-group`, if `venv-pets` exists. Build the venv from
+  `requirements-pets.txt`. Model files live in `models/pets` (not in git).
 
 ## Labels (annotations.db, `review/mobile.py` SCHEMA or the people module's own)
 

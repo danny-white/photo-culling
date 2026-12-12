@@ -1,0 +1,12 @@
+# The venv for `photo_cull.py pets` (dogs and cats in People): Python 3.12 with torch, which the main venv
+# (Python 3.14) has no wheels for. Only the pets step uses it; every other command runs in ./venv.
+#   uv venv --python 3.12 venv-pets
+#   uv pip install --python venv-pets/bin/python torch torchvision --index-url https://download.pytorch.org/whl/cu130
+#   uv pip install --python venv-pets/bin/python -r requirements-pets.txt
+# Run:  venv-pets/bin/python photo_cull.py pets --db trial_out/trial.db --device auto
+# Model files: models/pets/yolo11m-seg.pt and models/pets/projection.npz (not in git; see review/PEOPLE.md).
+# DINOv2's weights come from the Hugging Face cache (~/.cache/huggingface) the first time timm asks.
+-r requirements.txt
+ultralytics
+timm
+huggingface_hub

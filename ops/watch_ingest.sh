@@ -57,6 +57,7 @@ INBOX_SOURCE=${INBOX_SOURCE:-//mycloud/Passport/AICullInbox}   # what /proc/moun
 MARKERS=${MARKERS:-$PROJ/trial_out/ingest_markers}     # one file per shoot folder we've synced
 LOG=${LOG:-$PROJ/trial_out/ingest_watch.log}
 PY=${PY:-./venv/bin/python}                            # run from $PROJ, so this is the venv's Python
+PETS_PY=${PETS_PY:-./venv-pets/bin/python}             # the venv with torch, for the `pets` step (skipped if absent)
 CHECK_MOUNT=${CHECK_MOUNT:-1}                          # 0 skips both mount guards: for tests only
 STABLE_MINUTES=${STABLE_MINUTES:-15}                   # a folder must be quiet this long before we touch it
 NOTIFY_EMAIL=${NOTIFY_EMAIL:-97danny.white@gmail.com}  # emailed via msmtp (~/.msmtprc) when a poll finishes folders
@@ -65,11 +66,13 @@ DRY_RUN=${DRY_RUN:-0}                                  # 1: log what would happe
 FULL_SCAN_EVERY=$((24 * 3600))   # seconds between passes that take every folder's signature
 HEARTBEAT_EVERY=3600             # seconds between "poll:" lines on a poll that processed nothing
 SECONDS=0
+STEP_TOTAL=10                    # the steps a visit runs, for the status file; the pets step is the 11th when it runs
 
 STATUS_HELPER=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/ingest_status.py
 STATUS=$(dirname -- "$DB")/ingest-status.json
 [ "$DRY_RUN" = 1 ] || mkdir -p "$MARKERS"
 cd "$PROJ" || exit 1
+if [ -x "$PETS_PY" ]; then STEP_TOTAL=11; fi
 log() {
     local line
     line="[$(date -Is)] $*"
@@ -87,7 +90,7 @@ run_step() {
     local step=$1
     shift
     step_number=$((step_number + 1))
-    "$PY" "$STATUS_HELPER" "$STATUS" running "$name" "$started_at" "$step" "$step_number" 10 \
+    "$PY" "$STATUS_HELPER" "$STATUS" running "$name" "$started_at" "$step" "$step_number" "$STEP_TOTAL" \
         "$LOG" "$@" >> "$LOG" 2>&1
 }
 
@@ -403,6 +406,17 @@ for folder in "${todo[@]}"; do
     # Not fatal; `faces` with no --folder backfills.
     if ! run_step faces "$PY" photo_cull.py faces --db "$DB" --folder "$folder"; then
         log "faces FAILED for $folder (non-fatal, continuing)"
+    fi
+
+    # Best-effort pet finding (dogs and cats; YOLO + DINOv2, on the GPU when it has room), so People can
+    # name and group them like faces. It needs torch, which only venv-pets has; without it the step is
+    # skipped. Not fatal; `pets` with no --folder backfills.
+    if [ -x "$PETS_PY" ]; then
+        if ! run_step pets "$PETS_PY" photo_cull.py pets --db "$DB" --folder "$folder" --device auto; then
+            log "pets FAILED for $folder (non-fatal, continuing)"
+        fi
+    else
+        log "pets skipped for $folder: no $PETS_PY"
     fi
 
     # Best-effort grouping of faces into people-to-be. It looks at the whole library, not this folder

@@ -1,6 +1,9 @@
 """People for Culling Bay: who is in which photo, from three layers (design: review/PEOPLE.md).
 
-    faces         trial.db `faces`: each face's box, quality and 512-d vector (photo_cull.py faces)
+    faces         trial.db `faces`: each face's box, quality and 512-d vector (photo_cull.py faces). Dogs and
+                  cats are faces of another kind: `photo_cull.py pets` writes them into the same table
+                  (face_version PET_VERSION), faces-group groups them apart from people, and everything
+                  below treats them like faces, except that a pet is never compared with a person
     face groups   trial.db `face_groups`: label-blind clusters of every face (photo_cull.py faces-group)
     labels        annotations.db `people`, `face_yes`, `face_no`, `face_ignored`: only what Danny said
 
@@ -77,6 +80,9 @@ FACES_PAGE_MAX = 500
 NAME_MAX = 80
 REFRESH_S = 30           # how often the grouping run's stamp is looked at
 EMPTY = np.zeros(0, np.int64)
+VEC_DIM = 1024           # a vector in the index: human faces fill columns 0..511 and pets 512..1023, the other half
+                         # zero, so a pet and a person never score against each other (their cosine is exactly 0)
+KIND_FACE, KIND_PET = 0, 1
 LR_FILE = "people.tsv"       # what the Lightroom plug-in reads from the inbox
 LR_HEADER = "#people v1"     # the plug-in tells the file from pending.tsv and cull-decisions.tsv by this line
 FEED_DEBOUNCE_S = 10.0       # people.tsv is written this long after the last change
@@ -135,6 +141,12 @@ def person_score(vecs: np.ndarray, confirmed: np.ndarray, chunk: int = 8192) -> 
     (rows of `vecs` listed in `confirmed`, in face-id order; a fixed spread of MAX_CONFIRMED if more).
     With fewer than TOP_K confirmed faces, the mean of all of them. float32, one per face."""
     ref = vecs[confirmed[spread(len(confirmed))]]
+    half = VEC_DIM // 2
+    if vecs.shape[1] == VEC_DIM:             # one kind only among the references: the other half scores 0 anyway
+        if not ref[:, half:].any():
+            vecs, ref = vecs[:, :half], ref[:, :half]
+        elif not ref[:, :half].any():
+            vecs, ref = vecs[:, half:], ref[:, half:]
     m = len(ref)
     k = min(TOP_K, m)
     out = np.empty(len(vecs), np.float32)
@@ -218,16 +230,20 @@ class Base:
     """The faces as trial.db held them at the last grouping run, in face-id order. Never changed after
     it is built, so States made from it share it."""
 
-    def __init__(self, ids, photo, folder, grp, ts, box, quality, vecs, key, good=None, score=None):
+    def __init__(self, ids, photo, folder, grp, ts, box, quality, vecs, key, good=None, score=None, kind=None):
         """good: which faces are good (detector score and sharpness, as faces-group counts them); all of them
-        if not given. score: each face's detector score. junk_dir: the unit mean of the vectors of the faces
-        scoring under JUNK_SCORE, the direction junk shares; None unless there are JUNK_MIN_LOW of them (or no
-        scores were given), and then no group is judged by it."""
+        if not given. score: each face's detector score. kind: KIND_FACE or KIND_PET per face (all faces if not
+        given); vecs is VEC_DIM wide when pets are in it, each kind in its own half. junk_dir: the unit mean of the
+        vectors of the human faces scoring under JUNK_SCORE (a pet's score is not a face's), the direction junk
+        shares; None unless there are JUNK_MIN_LOW of them (or no scores were given), and then no group is judged
+        by it."""
         self.ids, self.photo, self.folder, self.grp, self.ts = ids, photo, folder, grp, ts
         self.box, self.quality, self.vecs, self.key = box, quality, vecs, key
         self.good = np.ones(len(ids), bool) if good is None else good
+        self.kind = np.full(len(ids), KIND_FACE, np.int8) if kind is None else kind
         self.junk_dir = None
         low = np.zeros(len(ids), bool) if score is None else score < JUNK_SCORE      # a missing score (NaN) is not low
+        low &= self.kind == KIND_FACE
         if low.sum() >= JUNK_MIN_LOW:
             mean = vecs[low].mean(axis=0, dtype=np.float64)
             if np.linalg.norm(mean) > 0:
@@ -248,7 +264,7 @@ class Base:
     def empty(cls, key=None):
         z = np.zeros(0, np.int64)
         return cls(z, z, z, z, np.zeros(0), np.zeros((0, 4), np.float32), np.zeros(0, np.float32),
-                   np.zeros((0, 512), np.float32), key)
+                   np.zeros((0, VEC_DIM), np.float32), key)
 
 
 class Labels:
@@ -457,31 +473,38 @@ class PeopleIndex:
                 total = con.execute("SELECT COUNT(*) FROM face_groups").fetchone()[0]
             except sqlite3.OperationalError:
                 return Base.empty(key)
-            vecs = np.zeros((total + 1024, 512), np.float32)
-            cols = {k: [] for k in ("ids", "photo", "folder", "grp", "ts", "box", "quality", "good", "score")}
+            vecs = np.zeros((total + 1024, VEC_DIM), np.float32)
+            cols = {k: [] for k in ("ids", "photo", "folder", "grp", "ts", "box", "quality", "good", "score", "kind")}
             folders: dict[str, int] = {}
             n = 0
             for r in con.execute(
                     "SELECT f.id, i.rowid, f.path, g.grp, i.capture_ts, f.x0, f.y0, f.x1, f.y1, f.score, f.sharp, "
-                    "f.box_px, f.vector FROM face_groups g JOIN faces f ON f.id = g.face_id "
-                    "JOIN images i ON i.path = f.path WHERE f.face_version = ? AND i.status = 'ok' ORDER BY f.id",
-                    (self.pc.FACE_VERSION,)):
+                    "f.box_px, f.vector, f.face_version FROM face_groups g JOIN faces f ON f.id = g.face_id "
+                    "JOIN images i ON i.path = f.path WHERE f.face_version IN (?, ?) AND i.status = 'ok' ORDER BY f.id",
+                    (self.pc.FACE_VERSION, self.pc.PET_VERSION)):
                 blob = r[12]
                 if blob is None or len(blob) != 512 * 4:
                     continue
                 if n == len(vecs):
                     vecs = np.concatenate([vecs, np.zeros_like(vecs)])
-                vecs[n] = self.pc.unpack_vector(blob)
+                pet = r[13] == self.pc.PET_VERSION
+                lo = VEC_DIM // 2 if pet else 0           # a pet's vector goes in the upper half, a person's in the lower
+                vecs[n, lo:lo + VEC_DIM // 2] = self.pc.unpack_vector(blob)
                 cols["ids"].append(r[0])
                 cols["photo"].append(r[1])
                 cols["folder"].append(folders.setdefault(os.path.dirname(r[2]), len(folders)))
                 cols["grp"].append(-1 if r[3] is None else r[3])
                 cols["ts"].append(r[4] or 0.0)
                 cols["box"].append([r[5], r[6], r[7], r[8]])
-                # a cover wants a big, sharp, surely-a-face: each factor capped so none runs away
-                cols["quality"].append((r[9] or 0.0) * min(r[11] or 0.0, 400.0) / 400.0 * min(r[10] or 0.0, 200.0) / 200.0)
+                # a cover wants a big, sharp, surely-a-face: each factor capped so none runs away. A pet's sharpness
+                # is not on the faces' scale, so its cover goes by score and size alone.
+                size = (r[9] or 0.0) * min(r[11] or 0.0, 400.0) / 400.0
+                cols["quality"].append(size if pet else size * min(r[10] or 0.0, 200.0) / 200.0)
                 cols["score"].append(np.nan if r[9] is None else r[9])
-                cols["good"].append((r[9] or 0.0) >= self.pc.FACE_GOOD_SCORE and (r[10] or 0.0) >= self.pc.FACE_GOOD_SHARP)
+                cols["good"].append((r[9] or 0.0) >= self.pc.PET_GOOD_SCORE and (r[11] or 0.0) >= self.pc.PET_GOOD_PX
+                                    if pet else
+                                    (r[9] or 0.0) >= self.pc.FACE_GOOD_SCORE and (r[10] or 0.0) >= self.pc.FACE_GOOD_SHARP)
+                cols["kind"].append(KIND_PET if pet else KIND_FACE)
                 n += 1
         finally:
             con.close()
@@ -489,7 +512,7 @@ class PeopleIndex:
                     np.array(cols["folder"], np.int64), np.array(cols["grp"], np.int64),
                     np.array(cols["ts"], np.float64), np.array(cols["box"], np.float32).reshape(-1, 4),
                     np.array(cols["quality"], np.float32), vecs[:n], key, np.array(cols["good"], bool),
-                    np.array(cols["score"], np.float64))
+                    np.array(cols["score"], np.float64), np.array(cols["kind"], np.int8))
 
     def _connect(self) -> sqlite3.Connection:
         con = self.anno()
@@ -667,6 +690,8 @@ class PeopleIndex:
             if st.ignored[i]:
                 continue
             d = {"id": int(b.ids[i]), "box": [round(float(v), 5) for v in b.box[i]], "how": HOW[int(res.how[i])]}
+            if b.kind[i] == KIND_PET:
+                d["pet"] = True
             if res.pid[i] >= 0:
                 d["person"] = {"id": int(res.pid[i]), "name": st.people[int(res.pid[i])]["name"]}
             elif res.sug[i] >= 0:
