@@ -249,6 +249,30 @@ class KindsNeverMeet(unittest.TestCase):
         self.assertEqual(by_key[2]["cover"], 7)                                     # first of its faces: equal quality
 
 
+class PetGroupRule(unittest.TestCase):
+    """Look-alike pets share a group, so a pet group files its members only when every confirmed pet in it
+    is one pet (PET_GROUP_SHARE); a people group keeps GROUP_SHARE (2/3)."""
+
+    def state(self, kind, yes):
+        e = tp.basis(8)                               # orthogonal: only the group can make a face anybody's
+        none = np.zeros((0, len(e[0])))
+        vecs = halves(e, none) if kind == FACE_K else halves(none, e)
+        return tp.make_state(vecs, kind=[kind] * 8, grp=[5, 5, 5, 5, 5, 5, -1, 5], yes=yes)
+
+    def test_a_pet_group_with_two_pets_confirmed_in_it_files_nobody_else(self):
+        st = self.state(PET_K, [(1, 1), (2, 1), (3, 1), (4, 2)])            # 3 of 4: enough for people
+        self.assertEqual(st.res.pid.tolist(), [1, 1, 1, 2, -1, -1, -1, -1])
+
+    def test_a_pet_group_with_one_pet_confirmed_files_the_rest_as_that_pet(self):
+        st = self.state(PET_K, [(1, 1), (2, 1)])
+        self.assertEqual(st.res.pid.tolist(), [1, 1, 1, 1, 1, 1, -1, 1])
+        self.assertEqual(people.PET_GROUP_SHARE, 1.0)
+
+    def test_a_people_group_still_takes_two_thirds(self):
+        st = self.state(FACE_K, [(1, 1), (2, 1), (3, 1), (4, 2)])
+        self.assertEqual(st.res.pid.tolist(), [1, 1, 1, 2, 1, 1, -1, 1])
+
+
 class JunkDirection(unittest.TestCase):
     def test_pets_with_low_scores_do_not_feed_it(self):
         e = tp.basis(4)

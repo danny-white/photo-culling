@@ -16,7 +16,8 @@ the result to Lightroom as <inbox>/people.tsv (review/tests/test_people_feed.py)
 Rules, in order, for one face (thresholds are measured: see PEOPLE.md):
   1. ignored                 nobody, hidden everywhere
   2. face_yes                that person ("confirmed")
-  3. the group rule          2/3 or more of the confirmed faces in its group are one person P
+  3. the group rule          2/3 or more of the confirmed faces in its group are one person P (in a group of
+                             pets, all of them: look-alike pets share a group, see PET_GROUP_SHARE)
   4. the similarity rule     s_P >= AUTO_SIM, and AUTO_MARGIN ahead of the next person ("auto")
   5. a suggestion            SUGGEST_SIM <= s_P < AUTO_SIM
   6. otherwise               a member of its (unnamed) group, if it has one
@@ -57,6 +58,9 @@ SUGGEST_SIM = 0.40       # s_P from here up to AUTO_SIM: "Is this P?"
 DOUBT_SIM = AUTO_SIM     # a face filed automatically under P with s_P under this was filed only by the group rule:
                          # "Maybe not P?" lists them, least sure first, for Danny to check
 GROUP_SHARE = 2 / 3      # the group rule: this share of a group's confirmed faces are one person
+PET_GROUP_SHARE = 1.0    # ... and in a group of pets, all of them. DINOv2 puts look-alike pets (two colourpoint cats)
+                         # in one group: on the first full library one group of 856 held 69 confirmed of one cat and
+                         # 17 of the other, and 2/3 filed all 856 under the first. The similarity rule's margin splits them.
 TOP_K = 3                # s_P is the mean of the top 3 similarities to P's confirmed faces ...
 MAX_CONFIRMED = 300      # ... out of at most this many, a fixed spread by face id
 MIN_UNNAMED = 3          # an unnamed group has at least this many unassigned faces
@@ -169,11 +173,12 @@ class Resolution:
 
 
 def resolve(grp: np.ndarray, ignored: np.ndarray, yes: np.ndarray, scores: dict[int, np.ndarray],
-            no: dict[int, np.ndarray]) -> Resolution:
+            no: dict[int, np.ndarray], pet: np.ndarray | None = None) -> Resolution:
     """Apply the rules in the module docstring to every face.
     grp: group key per face, -1 for none. ignored: bool per face. yes: the person each face is confirmed
     as, -1 for none (a confirmed face that is also ignored counts as nothing). scores: person id -> s_P
-    per face, for each person with confirmed faces. no: person id -> the faces that are not that person."""
+    per face, for each person with confirmed faces. no: person id -> the faces that are not that person.
+    pet: bool per face, True for a pet (None: no pets); a group of pets takes PET_GROUP_SHARE, not GROUP_SHARE."""
     n = len(grp)
     res = Resolution(n)
     confirmed = (yes >= 0) & ~ignored
@@ -189,9 +194,10 @@ def resolve(grp: np.ndarray, ignored: np.ndarray, yes: np.ndarray, scores: dict[
         sorted_grp = grp[order]
         for g, counts in by_group.items():
             person, count = counts.most_common(1)[0]
-            if count < GROUP_SHARE * sum(counts.values()):
-                continue
             members = order[np.searchsorted(sorted_grp, g, "left"):np.searchsorted(sorted_grp, g, "right")]
+            share = PET_GROUP_SHARE if pet is not None and pet[members[0]] else GROUP_SHARE   # groups are one kind
+            if count < share * sum(counts.values()):
+                continue
             members = members[(res.pid[members] < 0) & ~ignored[members]]
             if person in no:
                 members = members[~np.isin(members, no[person])]
@@ -425,7 +431,7 @@ def compute(base: Base, labels: Labels, prev: State | None = None) -> State:
         else:
             neg[p] = person_score(base.vecs, f)
     no = refused(scores, no_arrays, neg)
-    res = resolve(base.grp, ignored, yes, scores, no)
+    res = resolve(base.grp, ignored, yes, scores, no, pet=base.kind == KIND_PET)
     return State(base, labels, conf, scores, res, yes, ignored, no, said_no=no_arrays, neg=neg)
 
 

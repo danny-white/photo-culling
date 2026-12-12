@@ -60,6 +60,13 @@ app sees more faces and groups, nothing new.
   min(box_px, 400) / 400`.
 - **Grouping.** `faces-group` groups each version on its own with the same `group_faces`, so people group
   exactly as before. Group keys are smallest face ids, so the two never collide.
+- **Look-alikes share a group.** DINOv2 puts pets of one breed and colouring in the same group, and
+  tighter cuts don't split them: on the first full library (2026-12-11, 3,532 pets) one group of 856
+  held two colourpoint cats, 69 confirmed of one and 17 of the other, and every cut from 0.6/0.55 down
+  to 0.3/0.25 kept 670 or more of them together. At 2/3 the group rule filed all 856 under the first
+  cat. So a pet group files its members only when every confirmed pet in it is the same one
+  (`PET_GROUP_SHARE = 1.0`). A mixed group falls to the similarity rule, whose 0.10 margin over the
+  runner-up splits the two cats (about 250 and 345 filed).
 - **Never mixed.** In the index (`people.py`) a vector is 1024 wide: a person's face in columns 0..511, a
   pet in 512..1023, the other half zero. A pet and a person score exactly 0 against each other, so no
   rule can file or suggest one as the other. The junk direction is built from people's faces only.
@@ -102,6 +109,7 @@ For every face (`faces` at `FACE_VERSION`, joined to `images.rowid` for its phot
 2. In `face_yes`: that person (`how: "confirmed"`).
 3. **Group rule.** The face's `grp` holds confirmed faces. If at least 2/3 of them (and at least
    1) belong to one person P, and the face isn't in `face_no` for P, it's P (`how: "auto"`).
+   In a group of pets it takes all of them (`PET_GROUP_SHARE`), see Pets.
 4. **Similarity rule.** `s_P(f)` is the mean of the top 3 cosine similarities between f and P's
    confirmed faces (if P has more than 300, use a fixed spread of 300 by id). If the best P has
    `s >= AUTO_SIM` (0.55), beats the second-best person by at least 0.10, and the face isn't in
