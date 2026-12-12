@@ -164,11 +164,12 @@ If `msmtp` isn't installed or isn't configured yet, the watcher still runs fine 
   photos that used all their tries are "unreadable": they stop holding the folder back. The log
   says `retry pending for <folder>: N photos` while it waits. If Ollama isn't answering, `run`
   exits 3 and the watcher logs `run deferred: Ollama not answering` and ends that poll.
-- **Damaged RAW originals.** `raw_check` records whether the original's sensor data unpacked
-  (`ok` or `damaged`) and stays unset when the check is inconclusive. A readable camera preview
-  still appears in Culling Bay with its culling decisions. Pipeline health warns about damaged
-  originals that Lightroom can't develop, and `known-unreadable.txt` acknowledges originals
-  accepted as lost. Backfill the checks for existing indexed RAWs with
+- **Damaged RAW originals.** `raw_check` records the result of checking the original's sensor data
+  (`ok`, `damaged`, or `unsupported`) and stays unset when the check is inconclusive. LibRaw can't
+  decode some DNGs, such as Lightroom panoramas, so those are recorded as `unsupported` and don't
+  trigger an alert. A readable camera preview still appears in Culling Bay with its culling
+  decisions. Pipeline health warns about damaged originals that Lightroom can't develop, and
+  `known-unreadable.txt` acknowledges originals accepted as lost. Backfill existing indexed RAWs with
   `./venv/bin/python photo_cull.py raw-check --db trial_out/trial.db`. The command reads the
   originals without changing them or re-running ingest.
 - **Trying it safely.** Every path is an environment variable with the live value as its default:

@@ -125,7 +125,7 @@ CREATE TABLE IF NOT EXISTS images (
     error_msg       TEXT,
     model_used      TEXT,
     processed_at    TEXT,
-    raw_check       TEXT,                      -- NULL (unchecked) | ok | damaged
+    raw_check       TEXT,                      -- NULL | ok | damaged | unsupported
     raw_check_msg   TEXT,
     raw_checked_at  TEXT,                      -- UTC ISO time of the latest conclusive RAW check
     prompt_version  TEXT,                      -- sha256(VLM_PROMPT)[:12]; joins to prompts table
@@ -462,7 +462,10 @@ def _unpack_raw(path: Path) -> None:
 
 
 def check_raw(path: Path) -> tuple[str, str | None] | None:
-    """Check the sensor data of a RAW original independently of its embedded preview."""
+    """Return ok, damaged, or unsupported for RAW sensor data, independent of its preview.
+
+    Return None for non-RAW paths or OS failures.
+    """
     if path.suffix.lower() not in RAW_EXTENSIONS:
         return None
 
@@ -470,6 +473,8 @@ def check_raw(path: Path) -> tuple[str, str | None] | None:
 
     try:
         _unpack_raw(path)
+    except rawpy.LibRawFileUnsupportedError as e:
+        return "unsupported", _exc_text(e)
     except rawpy.LibRawError as e:
         return "damaged", _exc_text(e)
     except OSError:
@@ -1994,7 +1999,7 @@ def cmd_status(args):
         f"SELECT raw_check, COUNT(*) FROM images WHERE status='ok' AND {RAW_PATH_SQL} GROUP BY raw_check",
         RAW_PATH_PATTERNS))
     print(f"RAW checks: {raw_counts.get('ok', 0)} ok / {raw_counts.get('damaged', 0)} damaged / "
-          f"{raw_counts.get(None, 0)} not checked")
+          f"{raw_counts.get('unsupported', 0)} unsupported / {raw_counts.get(None, 0)} not checked")
     if args.errors:
         print("\nError rows:")
         for r in conn.execute(
@@ -2020,7 +2025,7 @@ def cmd_raw_check(args):
         params.extend(folder_params)
 
     conn = connect(args.db)
-    ok = damaged = skipped = 0
+    ok = damaged = unsupported = skipped = 0
     try:
         rows = conn.execute(f"SELECT path, mtime, size FROM images WHERE {where} ORDER BY path LIMIT ?",
                             (*params, args.limit if args.limit is not None else -1)).fetchall()
@@ -2039,17 +2044,21 @@ def cmd_raw_check(args):
                 if state == "damaged":
                     damaged += 1
                     print(f"  {path}: {message}", flush=True)
+                elif state == "unsupported":
+                    unsupported += 1
+                    print(f"unsupported: {path}: {message}", flush=True)
                 else:
                     ok += 1
             conn.executemany(
                 "UPDATE images SET raw_check=?, raw_check_msg=?, raw_checked_at=? "
                 "WHERE path=? AND mtime IS ? AND size IS ? AND status='ok'" + unchecked, updates)
             conn.commit()
-            print(f"[{start + len(batch)}/{len(rows)}] {ok} ok, {damaged} damaged, {skipped} skipped",
-                  flush=True)
+            print(f"[{start + len(batch)}/{len(rows)}] {ok} ok, {damaged} damaged, "
+                  f"{unsupported} unsupported, {skipped} skipped", flush=True)
     finally:
         conn.close()
-    print(f"checked {ok + damaged}, ok {ok}, damaged {damaged}, skipped {skipped}")
+    print(f"checked {ok + damaged + unsupported}, ok {ok}, damaged {damaged}, "
+          f"unsupported {unsupported}, skipped {skipped}")
 
 
 def _plugin_photo_rows(conn: sqlite3.Connection, folders):

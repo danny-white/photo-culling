@@ -1895,6 +1895,9 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
             raw_damaged_all = con.execute(
                 "SELECT path, size, raw_check_msg FROM images WHERE status='ok' AND raw_check='damaged' "
                 "ORDER BY path").fetchall() if has_raw_check else []
+            raw_unsupported = con.execute(
+                "SELECT COUNT(*) FROM images WHERE status='ok' AND raw_check='unsupported'"
+            ).fetchone()[0] if has_raw_check else 0
             unchecked = " AND raw_check IS NULL" if has_raw_check else ""
             raw_unchecked = con.execute(
                 f"SELECT COUNT(*) FROM images WHERE status='ok' AND {pc.RAW_PATH_SQL}{unchecked}",
@@ -2113,7 +2116,7 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
                       "unreadable_files": [{"path": r["path"], "size": r["size"],
                                             "error": r["error_msg"] or r["error_class"]} for r in unreadable[:100]],
                       "raw_damaged": len(raw_damaged), "acknowledged_raw_damaged": acknowledged_raw_damaged,
-                      "raw_unchecked": raw_unchecked,
+                      "raw_unsupported": raw_unsupported, "raw_unchecked": raw_unchecked,
                       "raw_damaged_files": [{"path": r["path"], "size": r["size"], "error": r["raw_check_msg"]}
                                             for r in raw_damaged[:100]]},
             "model": model, "last_ingest": last, "recent": recent[-8:],

@@ -1609,12 +1609,14 @@ class HealthFixture(unittest.TestCase):
 
 class PipelineHealthRawDamage(HealthFixture):
     def test_damaged_raw_is_reported_until_acknowledged(self):
-        damaged, healthy, _, jpeg = self.add("2024/2024-04-14", n=4, status="ok")
+        damaged, healthy, _, jpeg, pano = self.add("2024/2024-04-14", n=5, status="ok")
         with closing(sqlite3.connect(self.db)) as conn, conn:
             conn.execute("UPDATE images SET raw_check='damaged', raw_check_msg=? WHERE path=?",
                          ("data corrupted at 123", damaged))
             conn.execute("UPDATE images SET raw_check='ok' WHERE path=?", (healthy,))
             conn.execute("UPDATE images SET path=? WHERE path=?", (str(Path(jpeg).with_suffix(".jpg")), jpeg))
+            conn.execute("UPDATE images SET path=?, raw_check='unsupported' WHERE path=?",
+                         (str(Path(pano).with_name("IMG_6590-Pano.dng")), pano))
 
         data = self.health()
         alert = self.alert(data, "only the preview survives")
@@ -1626,7 +1628,8 @@ class PipelineHealthRawDamage(HealthFixture):
         self.assertIn("NAME-2.CR3", alert["fix"])
         self.assertIsNone(self.alert(data, "can't be read"))
         index = data["index"]
-        self.assertEqual(index["ok"], 4)
+        self.assertEqual(index["ok"], 5)
+        self.assertEqual(index["raw_unsupported"], 1)
         self.assertEqual(index["raw_unchecked"], 1)
         self.assertEqual((index["raw_damaged"], index["acknowledged_raw_damaged"]), (1, 0))
         self.assertEqual(index["raw_damaged_files"], [{"path": damaged, "size": 100,
@@ -1636,6 +1639,7 @@ class PipelineHealthRawDamage(HealthFixture):
         data = self.health()
         self.assertIsNone(self.alert(data, "only the preview survives"))
         index = data["index"]
+        self.assertEqual(index["raw_unsupported"], 1)
         self.assertEqual((index["raw_damaged"], index["acknowledged_raw_damaged"]), (0, 1))
         self.assertEqual(index["raw_damaged_files"], [])
 
