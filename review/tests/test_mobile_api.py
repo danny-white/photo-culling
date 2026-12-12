@@ -1607,6 +1607,39 @@ class HealthFixture(unittest.TestCase):
         return found[0] if found else None
 
 
+class PipelineHealthRawDamage(HealthFixture):
+    def test_damaged_raw_is_reported_until_acknowledged(self):
+        damaged, healthy, _, jpeg = self.add("2024/2024-04-14", n=4, status="ok")
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("UPDATE images SET raw_check='damaged', raw_check_msg=? WHERE path=?",
+                         ("data corrupted at 123", damaged))
+            conn.execute("UPDATE images SET raw_check='ok' WHERE path=?", (healthy,))
+            conn.execute("UPDATE images SET path=? WHERE path=?", (str(Path(jpeg).with_suffix(".jpg")), jpeg))
+
+        data = self.health()
+        alert = self.alert(data, "only the preview survives")
+        self.assertEqual(alert["title"], "1 original damaged: only the preview survives")
+        self.assertEqual(alert["level"], "warn")
+        self.assertIn("1 in 2024-04-14", alert["detail"])
+        self.assertIn(Path(damaged).name, alert["detail"])
+        self.assertIn("Lightroom", alert["detail"])
+        self.assertIn("NAME-2.CR3", alert["fix"])
+        self.assertIsNone(self.alert(data, "can't be read"))
+        index = data["index"]
+        self.assertEqual(index["ok"], 4)
+        self.assertEqual(index["raw_unchecked"], 1)
+        self.assertEqual((index["raw_damaged"], index["acknowledged_raw_damaged"]), (1, 0))
+        self.assertEqual(index["raw_damaged_files"], [{"path": damaged, "size": 100,
+                                                       "error": "data corrupted at 123"}])
+
+        self.known.write_text(f"{damaged}\n")
+        data = self.health()
+        self.assertIsNone(self.alert(data, "only the preview survives"))
+        index = data["index"]
+        self.assertEqual((index["raw_damaged"], index["acknowledged_raw_damaged"]), (0, 1))
+        self.assertEqual(index["raw_damaged_files"], [])
+
+
 class PipelineHealthFailures(HealthFixture):
     """The two alerts for photos that failed to tag: still waiting for a retry, and originals that
     can't be read. A small temp DB with an error row of each kind."""

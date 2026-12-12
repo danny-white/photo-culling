@@ -1890,11 +1890,22 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
             unreadable_all = con.execute(
                 f"SELECT path, size, error_class, error_msg FROM images WHERE status='error' "
                 f"AND NOT ({pc.RETRYABLE_SQL}) ORDER BY path").fetchall()
+            # Health reads the index before an ingest or backfill has necessarily migrated it.
+            has_raw_check = any(r["name"] == "raw_check" for r in con.execute("PRAGMA table_info(images)"))
+            raw_damaged_all = con.execute(
+                "SELECT path, size, raw_check_msg FROM images WHERE status='ok' AND raw_check='damaged' "
+                "ORDER BY path").fetchall() if has_raw_check else []
+            unchecked = " AND raw_check IS NULL" if has_raw_check else ""
+            raw_unchecked = con.execute(
+                f"SELECT COUNT(*) FROM images WHERE status='ok' AND {pc.RAW_PATH_SQL}{unchecked}",
+                pc.RAW_PATH_PATTERNS).fetchone()[0]
         finally:
             con.close()
         known = read_known_unreadable(known_unreadable)
         unreadable = [r for r in unreadable_all if r["path"] not in known]
         acknowledged = len(unreadable_all) - len(unreadable)
+        raw_damaged = [r for r in raw_damaged_all if r["path"] not in known]
+        acknowledged_raw_damaged = len(raw_damaged_all) - len(raw_damaged)
 
         def by_folder(rows) -> str:
             """'35 in 2026-09-29, 7 in 2026-06-27 and 5 in 2024-04-14' for the three biggest folders."""
@@ -1979,6 +1990,15 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
                   "so they never reach Culling Bay.",
                   "Look for another copy (the camera card, another drive). If they are gone for good, list their paths "
                   "in ~/photo-culling/trial_out/known-unreadable.txt (one per line) to silence this.")
+        if raw_damaged:
+            n = len(raw_damaged)
+            names = ", ".join(os.path.basename(r["path"]) for r in raw_damaged[:3])
+            alert("warn", f"{n:,} original{'s' if n > 1 else ''} damaged: only the preview survives",
+                  f"{by_folder(raw_damaged)}, for example {names}. The camera's preview still shows in Culling Bay, "
+                  "but the RAW data is cut short, so Lightroom can't develop the original.",
+                  "Look for another copy on the camera card, the T7, or in the same folder under a name like "
+                  "NAME-2.CR3. If the originals are gone for good, list their paths in "
+                  "~/photo-culling/trial_out/known-unreadable.txt (one per line) to silence this.")
         mount = None
         if check_mount:
             mount = inbox_problem()
@@ -2091,7 +2111,11 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
                       "days": len(folders), "caption_errors": errored, "retrying": len(retrying),
                       "unreadable": len(unreadable), "acknowledged_unreadable": acknowledged,
                       "unreadable_files": [{"path": r["path"], "size": r["size"],
-                                            "error": r["error_msg"] or r["error_class"]} for r in unreadable[:100]]},
+                                            "error": r["error_msg"] or r["error_class"]} for r in unreadable[:100]],
+                      "raw_damaged": len(raw_damaged), "acknowledged_raw_damaged": acknowledged_raw_damaged,
+                      "raw_unchecked": raw_unchecked,
+                      "raw_damaged_files": [{"path": r["path"], "size": r["size"], "error": r["raw_check_msg"]}
+                                            for r in raw_damaged[:100]]},
             "model": model, "last_ingest": last, "recent": recent[-8:],
             "backup": backup,
             "last_poll": last_poll.isoformat(timespec="seconds") if last_poll else None,

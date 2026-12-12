@@ -100,6 +100,8 @@ PHASH_NEAR = 6                  # perceptual-hash Hamming distance treated as a 
 RAW_EXTENSIONS = {".arw", ".cr2", ".cr3", ".nef", ".raf", ".rw2", ".dng", ".orf", ".pef", ".srw"}
 IMG_EXTENSIONS = {".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp", ".tif", ".tiff"}
 ALL_EXTENSIONS = RAW_EXTENSIONS | IMG_EXTENSIONS
+RAW_PATH_PATTERNS = tuple(f"*[^/]{ext}" for ext in sorted(RAW_EXTENSIONS))
+RAW_PATH_SQL = "(" + " OR ".join("lower(path) GLOB ?" for _ in RAW_PATH_PATTERNS) + ")"
 
 LABEL_FOR_VERDICT = {"keep": "Green", "review": "Yellow", "reject": "Red"}
 # The verdict's colour label stays in trial.db (the review app shows it) but never leaves for
@@ -123,6 +125,9 @@ CREATE TABLE IF NOT EXISTS images (
     error_msg       TEXT,
     model_used      TEXT,
     processed_at    TEXT,
+    raw_check       TEXT,                      -- NULL (unchecked) | ok | damaged
+    raw_check_msg   TEXT,
+    raw_checked_at  TEXT,                      -- UTC ISO time of the latest conclusive RAW check
     prompt_version  TEXT,                      -- sha256(VLM_PROMPT)[:12]; joins to prompts table
     harness_version TEXT,                      -- git short SHA (+ -dirty) of the code that ran
 
@@ -291,7 +296,8 @@ def connect(db_path: Path) -> sqlite3.Connection:
                       ("drive", "TEXT"), ("seq", "INTEGER"), ("ev", "REAL"),
                       ("af_u", "REAL"), ("af_v", "REAL"), ("shot_checked", "INTEGER"),
                       # when cmd_run last tried this photo; the watcher's retry backoff reads attempts
-                      ("last_attempt_at", "TEXT")):
+                      ("last_attempt_at", "TEXT"),
+                      ("raw_check", "TEXT"), ("raw_check_msg", "TEXT"), ("raw_checked_at", "TEXT")):
         try:
             conn.execute(f"ALTER TABLE images ADD COLUMN {col} {decl}")
         except sqlite3.OperationalError as e:
@@ -356,7 +362,8 @@ def register_targets(conn: sqlite3.Connection, folder: Path, recursive: bool, ex
             # not inherit the attempts its empty or truncated predecessor used up
             conn.execute(
                 "UPDATE images SET mtime=?, size=?, status='pending', error_class=NULL, error_msg=NULL, "
-                "attempts=0, last_attempt_at=NULL WHERE path=?",
+                "attempts=0, last_attempt_at=NULL, raw_check=NULL, raw_check_msg=NULL, raw_checked_at=NULL "
+                "WHERE path=?",
                 (st.st_mtime, st.st_size, str(p)),
             )
             queued += 1
@@ -442,6 +449,32 @@ def load_source(path: Path) -> Image.Image:
         return im.convert("RGB")
     except Exception as e:  # noqa: BLE001 - normalize to one error type for the pipeline
         raise LoadError(_exc_text(e)) from e
+
+
+def _unpack_raw(path: Path) -> None:
+    import rawpy
+
+    # Pass an open file so OS failures during open/read surface as OSError, before LibRaw
+    # parses the bytes. LibRaw can otherwise report both storage failures and damage as IO errors.
+    with path.open("rb") as source, rawpy.imread(source) as raw:
+        raw.unpack()
+        _ = raw.raw_image_visible.shape
+
+
+def check_raw(path: Path) -> tuple[str, str | None] | None:
+    """Check the sensor data of a RAW original independently of its embedded preview."""
+    if path.suffix.lower() not in RAW_EXTENSIONS:
+        return None
+
+    import rawpy
+
+    try:
+        _unpack_raw(path)
+    except rawpy.LibRawError as e:
+        return "damaged", _exc_text(e)
+    except OSError:
+        return None
+    return "ok", None
 
 
 _EXIFTOOL_PATH = None
@@ -1366,6 +1399,13 @@ def process_one(client, path: Path, fast: bool) -> dict:
         cls = "no_thumbnail" if "thumbnail" in str(e).lower() else "io"
         return {"status": "error", "error_class": cls, "error_msg": str(e)[:500]}
 
+    raw_fields = {}
+    if path.suffix.lower() in RAW_EXTENSIONS:
+        raw_result = check_raw(path)
+        if raw_result is not None:
+            raw_fields = dict(raw_check=raw_result[0], raw_check_msg=raw_result[1],
+                              raw_checked_at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
+
     work = to_working(source, MAX_EDGE)
     cv = cv_metrics(work)
     meta = read_exif(path)
@@ -1401,6 +1441,7 @@ def process_one(client, path: Path, fast: bool) -> dict:
         "error_msg": None,
         "model_used": model_used,
         "processed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        **raw_fields,
         "capture_ts": meta["capture_ts"],
         "camera": meta["camera"],
         "lens": meta["lens"],
@@ -1949,12 +1990,66 @@ def cmd_status(args):
         sys.exit(f"No database at {args.db}. Run `photo_cull.py run <folder>` first.")
     conn = connect(args.db)
     _print_summary(conn)
+    raw_counts = dict(conn.execute(
+        f"SELECT raw_check, COUNT(*) FROM images WHERE status='ok' AND {RAW_PATH_SQL} GROUP BY raw_check",
+        RAW_PATH_PATTERNS))
+    print(f"RAW checks: {raw_counts.get('ok', 0)} ok / {raw_counts.get('damaged', 0)} damaged / "
+          f"{raw_counts.get(None, 0)} not checked")
     if args.errors:
         print("\nError rows:")
         for r in conn.execute(
             "SELECT filename, error_class, error_msg FROM images WHERE status='error' "
             "ORDER BY error_class"):
             print(f"  {r['filename']:24s} [{r['error_class']}] {r['error_msg'][:80]}")
+
+
+def cmd_raw_check(args):
+    """Backfill RAW checks for indexed originals without changing their culling status."""
+    if not args.db.exists():
+        sys.exit(f"No database at {args.db}. Run `photo_cull.py run <folder>` first.")
+    if args.limit is not None and args.limit < 0:
+        sys.exit("--limit must be non-negative.")
+
+    where = f"status='ok' AND {RAW_PATH_SQL}"
+    params = list(RAW_PATH_PATTERNS)
+    unchecked = "" if args.force else " AND raw_check IS NULL"
+    where += unchecked
+    if args.folders:
+        under, folder_params = under_folders_sql([folder.resolve() for folder in args.folders])
+        where += f" AND {under}"
+        params.extend(folder_params)
+
+    conn = connect(args.db)
+    ok = damaged = skipped = 0
+    try:
+        rows = conn.execute(f"SELECT path, mtime, size FROM images WHERE {where} ORDER BY path LIMIT ?",
+                            (*params, args.limit if args.limit is not None else -1)).fetchall()
+        print(f"Checking {len(rows)} RAW original(s).", flush=True)
+        for start in range(0, len(rows), 50):
+            updates = []
+            batch = rows[start:start + 50]
+            for path, mtime, size in batch:
+                result = check_raw(Path(path))
+                if result is None:
+                    skipped += 1
+                    continue
+                state, message = result
+                checked_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+                updates.append((state, message, checked_at, path, mtime, size))
+                if state == "damaged":
+                    damaged += 1
+                    print(f"  {path}: {message}", flush=True)
+                else:
+                    ok += 1
+            conn.executemany(
+                "UPDATE images SET raw_check=?, raw_check_msg=?, raw_checked_at=? "
+                "WHERE path=? AND mtime IS ? AND size IS ? AND status='ok'" + unchecked, updates)
+            conn.commit()
+            print(f"[{start + len(batch)}/{len(rows)}] {ok} ok, {damaged} damaged, {skipped} skipped",
+                  flush=True)
+    finally:
+        conn.close()
+    print(f"checked {ok + damaged}, ok {ok}, damaged {damaged}, skipped {skipped}")
 
 
 def _plugin_photo_rows(conn: sqlite3.Connection, folders):
@@ -3331,6 +3426,13 @@ def build_parser() -> argparse.ArgumentParser:
                     help=f"GeoNames files (default: {GEO_DIR_DEFAULT}; from {GEO_URL}).")
     gt.add_argument("--force", action="store_true", help="Re-read images already checked.")
     gt.set_defaults(func=cmd_geotag)
+
+    rc = sub.add_parser("raw-check", help="Check the sensor data of indexed RAW originals.")
+    rc.add_argument("folders", type=Path, nargs="*", metavar="FOLDER", help="Limit to these folders.")
+    rc.add_argument("--db", type=Path, default=Path(DB_DEFAULT))
+    rc.add_argument("--force", action="store_true", help="Check originals that already have a result.")
+    rc.add_argument("--limit", type=int, metavar="N", help="Check at most N originals.")
+    rc.set_defaults(func=cmd_raw_check)
 
     ds = sub.add_parser("daysum", help="Two-line summary of each shoot folder from its annotations, "
                         "by a local text model, for Culling Bay's day list.")

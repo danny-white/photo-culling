@@ -15,6 +15,7 @@ from unittest import mock
 
 import httpx
 import ollama
+import rawpy
 from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -124,6 +125,30 @@ class Fixture(unittest.TestCase):
             return {Path(r["path"]).name: dict(r) for r in conn.execute("SELECT * FROM images")}
         finally:
             conn.close()
+
+
+class RawPreview(Fixture):
+    def test_damaged_raw_with_readable_preview_stays_ok(self):
+        self.put(self.a, "truncated.CR3")
+        with mock.patch.object(pc, "_unpack_raw", side_effect=rawpy.LibRawDataError(b"data corrupted at 123")):
+            code, _, err = self.run_cli(self.a)
+
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.loaded, ["truncated.CR3"])
+        row = self.rows()["truncated.CR3"]
+        self.assertEqual(row["status"], "ok")
+        self.assertEqual(row["raw_check"], "damaged")
+        self.assertEqual(row["raw_check_msg"], "data corrupted at 123")
+        self.assertTrue(row["raw_checked_at"].endswith("+00:00"))
+
+        # A replaced original whose new check is inconclusive shouldn't inherit the old result.
+        self.put(self.a, "truncated.CR3", size=20)
+        with mock.patch.object(pc, "_unpack_raw", side_effect=OSError("mount dropped")):
+            code, _, err = self.run_cli(self.a)
+        self.assertEqual(code, 0, err)
+        row = self.rows()["truncated.CR3"]
+        self.assertEqual(row["status"], "ok")
+        self.assertEqual([row[k] for k in ("raw_check", "raw_check_msg", "raw_checked_at")], [None] * 3)
 
 
 class EmptyFiles(Fixture):
