@@ -65,6 +65,26 @@ flagged `yours-1dec` and the caption is still just the junk (`you`, `phone`, emp
    `caption-repair.tsv` moves to `applied/`, and the receipt lists each photo as
    `caption_repaired` or `caption_repair_left`.
 
+## Frame Auto (2.4.4)
+
+Use the release copy at `AICullInbox/plugin-v2.4.4/AICull.lrplugin` for your own catalog. For a
+scratch-catalog check, copy that folder locally and point `M.INBOX` in the scratch copy of
+`Sync.lua` at a separate writable test directory. Quit Lightroom before swapping plug-in folders.
+
+1. Create a smart collection named **Frame Auto** inside two collection sets. Include a Passport
+   original and its virtual copy, plus an original outside Passport if available.
+2. With an empty test inbox, run **Sync with Culling Bay…**. Open `frame-auto.tsv`. Check
+   `#frame-auto v1`, a tab after the original's Passport-relative path, and that its
+   `YYYY-MM-DDTHH:MM:SS` matches the local capture time in Lightroom. Check the status shows
+   the skipped copies and any off-Passport entries.
+3. Note the file's modification time. Run the menu again and check that the time stays the same
+   and the status says the list is unchanged.
+4. Change the smart collection's membership. With a matching input waiting in the test inbox,
+   choose **Not now**. Check that the list changes and the waiting input stays in place.
+5. Rename the smart collection. Run the menu again and check the missing-collection status and
+   that the prior TSV stays in place. Restore the collection name.
+
+
 ---
 
 The checklists below record the workflows for older versions.

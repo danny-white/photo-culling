@@ -7,6 +7,7 @@ local Core = require 'CullCore'
 local Sync = require 'Sync'
 
 local passed, failed = 0, 0
+local frameMissing = '\n\nFrame Auto: smart collection not found.'
 local function eq(name, got, want)
     if got == want then passed = passed + 1
     else failed = failed + 1; print(string.format('FAIL %s\n  got:  %q\n  want: %q', name, tostring(got), tostring(want))) end
@@ -159,7 +160,7 @@ readback:close()
 dofile('lightroom-plugin/AICull.lrplugin/SyncAICull.lua')
 eq('manual offer: nothing waiting, nothing asked', #F.dialog.confirms, nConfirms + 2)
 eq('manual offer: reports nothing waiting', F.dialog.messages[#F.dialog.messages],
-    'AI Cull Sync: Nothing is waiting from Culling Bay.')
+    'AI Cull Sync: Nothing is waiting from Culling Bay.' .. frameMissing)
 
 -- people.tsv ----------------------------------------------------------------------------------------
 F.catalog.folders = nil
@@ -246,7 +247,7 @@ writes0, reads0 = F.writes, F.keywordReads
 dofile('lightroom-plugin/AICull.lrplugin/SyncAICull.lua')
 eq('people again: no catalog change', F.writes - writes0, 0)
 eq('people again: no per-photo keyword reads', F.keywordReads - reads0, 0)
-eq('people again: counted as nothing', lastMessage(), 'AI Cull Sync: Nothing is waiting from Culling Bay.')
+eq('people again: counted as nothing', lastMessage(), 'AI Cull Sync: Nothing is waiting from Culling Bay.' .. frameMissing)
 
 -- run 7: Culling Bay took Sam off P1 and Alex off P2 and P9, and added Alex to P3. You added Zed to P1
 -- and Pat to P3 yourself.
@@ -332,7 +333,7 @@ nConfirms = #F.dialog.confirms
 dofile('lightroom-plugin/AICull.lrplugin/SyncAICull.lua')
 eq('people offer: shoots not in the catalog are not offered', #F.dialog.confirms, nConfirms)
 eq('people offer: menu reports nothing waiting for absent shoots', lastMessage(),
-    'AI Cull Sync: Nothing is waiting from Culling Bay.')
+    'AI Cull Sync: Nothing is waiting from Culling Bay.' .. frameMissing)
 
 -- the menu sync takes the phone file along with people.tsv and files only that one
 putPeople({ '2026-10-05\tIMG_1002.ARW\tSam|Alex' })
@@ -405,7 +406,7 @@ eq('waiting is written with a rename', F.commands[#F.commands]:find("'/bin/mv' '
 nConfirms = #F.dialog.confirms
 runMenu()
 eq('unimported AI rows and unchanged People produce no confirmation', #F.dialog.confirms, nConfirms)
-eq('menu reports nothing waiting for this catalog', lastMessage(), 'AI Cull Sync: Nothing is waiting from Culling Bay.')
+eq('menu reports nothing waiting for this catalog', lastMessage(), 'AI Cull Sync: Nothing is waiting from Culling Bay.' .. frameMissing)
 F.catalog.photos = { L, Twin, Later }
 runMenu()
 eq('later import has one waiting AI photo', F.dialog.confirms[#F.dialog.confirms],
@@ -435,7 +436,7 @@ nConfirms, writes0 = #F.dialog.confirms, F.writes
 runMenu()
 eq('only wrong files produces no confirmation', #F.dialog.confirms, nConfirms)
 eq('menu reports all wrong filenames', lastMessage(), 'AI Cull Sync: Nothing is waiting from Culling Bay.\n\n'
-    .. 'Skipped inbox files: cull-decisions.tsv, pending.tsv, pending-waiting.tsv, people.tsv.')
+    .. 'Skipped inbox files: cull-decisions.tsv, pending.tsv, pending-waiting.tsv, people.tsv.' .. frameMissing)
 eq('wrong files never write catalog changes', F.writes, writes0)
 eq('wrong read-back stays in the inbox', contents(Core.AI_FILE), catalogFile)
 eq('wrong phone file did not reject the photo', L.pickStatus, 1)
@@ -589,8 +590,8 @@ do
     local info = assert(loadfile('lightroom-plugin/AICull.lrplugin/Info.lua'))()
     eq('Info.lua has no LrInitPlugin startup hook', info.LrInitPlugin, nil)
     eq('Info.lua has no LrForceInitPlugin flag', info.LrForceInitPlugin, nil)
-    eq('Info.lua version bumped to 2.4.3',
-        string.format('%d.%d.%d', info.VERSION.major, info.VERSION.minor, info.VERSION.revision), '2.4.3')
+    eq('Info.lua version bumped to 2.4.4',
+        string.format('%d.%d.%d', info.VERSION.major, info.VERSION.minor, info.VERSION.revision), '2.4.4')
     eq('Startup.lua is removed', exists('lightroom-plugin/AICull.lrplugin/Startup.lua'), false)
 end
 
@@ -652,10 +653,69 @@ do
     F.drive.mounted = true
     runMenu()
     eq('healthy mount with empty inbox reports nothing waiting', lastMessage(),
-        'AI Cull Sync: Nothing is waiting from Culling Bay.')
+        'AI Cull Sync: Nothing is waiting from Culling Bay.' .. frameMissing)
 
     Sync.INBOX = inbox
     F.drive.overrideInbox = nil
+end
+
+-- Frame Auto is catalog read-only and independent of incoming files.
+do
+    local frameFile = 'frame-auto.tsv'
+    local dated = F.photo(DIR .. 'Z.ARW', { dateTimeOriginal = 86401, dateTime = 123 })
+    local fallback = F.photo(DIR .. 'A.ARW', { dateTime = 123 })
+    local virtual = F.photo(DIR .. 'V.ARW', { dateTime = 123, virtual = true })
+    local wrongDrive = F.photo('/Volumes/Passport Backup/A.ARW', { dateTime = 123 })
+    local undated = F.photo(DIR .. 'UNDATED.ARW')
+    local members = { dated, virtual, wrongDrive, undated, fallback }
+    F.catalog.photos = { fallback }
+    F.catalog.childCollections = {
+        F.collection('Frame Auto', false, { wrongDrive }),
+        F.collection('frame auto', true, { wrongDrive }),
+    }
+    for _, name in ipairs({ Core.AI_FILE, Core.WAITING_FILE, Core.DECISIONS_FILE, Core.PEOPLE_FILE }) do
+        os.remove(inbox .. '/' .. name)
+    end
+    put(frameFile, 'prior file')
+    runMenu()
+    eq('missing smart collection preserves the list', contents(frameFile), 'prior file')
+    local frame = F.collection('Frame Auto', true, function() return members end)
+    F.catalog.childSets = { F.collectionSet({}, { F.collectionSet({ frame }) }) }
+
+    local before = F.writes
+    runMenu()
+    eq('Frame Auto alone makes no catalog writes', F.writes, before)
+    eq('Frame Auto sorts relative paths and formats capture, with a dateTime fallback',
+        contents(frameFile), '#frame-auto v1\nPictures/2026/2026-10-01/A.ARW\t2001-01-01T00:02:03\n'
+            .. 'Pictures/2026/2026-10-01/Z.ARW\t2001-01-02T00:00:01\n')
+    eq('Frame Auto reports skipped outside Passport, virtual and undated photos',
+        lastMessage():find('1 virtual, 1 outside Passport, 1 without a capture time', 1, true) ~= nil, true)
+    local cmd0 = #F.commands
+    runMenu()
+    eq('unchanged Frame Auto incurs no rename', #F.commands, cmd0)
+    eq('status reports the unchanged list', lastMessage():find('list unchanged', 1, true) ~= nil, true)
+
+    put(Core.DECISIONS_FILE, Core.DECISIONS_HEADER .. '\n2026-10-01\tA.ARW\tpick\t\t\n')
+    members = {}
+    F.dialog.answers = { 'cancel' }
+    runMenu()
+    eq('Not now still publishes an empty Frame Auto collection', contents(frameFile), '#frame-auto v1\n')
+    eq('Not now leaves the catalog alone with Frame Auto', F.writes, before)
+    eq('Not now still leaves decisions waiting', exists(inbox .. '/' .. Core.DECISIONS_FILE), true)
+
+    frame.photos = function() return fallback.pickStatus == 1 and { fallback } or {} end
+    runMenu()
+    eq('Apply exports Frame Auto after the pick changes membership', contents(frameFile),
+        '#frame-auto v1\nPictures/2026/2026-10-01/A.ARW\t2001-01-01T00:02:03\n')
+    eq('completion includes Frame Auto status', lastMessage():find('Frame Auto: 1 photo(s)', 1, true) ~= nil, true)
+    local old = contents(frameFile)
+    frame.photos = {}
+    F.failRename = true
+    runMenu()
+    F.failRename = false
+    eq('Frame Auto rename failure preserves the old file', contents(frameFile), old)
+    eq('Frame Auto rename failure appears in status',
+        lastMessage():find('Frame Auto: could not export the list.', 1, true) ~= nil, true)
 end
 
 -- Invariants: the plug-in never calls osascript to mount, never writes prefs, and never sleeps.
