@@ -78,10 +78,7 @@ def _ms(start):
     return (perf_counter() - start) * 1000
 
 
-def render_auto_cpu(path, *, faces, edge, info=None) -> tuple[Image.Image, dict]:
-    """Render the same CPU Auto export without attempting GPU admission."""
-    if info is None:
-        info = dict(gpu="off", decode="cpu", resize=0.0)
+def _render_cpu(path, faces, edge, info):
     start = perf_counter()
     linear = raw_render.decode_raw_headroom(path)
     info["auto_decode"] = _ms(start)
@@ -94,7 +91,7 @@ def render_auto_cpu(path, *, faces, edge, info=None) -> tuple[Image.Image, dict]
         image.thumbnail((edge, edge), Image.Resampling.LANCZOS)
         image = autolook.output_sharpen(image)
         info["resize"] = _ms(start)
-    return image, info
+    return image
 
 
 def _plan_torch(frame, faces):
@@ -153,4 +150,4 @@ def render_auto(path, *, faces, edge) -> tuple[Image.Image, dict]:
         name = type(error).__name__
         log.warning("GPU Auto export failed for %r (%s)", Path(path).name, name)
         info = dict(gpu=f"error:{name}", decode="cpu", resize=0.0)
-    return render_auto_cpu(path, faces=faces, edge=edge, info=info)
+    return _render_cpu(path, faces, edge, info), info

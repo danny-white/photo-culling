@@ -103,15 +103,15 @@ class CacheTests(unittest.TestCase):
             ])
             self.assertIsNone(frame.face_boxes(db, paths, Path("/root/missing/a.ARW")))
 
-    def test_jpeg_uses_cpu_and_tags_already_upright_pixels(self):
+    def test_jpeg_uses_auto_export_and_tags_already_upright_pixels(self):
         photo = frame.Photo("shoot/a.ARW", NOW)
         faces = [(.1, .2, .3, .4, .65)]
         with tempfile.TemporaryDirectory() as scratch, patch.object(
-            frame.gpu_export, "render_auto_cpu", return_value=(Image.new("RGB", (20, 40)), {})
-        ) as cpu:
+            frame.gpu_export, "render_auto", return_value=(Image.new("RGB", (20, 40)), {"gpu": "yes"})
+        ) as render:
             target = Path(scratch) / "test.jpg"
-            frame.render_jpeg(Path(photo.relpath), photo, faces, target)
-            cpu.assert_called_once_with(Path(photo.relpath), faces=faces, edge=1600)
+            self.assertTrue(frame.render_jpeg(Path(photo.relpath), photo, faces, target))
+            render.assert_called_once_with(Path(photo.relpath), faces=faces, edge=1600)
             with Image.open(target) as image:
                 exif = image.getexif()
                 self.assertEqual(image.size, (20, 40))
@@ -232,14 +232,15 @@ class MirrorTests(unittest.TestCase):
         tsv.write_text(f"{frame.HEADER}\nbad.ARW\t{CAPTURE}\ngood.ARW\t{CAPTURE}\n", encoding="utf-8")
         smb = FakeSmb({"20261212-bad.jpg": 2, "old.JPG": 3})
         summary = frame.Summary()
-        with (patch.object(frame.gpu_export, "render_auto_cpu",
-                           side_effect=[ValueError("bad RAW"), (Image.new("RGB", (20, 30)), {})]),
+        with (patch.object(frame.gpu_export, "render_auto",
+                           side_effect=[ValueError("bad RAW"), (Image.new("RGB", (20, 30)), {"gpu": "busy"})]),
               patch.object(frame.subprocess, "run", side_effect=smb),
               redirect_stderr(io.StringIO())):
             frame.run(tsv, self.cache / "no.db", source_dir, self.cache / "cache",
                       summary=summary, now=NOW, dry_run=False, limit=None)
         self.assertEqual((summary.listed, summary.in_window, summary.rendered, summary.unchanged,
                           summary.uploaded, summary.deleted, summary.failed), (2, 2, 1, 0, 1, 1, 1))
+        self.assertEqual(summary.on_gpu, 0)  # A CPU fallback still renders but is not counted as GPU.
         self.assertEqual(set(smb.files), {"20261212-bad.jpg", "20261212-good.jpg"})
 
     def test_dry_run_never_writes_cache_or_calls_smb(self):
@@ -248,11 +249,11 @@ class MirrorTests(unittest.TestCase):
         tsv.write_text(f"{frame.HEADER}\na.ARW\t{CAPTURE}\n", encoding="utf-8")
         cache = self.cache / "dry-cache"
         with (patch.object(frame.subprocess, "run") as smb,
-              patch.object(frame.gpu_export, "render_auto_cpu") as cpu,
+              patch.object(frame.gpu_export, "render_auto") as render,
               redirect_stdout(io.StringIO()) as stdout):
             frame.run(tsv, self.cache / "no.db", self.cache, cache,
                       summary=frame.Summary(), now=NOW, dry_run=True, limit=1)
         self.assertIn("would render", stdout.getvalue())
         self.assertFalse(cache.exists())
         smb.assert_not_called()
-        cpu.assert_not_called()
+        render.assert_not_called()

@@ -74,6 +74,7 @@ class Summary:
     listed: int = 0
     in_window: int = 0
     rendered: int = 0
+    on_gpu: int = 0
     unchanged: int = 0
     uploaded: int = 0
     deleted: int = 0
@@ -210,8 +211,10 @@ def face_boxes(db, matches: dict, path: Path):
     ).fetchall() or None
 
 
-def render_jpeg(path: Path, photo: Photo, faces, target: Path):
-    image, _ = gpu_export.render_auto_cpu(path, faces=faces, edge=EDGE)
+def render_jpeg(path: Path, photo: Photo, faces, target: Path) -> bool:
+    """Render through the app's Auto export; return True when the GPU did the work."""
+    # render_auto leases the GPU when there is room and otherwise renders on the CPU.
+    image, info = gpu_export.render_auto(path, faces=faces, edge=EDGE)
     exif = Image.Exif()
     # LibRaw has already applied the camera orientation to the pixels.
     exif[274] = 1
@@ -219,19 +222,21 @@ def render_jpeg(path: Path, photo: Photo, faces, target: Path):
     exif[306] = stamp
     exif.get_ifd(0x8769).update({36867: stamp, 36868: stamp})
     image.save(target, "JPEG", quality=QUALITY, exif=exif)
+    return info.get("gpu") == "yes"
 
 
-def cache_render(path: Path, photo: Photo, source: RenderInput, name: str, blobs: Path, faces) -> Render:
+def cache_render(path: Path, photo: Photo, source: RenderInput, name: str, blobs: Path,
+                 faces) -> tuple[Render, bool]:
     temp = blobs / ".render.tmp"
     try:
-        render_jpeg(path, photo, faces, temp)
+        on_gpu = render_jpeg(path, photo, faces, temp)
         if source_input(path, photo) != source:
             raise ValueError("source changed during render")
         with temp.open("rb") as jpeg:
             digest = hashlib.file_digest(jpeg, "sha256").hexdigest()
         entry = Render(name, source, digest, temp.stat().st_size)
         temp.replace(blobs / entry.blob_name)
-        return entry
+        return entry, on_gpu
     finally:
         temp.unlink(missing_ok=True)
 
@@ -422,7 +427,7 @@ def run(input_path: Path, db_path: Path, source_root: Path, cache: Path,
         for photo, path, source, name in pending:
             try:
                 faces = face_boxes(db, matches, path) if db else None
-                entry = cache_render(path, photo, source, name, blobs, faces)
+                entry, on_gpu = cache_render(path, photo, source, name, blobs, faces)
             except Exception as error:
                 report_failure(summary, f"{photo.relpath!r}: {error}")
                 if previous := renders.get(photo.relpath):
@@ -431,6 +436,7 @@ def run(input_path: Path, db_path: Path, source_root: Path, cache: Path,
             renders[photo.relpath] = entry
             ready.append(entry)
             summary.rendered += 1
+            summary.on_gpu += on_gpu
             save()
 
         if limit is None:
