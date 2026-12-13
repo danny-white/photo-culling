@@ -7,6 +7,23 @@ import Testing
 
 @Suite("Client: caching, errors, decoding")
 struct ClientTests {
+    @Test func prepareExportPostsSizeIDsAndLookWithShortTimeout() async throws {
+        let transport = fixedTransport(status: 202, body: #"{"queued":2}"#)
+        let client = CullingBayClient(baseURL: testBaseURL, transport: transport)
+        try await client.prepareExport(ids: [18, 3], size: .large, autoLook: true)
+        let request = try #require(await transport.requests.first)
+        #expect(request.url?.path == "/m/api/export/prepare")
+        #expect(request.url?.query == nil)
+        #expect(request.httpMethod == "POST")
+        #expect(request.timeoutInterval == 3)
+        #expect(request.value(forHTTPHeaderField: "Content-Type") == "application/json")
+        let body = try #require(request.httpBody)
+        let json = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        #expect(json["ids"] as? [Int] == [18, 3])
+        #expect(json["s"] as? String == "large")
+        #expect(json["look"] as? String == "auto")
+    }
+
     // MARK: ETag
 
     @Test func secondRequestSendsIfNoneMatchAndA304IsServedFromCache() async throws {

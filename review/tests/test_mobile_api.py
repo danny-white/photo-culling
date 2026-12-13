@@ -17,10 +17,10 @@ import time
 import unittest
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "review"))
@@ -1401,7 +1401,13 @@ class ExportLookContract(unittest.TestCase):
         self.addCleanup(self.world.close)
         gradient = Image.linear_gradient("L").point(lambda p: 22 + p * 52 / 255)
         self.frame = gradient.resize((3100, 128)).convert("RGB")
-        self.client = self.world.client(raw_decoder=lambda path: self.frame)
+        self.regular_decode = Mock(return_value=self.frame)
+        self.client = self.world.client(raw_decoder=self.regular_decode)
+        perf_log = self.world.dir / "perf.jsonl"
+        mobile.perf.install(self.world.app, perf_log)
+        handler = next(h for h in mobile.perf.LOG.handlers if Path(h.baseFilename) == perf_log)
+        self.addCleanup(handler.close)
+        self.addCleanup(mobile.perf.LOG.removeHandler, handler)
         linear = np.rint((np.asarray(self.frame) / 255) ** 2.4 * 65535).astype(np.uint16)
         self.headroom = self.enterContext(patch.object(
             mobile.raw_render, "decode_raw_headroom", return_value=linear))
@@ -1411,7 +1417,7 @@ class ExportLookContract(unittest.TestCase):
         path.write_bytes(data)
         with self.world.con:
             cur = self.world.con.execute(
-                "INSERT INTO images(path, filename, capture_ts, gps_lat, gps_lon) VALUES(?,?,?,?,?)",
+                "INSERT INTO images(path, filename, capture_ts, gps_lat, gps_lon, status) VALUES(?,?,?,?,?,'ok')",
                 (str(path), name, 1_700_000_000, 47.5, -122.25))
         return f"/m/api/export/{cur.lastrowid}"
 
@@ -1436,7 +1442,7 @@ class ExportLookContract(unittest.TestCase):
                     self.assertEqual(after.getexif().get_ifd(0x8825)[3], "W")
                 self.assertEqual(self.client.get(base + "&look=unknown").data, plain.data)
                 self.assertEqual(self.client.get(base + "&look=auto").data, auto.data)
-        self.assertEqual(self.headroom.call_count, 4)
+        self.assertEqual(self.headroom.call_count, 2)
 
     def test_contract_export_auto_without_gps(self):
         from PIL import Image
@@ -1476,6 +1482,173 @@ class ExportLookContract(unittest.TestCase):
                 self.assertEqual((plain.status_code, auto.status_code), (200, 200))
                 self.assertEqual(auto.mimetype, "image/jpeg")
                 self.assertEqual(auto.data, plain.data)
+
+    def prepare(self, *urls, size="large", look="auto"):
+        ids = [int(url.rsplit("/", 1)[1]) for url in urls]
+        return self.client.post("/m/api/export/prepare", json={"ids": ids, "s": size, "look": look})
+
+    def test_prepare_validates_and_limits_ids(self):
+        from PIL import Image
+        import mobile
+
+        endpoint = "/m/api/export/prepare"
+        self.assertEqual(self.client.post(endpoint, json=[]).status_code, 400)
+        self.assertEqual(self.client.post(endpoint, json={"ids": "1"}).status_code, 400)
+        self.assertEqual(self.client.post(endpoint, json={"ids": [], "s": "original"}).status_code, 400)
+        jpg = self.add_file("plain.jpg", b"")
+        self.assertEqual(self.prepare(jpg, "/999999").get_json(), {"queued": 0})
+
+        ids = [int(self.add_file(f"limit{i}.arw", b"").rsplit("/", 1)[1]) for i in range(21)]
+        rendered = threading.Event()
+        calls = []
+
+        def render(path, *, faces, edge):
+            calls.append((path.name, edge))
+            if len(calls) == 20:
+                rendered.set()
+            return Image.new("RGB", (8, 8)), dict(gpu="off", decode="cpu")
+
+        with patch.object(mobile.gpu_export, "render_auto", side_effect=render):
+            ans = self.client.post(endpoint, json={
+                "ids": [0, -1, False, True, "1", 1.0, 2**63, ids[0], ids[0], *ids[1:]],
+                "s": "full", "look": "auto",
+            })
+            self.assertEqual((ans.status_code, ans.get_json()), (202, {"queued": 20}))
+            self.assertTrue(rendered.wait(5))
+            self.assertEqual(calls, [(f"limit{i}.arw", None) for i in range(20)])
+
+    def test_prepare_without_auto_warms_regular_decode(self):
+        photo = self.add_file("warm.arw", b"")
+        decoded = threading.Event()
+
+        def decode(path):
+            decoded.set()
+            return self.frame
+
+        self.regular_decode.side_effect = decode
+        self.assertEqual(self.prepare(photo, look=None).get_json(), {"queued": 1})
+        self.assertTrue(decoded.wait(5))
+        response = self.client.get(photo + "?s=large")
+        self.assertEqual(response.status_code, 200)
+        self.regular_decode.assert_called_once()
+        self.headroom.assert_not_called()
+
+    def test_prepare_cache_hit_serves_both_gps_options(self):
+        from PIL import Image
+
+        photo = self.add_file("prepared.arw", b"")
+        marker = self.add_file("marker.arw", b"")
+        next_started = threading.Event()
+        linear = self.headroom.return_value
+
+        def decode(path):
+            if path.name == "marker.arw":
+                next_started.set()
+            return linear
+
+        self.headroom.side_effect = decode
+        response = self.prepare(photo, marker)
+        self.assertEqual((response.status_code, response.get_json()), (202, {"queued": 2}))
+        self.assertTrue(next_started.wait(5))     # the FIFO worker has published the first result
+        for gps in (0, 1):
+            with self.subTest(gps=gps):
+                result = self.client.get(photo + f"?s=large&look=auto&gps={gps}")
+                self.assertEqual(result.status_code, 200)
+                self.assertIn('render_cache;desc="hit"', result.headers["Server-Timing"])
+                with Image.open(io.BytesIO(result.data)) as image:
+                    self.assertEqual(max(image.size), 3000)
+                    self.assertEqual(0x8825 in image.getexif(), bool(gps))
+                    self.assertIn(36867, image.getexif().get_ifd(0x8769))
+                    if gps:
+                        self.assertEqual(image.getexif().get_ifd(0x8825)[3], "W")
+                if not gps:
+                    self.assertEqual(result.headers["X-Culling-Bay-Location"], "removed")
+        self.assertEqual(self.headroom.call_count, 2)
+
+    def test_export_waits_for_in_flight_prepare(self):
+        import mobile
+
+        photo = self.add_file("in-flight.arw", b"")
+        started, waited, release = (threading.Event() for _ in range(3))
+        linear = self.headroom.return_value
+        stage = mobile.perf.stage
+
+        def decode(path):
+            started.set()
+            self.assertTrue(release.wait(10))
+            return linear
+
+        @contextmanager
+        def track_wait(name):
+            if name == "render_wait":
+                waited.set()
+            with stage(name):
+                yield
+
+        self.headroom.side_effect = decode
+        with ThreadPoolExecutor(max_workers=1) as pool, patch.object(mobile.perf, "stage", track_wait):
+            self.assertEqual(self.prepare(photo).status_code, 202)
+            try:
+                self.assertTrue(started.wait(5))
+                export = pool.submit(self.world.app.test_client().get, photo + "?s=large&look=auto")
+                self.assertTrue(waited.wait(5))
+                self.assertFalse(export.done())
+            finally:
+                release.set()
+            result = export.result(timeout=5)
+        self.assertEqual(result.status_code, 200)
+        self.assertIn('render_cache;desc="wait"', result.headers["Server-Timing"])
+        self.headroom.assert_called_once()
+
+    def test_new_prepare_replaces_pending_work_in_fifo_order(self):
+        from PIL import Image
+        import mobile
+
+        photos = [self.add_file(f"queue{i}.arw", b"") for i in range(4)]
+        started, release, finished = (threading.Event() for _ in range(3))
+        calls = []
+
+        def render(path, *, faces, edge):
+            calls.append(path.name)
+            if path.name == "queue0.arw":
+                started.set()
+                self.assertTrue(release.wait(10))
+            if path.name == "queue2.arw":
+                finished.set()
+            return Image.new("RGB", (8, 8)), dict(gpu="off", decode="cpu")
+
+        with patch.object(mobile.gpu_export, "render_auto", side_effect=render):
+            self.assertEqual(self.prepare(*photos[:2]).get_json(), {"queued": 2})
+            try:
+                self.assertTrue(started.wait(5))
+                self.assertEqual(self.prepare(photos[3], photos[2]).get_json(), {"queued": 2})
+            finally:
+                release.set()
+            self.assertTrue(finished.wait(5))
+            self.assertEqual(calls, ["queue0.arw", "queue3.arw", "queue2.arw"])
+
+    def test_render_cache_expires(self):
+        import mobile
+
+        url = self.add_file("expires.arw", b"") + "?look=auto"
+        with patch.object(mobile, "RENDER_TTL_S", 0.05):
+            self.assertEqual(self.client.get(url).status_code, 200)
+            time.sleep(0.08)
+            result = self.client.get(url)
+        self.assertEqual(result.status_code, 200)
+        self.assertIn('render_cache;desc="miss"', result.headers["Server-Timing"])
+        self.assertEqual(self.headroom.call_count, 2)
+
+    def test_render_cache_evicts_oldest_by_bytes(self):
+        import mobile
+
+        a, b, c = [self.add_file(f"bytes{i}.arw", b"") + "?look=auto" for i in range(3)]
+        with patch.object(mobile, "RENDER_CACHE_BYTES", 2 * self.frame.width * self.frame.height * 4):
+            for url, expected in [(a, "miss"), (b, "miss"), (a, "hit"), (c, "miss"), (b, "hit"), (a, "miss")]:
+                result = self.client.get(url)
+                self.assertEqual(result.status_code, 200)
+                self.assertIn(f'render_cache;desc="{expected}"', result.headers["Server-Timing"])
+        self.assertEqual(self.headroom.call_count, 4)
 
 
 class ImportStatusContract(unittest.TestCase):

@@ -117,8 +117,14 @@ def stage(name: str):
     try:
         yield
     finally:
+        record_stage(name, (time.perf_counter() - t) * 1000)
+
+
+def record_stage(name: str, ms: float) -> None:
+    """Add a stage measured by a caller rather than by the stage context manager."""
+    if has_request_context() and g.get("perf") is not None:
         st = g.perf["stages"]
-        st[name] = st.get(name, 0.0) + (time.perf_counter() - t) * 1000
+        st[name] = st.get(name, 0.0) + ms
 
 
 def note(**attrs) -> None:

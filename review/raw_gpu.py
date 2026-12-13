@@ -289,6 +289,7 @@ def _compute(raw, mosaic, demosaic):
 
 
 @torch.inference_mode()
-def postprocess_torch(raw, *, device="cuda", demosaic="ahd") -> np.ndarray:
-    """Return an oriented HWC uint16 linear sRGB frame for the export preset."""
-    return _compute(raw, _upload(raw, device), demosaic).cpu().numpy()
+def postprocess_torch(raw, *, device="cuda", demosaic="ahd", return_tensor=False):
+    """Return an oriented HWC uint16 linear sRGB frame, on the host by default."""
+    frame = _compute(raw, _upload(raw, device), demosaic)
+    return frame if return_tensor else frame.cpu().numpy()

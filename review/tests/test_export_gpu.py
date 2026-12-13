@@ -80,7 +80,22 @@ class ExportTorchTests(unittest.TestCase):
                 pil.thumbnail((edge, edge), Image.Resampling.LANCZOS)
                 np.testing.assert_array_equal(thumbnail_8bit_torch(arr, edge, "cpu"), np.asarray(pil))
 
+    def check_integer_reduce_on_device(self, device):
+        for h, w, edge in ((24, 24, 6), (25, 41, 10), (57, 32, 7), (3, 57, 9), (3, 401, 100),
+                           (900, 3, 100), (79, 121, 12)):
+            with self.subTest(device=device, h=h, w=w, edge=edge):
+                arr = self.rgb(h, w)
+                pil = Image.fromarray(arr)
+                pil.thumbnail((edge, edge), Image.Resampling.LANCZOS)
+                resized = thumbnail_lanczos_torch(torch.from_numpy(arr).to(device), edge, allow_reduce=True)
+                self.assertEqual(resized.device.type, device)
+                np.testing.assert_array_equal(resized.cpu().numpy(), np.asarray(pil))
+
+    def test_cpu_integer_reduce_on_device(self):
+        self.check_integer_reduce_on_device("cpu")
+
     @unittest.skipUnless(torch is not None and torch.cuda.is_available(), "CUDA is unavailable")
     def test_cuda_equivalence(self):
         self.check_finishing("cuda", [(1, 1, 1), (3, 7, 3), (2667, 4000, 3000)])
         self.check_export("cuda")
+        self.check_integer_reduce_on_device("cuda")

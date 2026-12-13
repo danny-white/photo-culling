@@ -1,0 +1,5 @@
+-r requirements.txt
+
+# Torch is optional. The image server runs on the CPU without it.
+# uv pip install --python venv/bin/python torch==2.15.0 --index-url https://download.pytorch.org/whl/cu130 --extra-index-url https://pypi.org/simple
+torch==2.15.0

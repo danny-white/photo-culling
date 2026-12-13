@@ -17,5 +17,11 @@ def decode_raw_headroom(path: str | Path) -> np.ndarray:
     import rawpy
 
     with rawpy.imread(str(path)) as raw:
-        return raw.postprocess(use_camera_wb=True, no_auto_bright=True, output_bps=16,
-                               gamma=(1, 1), highlight_mode=rawpy.HighlightMode.Blend)
+        return postprocess_headroom(raw)
+
+
+def postprocess_headroom(raw) -> np.ndarray:
+    import rawpy
+
+    return raw.postprocess(use_camera_wb=True, no_auto_bright=True, output_bps=16,
+                           gamma=(1, 1), highlight_mode=rawpy.HighlightMode.Blend)

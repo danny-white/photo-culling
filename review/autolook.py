@@ -200,14 +200,20 @@ def _backlit_face_fill(
     return float(np.clip((0.48 - face_med) / 0.48, 0.0, 0.55)) * scene_gate
 
 
-def _estimate_noise(rgb: np.ndarray) -> float:
-    """Immerkaer 3x3 robust high-frequency noise sigma on a native center crop."""
-    h, w = rgb.shape[:2]
+def auto_look_regions(shape):
+    """Return the stride and center-crop slices needed to plan Auto for a frame."""
+    h, w = shape[:2]
+    step = max(1, int((h * w / 65_536) ** 0.5))
     if h < 16 or w < 16:
-        return 0.0
+        return step, None
     cy, cx = h // 2, w // 2
     rh, rw = min(h, 512) // 2, min(w, 512) // 2
-    patch_rgb = _SRGB[np.ascontiguousarray(rgb[cy - rh:cy + rh, cx - rw:cx + rw].transpose(2, 0, 1))]
+    return step, (slice(cy - rh, cy + rh), slice(cx - rw, cx + rw))
+
+
+def _estimate_noise(crop: np.ndarray) -> float:
+    """Immerkaer 3x3 robust high-frequency noise sigma on a native center crop."""
+    patch_rgb = _SRGB[np.ascontiguousarray(crop.transpose(2, 0, 1))]
     patch = _luma(patch_rgb)
     k = (
         patch[:-2, :-2] - 2.0 * patch[:-2, 1:-1] + patch[:-2, 2:]
@@ -279,9 +285,21 @@ def plan_auto_look(
     if rgb.dtype != np.uint16 or rgb.ndim != 3 or rgb.shape[2] != 3 or not rgb.size:
         raise ValueError("Auto look needs a non-empty uint16 linear RGB image")
 
-    h, w = rgb.shape[:2]
-    step = max(1, int((h * w / 65_536) ** 0.5))
+    step, center = auto_look_regions(rgb.shape)
     sample = _luma(_SRGB[rgb[::step, ::step].transpose(2, 0, 1)])
+    crop = rgb[center] if center is not None else None
+    return plan_auto_look_from(sample, crop, rgb.shape, settings, faces=faces)
+
+
+def plan_auto_look_from(
+    sample: np.ndarray,
+    crop: np.ndarray | None,
+    shape: tuple[int, ...],
+    settings: AutoSettings,
+    faces: Sequence[FaceBox] | None = None,
+) -> AutoPlan:
+    """Plan from strided sRGB luma, the linear uint16 center crop, and the full shape."""
+    h, w = shape[:2]
     metrics = _scene_metrics(sample, settings)
     curve = _build_curve(metrics, settings)
 
@@ -306,7 +324,7 @@ def plan_auto_look(
         high_toned = float(np.percentile(sample_toned, 98))
 
     spatial_ok = h >= 16 and w >= 16
-    noise_est = _estimate_noise(rgb) if spatial_ok else 0.0
+    noise_est = _estimate_noise(crop) if crop is not None else 0.0
     noise_atten = float(np.clip(1.0 - (noise_est - 0.007) / 0.022, 0.15, 1.0))
 
     flat = metrics["flat"]

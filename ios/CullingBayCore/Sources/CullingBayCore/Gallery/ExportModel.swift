@@ -17,7 +17,7 @@ public protocol PhotoExportService: AnyObject {
 @Observable
 public final class ExportModel {
     public enum Action: Sendable { case save, share, shareOriginal }
-    public static let shareLimit = 20
+    public nonisolated static let shareLimit = 20
     public nonisolated static let defaultAutoLook = true
     public let action: Action
     public let photos: [Photo]
@@ -34,6 +34,7 @@ public final class ExportModel {
     @ObservationIgnored private let perf: PerfReporter
     @ObservationIgnored private let presetChoice: RawChoice?
     @ObservationIgnored private let onSuccess: (@MainActor () -> Void)?
+    @ObservationIgnored private var didPrepare = false
 
     /// `rawChoice` settles JPEG or RAW in advance, so the sheet does not ask (the Practice tab
     /// always saves the RAW); `run(choice:)` then uses it whatever it is given. `onSuccess` is
@@ -55,6 +56,27 @@ public final class ExportModel {
     public var shareLimitMessage: String? {
         guard action == .share, photos.count > Self.shareLimit else { return nil }
         return "You can share up to \(Self.shareLimit) photos at once. Select fewer photos and try again."
+    }
+
+    public func prepare(autoLook: Bool) async {
+        guard autoLook, !didPrepare, action != .shareOriginal, presetChoice != .raw,
+              shareLimitMessage == nil else { return }
+        var seen: Set<Int> = []
+        let ids = photos.filter { $0.raw && seen.insert($0.id).inserted }.map(\.id)
+        guard !ids.isEmpty else { return }
+
+        // The photos and action are fixed for this sheet, so it can send at most one hint.
+        didPrepare = true
+        let size: CullingBayClient.ExportSize = action == .share ? .large : .full
+        let start = ContinuousClock.now
+        do {
+            try await client.prepareExport(ids: ids, size: size, autoLook: autoLook)
+        } catch is CancellationError {
+            return
+        } catch {
+            await perf.mark(PerfItem(type: "export_prepare_failed", ms: Self.milliseconds(.now - start),
+                                     detail: String(describing: type(of: error))))
+        }
     }
 
     public func run(choice: RawChoice = .jpeg, autoLook: Bool = defaultAutoLook) async {

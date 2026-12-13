@@ -32,15 +32,16 @@ def _sinc(x):
 
 
 @lru_cache(maxsize=32)
-def _lanczos_coefficients(source, target):
-    scale = source / target
-    support = 3 * scale
+def _lanczos_coefficients(source, target, extent):
+    scale = extent / target
+    filter_scale = max(scale, 1)
+    support = 3 * filter_scale
     rows = []
     for out in range(target):
         center = (out + 0.5) * scale
         first = max(0, int(center - support + 0.5))
         stop = min(source, int(center + support + 0.5))
-        positions = [(i - center + 0.5) * (1 / scale) for i in range(first, stop)]
+        positions = [(i - center + 0.5) * (1 / filter_scale) for i in range(first, stop)]
         weights = [_sinc(x) * _sinc(x / 3) if -3 <= x < 3 else 0.0 for x in positions]
         total = sum(weights)
         fixed = [w / total * (1 << _LANCZOS_BITS) for w in weights]
@@ -55,12 +56,12 @@ def _lanczos_coefficients(source, target):
     return torch.from_numpy(indices), torch.from_numpy(coeffs)
 
 
-def _lanczos_pass(img, target, axis):
+def _lanczos_pass(img, target, axis, extent):
     source = img.shape[axis]
-    if source == target:
+    if source == target == extent:
         return img
 
-    indices, coeffs = _lanczos_coefficients(source, target)
+    indices, coeffs = _lanczos_coefficients(source, target, extent)
     indices, coeffs = indices.to(img.device), coeffs.to(img.device)
     shape = [1, 1, 1]
     shape[axis] = target
@@ -74,21 +75,48 @@ def _lanczos_pass(img, target, axis):
     return accumulator.bitwise_right_shift_(_LANCZOS_BITS).clamp_(0, 255).to(torch.uint8)
 
 
-def thumbnail_lanczos_torch(img, edge):
-    """Return PIL's RGB thumbnail on the same device, or None if PIL must reduce first."""
+def _reduce_rgb(img, factor_x, factor_y):
+    """Match Pillow's uint8 integer reduction, including partial blocks at the edges."""
+    height, width = img.shape[:2]
+    full_h, full_w = height // factor_y * factor_y, width // factor_x * factor_x
+    reduced = torch.empty((ceil(height / factor_y), ceil(width / factor_x), 3),
+                          dtype=img.dtype, device=img.device)
+    for top, bottom in ((0, full_h), (full_h, height)):
+        for left, right in ((0, full_w), (full_w, width)):
+            if top == bottom or left == right:
+                continue
+            block_h, block_w = min(factor_y, bottom - top), min(factor_x, right - left)
+            blocks = img[top:bottom, left:right].unflatten(0, (-1, block_h)).unflatten(2, (-1, block_w))
+            sums = blocks.sum(dim=(1, 3), dtype=torch.int32)
+            area = block_h * block_w
+            # Pillow Reduce.c uses a 24-bit reciprocal and adds half the divisor before multiplying.
+            multiplier = int(np.float32(1 << 24) / np.float32(area))
+            pixels = sums.add_(area // 2).mul_(multiplier).bitwise_right_shift_(24).to(torch.uint8)
+            y, x = top // factor_y, left // factor_x
+            reduced[y:y + pixels.shape[0], x:x + pixels.shape[1]] = pixels
+    return reduced
+
+
+def thumbnail_lanczos_torch(img, edge, *, allow_reduce=False):
+    """Return Pillow's RGB thumbnail, or None if integer reduction is disabled and needed."""
     height, width = img.shape[:2]
     if max(height, width) <= edge:
         return img
     if edge <= 0:
         raise ValueError("edge must be positive")
     out_width, out_height = _thumbnail_size(width, height, edge)
-    if width // (2 * out_width) > 1 or height // (2 * out_height) > 1:
-        return None
-
-    width_pass = (out_width, 1)
-    height_pass = (out_height, 0)
+    factor_x = max(1, width // (2 * out_width))
+    factor_y = max(1, height // (2 * out_height))
+    if factor_x > 1 or factor_y > 1:
+        if not allow_reduce:
+            return None
+        img = _reduce_rgb(img, factor_x, factor_y)
+    # Pillow passes the fractional extent of the reduced image as a float to the resampler.
+    width_pass = (out_width, 1, float(np.float32(width / factor_x)))
+    height_pass = (out_height, 0, float(np.float32(height / factor_y)))
     # Image.resize uses vertical-first for extremely tall images.
-    first, second = (height_pass, width_pass) if height > width * 100 else (width_pass, height_pass)
+    first, second = ((height_pass, width_pass) if img.shape[0] > img.shape[1] * 100
+                     else (width_pass, height_pass))
     return _lanczos_pass(_lanczos_pass(img, *first), *second)
 
 
@@ -169,7 +197,7 @@ def export_auto_torch(rgb16: np.ndarray, plan, settings, *, edge: int | None, de
     return _export_auto_torch(rgb16, plan, settings, edge=edge, device=device)
 
 
-def _export_auto_torch(rgb16, plan, settings, *, edge, device, timings=None):
+def _export_auto_torch(rgb16, plan, settings, *, edge, device, timings=None, allow_reduce=False):
     device = torch.device(device)
     img = _apply_auto_look_torch(rgb16, plan, settings, device=device, timings=timings, return_tensor=True)
     if timings is not None:
@@ -177,7 +205,7 @@ def _export_auto_torch(rgb16, plan, settings, *, edge, device, timings=None):
         timings.update(resize=0.0, sharpen=0.0, pil_fallback=0.0)
     resized = img
     if edge and max(img.shape[:2]) > edge:
-        resized = thumbnail_lanczos_torch(img, edge)
+        resized = thumbnail_lanczos_torch(img, edge, allow_reduce=allow_reduce)
         if timings is not None:
             resized_at = transfer_start = _timestamp(device)
             timings["resize"] = (resized_at - finish_start) * 1000

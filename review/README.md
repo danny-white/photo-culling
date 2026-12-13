@@ -31,6 +31,30 @@ name clients use to reach the server.
 - Thumbnails are generated from the embedded RAW previews and cached in `review/cache/`.
 - `--folders` enables **Resume / Redrive** on the monitor.
 
+## Mobile Auto export
+
+The image server can use optional PyTorch for RAW Auto JPEGs. It uses GPU RAW decode for supported
+Bayer files and LibRaw decode for other RAWs. CUDA admission checks free VRAM after acquiring a
+process-wide lock with a three-second timeout. A declined or failed GPU attempt uses the existing
+CPU renderer. The first export initializes CUDA on demand. DAN-362 can replace the admission logic in
+`review/gpu_export.py` at `GpuGate.acquire` with a scheduler lease.
+
+- `CULLING_GPU_EXPORT=auto` (default) uses CUDA when available. Set `off` to force the existing
+  CPU renderer or `cpu` to exercise the Torch renderer on a CPU. See `requirements-gpu.txt` for
+  the optional CUDA build.
+- `CULLING_GPU_MIN_FREE_MB` defaults to 2048 MiB of free CUDA memory.
+
+When the Share or Save sheet opens with Auto enabled, the iPhone posts RAW IDs to
+`/m/api/export/prepare` with a body such as `{"ids":[12,13],"s":"large","look":"auto"}`. Share
+uses `large` (longest edge up to 3000 px) and Save as JPEG uses `full`. The server accepts up to
+20 IDs and responds with HTTP 202 and `{"queued":n}`. One worker renders in order. A newer
+hint replaces pending work, and the active render finishes. A request without `look=auto` warms
+the regular RAW decode instead.
+
+The JPEG request reuses a ready render or waits for one in progress. The image cache has a
+120-second TTL and a 600 MiB limit with oldest-first eviction. EXIF and GPS options are applied
+when each JPEG is encoded.
+
 ## Monitor
 
 Live progress / throughput / ETA / errors / GPU, by year and by folder, the last photo processed,

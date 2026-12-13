@@ -1,10 +1,14 @@
 import unittest
+from dataclasses import fields
 from hashlib import sha256
 
 import numpy as np
 from PIL import Image
 
-from review.autolook import apply_auto_color, auto_look
+from review.autolook import (
+    _SRGB, _luma, AutoSettings, apply_auto_color, auto_look, auto_look_regions,
+    plan_auto_look, plan_auto_look_from,
+)
 
 
 def linear_rgb(srgb):
@@ -33,6 +37,25 @@ def autolook_frames():
 
 
 class AutoLookTests(unittest.TestCase):
+    def test_plan_from_pieces_matches_every_field(self):
+        settings = AutoSettings()
+        for name, rgb, faces in autolook_frames():
+            with self.subTest(frame=name):
+                step, center = auto_look_regions(rgb.shape)
+                luma = _luma(_SRGB[rgb[::step, ::step].transpose(2, 0, 1)])
+                crop = rgb[center].copy() if center is not None else None
+                if crop is not None:
+                    self.assertLessEqual(max(crop.shape[:2]), 512)
+                expected = plan_auto_look(rgb, settings, faces=faces)
+                actual = plan_auto_look_from(luma, crop, rgb.shape, settings, faces=faces)
+                for field in fields(expected):
+                    with self.subTest(field=field.name):
+                        a, b = getattr(actual, field.name), getattr(expected, field.name)
+                        if isinstance(b, np.ndarray):
+                            np.testing.assert_array_equal(a, b)
+                        else:
+                            self.assertEqual(a, b)
+
     def test_matches_pre_refactor_output_bytes(self):
         # Captured before splitting auto_look, using sha256(auto_look(...).tobytes()).
         expected = {
@@ -132,7 +155,6 @@ class AutoLookTests(unittest.TestCase):
         self.assertGreater(clean_out[80, 81, 0] - clean_out[80, 78, 0], 0.10)
 
         noisy_dark = np.clip(0.10 + rng.normal(0.0, 0.045, (160, 160, 3)), 0.0, 1.0).astype(np.float32)
-        from review.autolook import AutoSettings
         denoised = auto_look(linear_rgb(noisy_dark)).astype(np.float32) / 255
         raw_chroma = auto_look(linear_rgb(noisy_dark), AutoSettings(shadow_chroma_denoise=0.0)).astype(np.float32) / 255
         self.assertLess((denoised[..., 0] - denoised[..., 2]).std(),

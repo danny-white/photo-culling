@@ -120,9 +120,11 @@ def _apply_auto_look_torch(rgb, plan, settings, *, device, tile_rows=None, timin
     if timings is not None:
         start = timestamp()
 
-    if any(stride < 0 for stride in rgb.strides) or not rgb.flags.writeable:
-        rgb = rgb.copy()
-    frame = torch.from_numpy(rgb).to(device, non_blocking=True)
+    if isinstance(rgb, np.ndarray):
+        if any(stride < 0 for stride in rgb.strides) or not rgb.flags.writeable:
+            rgb = rgb.copy()
+        rgb = torch.from_numpy(rgb)
+    frame = rgb.to(device, non_blocking=True)
     srgb = torch.from_numpy(_SRGB).to(device, non_blocking=True)
     curve = torch.from_numpy(plan.curve).to(device, dtype=torch.float32, non_blocking=True)
     maps = [

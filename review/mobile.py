@@ -26,6 +26,7 @@ import threading
 import time
 import urllib.request
 import uuid
+from concurrent.futures import Future
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -34,14 +35,13 @@ from flask import (Blueprint, Response, abort, jsonify, render_template_string, 
                    send_file, send_from_directory, url_for)
 from PIL import Image, ImageOps
 
-import autolook
 import people
 import perf
 import previews
-import raw_render
 import region_decode
 import search
 import stacks
+from review import gpu_export, raw_render
 
 log = logging.getLogger(__name__)
 
@@ -89,6 +89,10 @@ DECODES_AT_ONCE = 2      # decodes someone is waiting for (a 1:1 check, an HD zo
 WARM_WORKERS = 2         # decode-ahead: RAWs decoded in the background once their picture is asked for
 WARM_QUEUE = 4           # decode-ahead requests waiting; swiping fast drops the oldest
 WARM_ASK = 4             # photos one /m/api/warm request may name (the card on screen, the next ones)
+EXPORT_EDGES = {"full": None, "large": 3000}
+PREPARE_ASK = 20         # ExportModel.shareLimit
+RENDER_TTL_S = 120
+RENDER_CACHE_BYTES = 600 * 1024**2
 INFO_CACHE = 512         # /m/api/info answers kept in memory (reading a RAW's tags takes ~0.1 s on the NAS)
 # The tags /m/api/info reads with exiftool. "#" asks for the plain number; the others come as
 # exiftool's own words ("Manual", "Multi-segment", "Off, Did not fire").
@@ -2338,26 +2342,161 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
         except Exception:  # noqa: BLE001 - the log line is a courtesy
             return None
 
+    render_cond = threading.Condition()
+    render_cache = collections.OrderedDict()
+    render_bytes = 0
+    rendering = {}
+    prepare_pending = collections.deque()
+    prepare_thread = None
+
+    def expire_renders(now):
+        nonlocal render_bytes
+        while render_cache:
+            expires, size, _ = next(iter(render_cache.values()))
+            if expires > now and render_bytes <= RENDER_CACHE_BYTES:
+                break
+            render_cache.popitem(last=False)
+            render_bytes -= size
+
+    def start_prepare_worker():
+        nonlocal prepare_thread
+        if prepare_thread is None:
+            prepare_thread = threading.Thread(target=prepare_worker, daemon=True, name="export-prepare")
+            prepare_thread.start()
+        render_cond.notify()
+
+    def render_faces(path):
+        con = db_ro()
+        try:
+            return [
+                (float(f["x0"]), float(f["y0"]), float(f["x1"]), float(f["y1"]), float(f["score"]))
+                for f in con.execute(
+                    "SELECT x0, y0, x1, y1, score FROM faces WHERE path=? AND score >= 0.65 "
+                    "AND face_version <> ?",      # a pet's box is not a face for the backlit fill
+                    (path, pc.PET_VERSION),
+                )
+            ] or None
+        except sqlite3.OperationalError:
+            return None
+        finally:
+            con.close()
+
+    def auto_render(rowid, path, edge, *, background=False):
+        """Share one render between the worker and any requests for the same photo and size."""
+        nonlocal render_bytes
+        key = (rowid, edge, "auto")
+        cache_status = "miss"
+        while True:
+            with render_cond:
+                expire_renders(time.monotonic())
+                cached = render_cache.get(key)
+                if cached is not None:
+                    _, _, (im, info, encode_lock) = cached
+                    perf.note(render_cache="hit" if cache_status == "miss" else cache_status,
+                              gpu=info["gpu"], decode=info["decode"])
+                    return im, encode_lock
+                running = rendering.get(key)
+                if running is None:
+                    rendering[key] = done = Future()
+                    break
+            if background:
+                return None
+            cache_status = "wait"
+            with perf.stage("render_wait"):
+                try:
+                    im, info, encode_lock = running.result()
+                except Exception:
+                    continue              # retry a failed speculative render on demand
+            perf.note(render_cache="wait", gpu=info["gpu"], decode=info["decode"])
+            return im, encode_lock
+        try:
+            perf.note(render_cache=cache_status)
+            faces = render_faces(path)
+            slots = contextlib.nullcontext() if background else decode_slots
+            with slots:
+                im, info = gpu_export.render_auto(Path(path), faces=faces, edge=edge)
+            # Pillow temporarily stores encoder options on the Image during save().
+            encode_lock = threading.Lock()
+            result = (im, info, encode_lock)
+            perf.note(gpu=info["gpu"], decode=info["decode"])
+            for stage in ("auto_decode", "auto_look", "resize", "auto_unpack"):
+                if stage in info:
+                    perf.record_stage(stage, info[stage])
+            with render_cond:
+                size = im.width * im.height * 4    # Pillow's in-memory RGB uses four bytes per pixel
+                if size <= RENDER_CACHE_BYTES:
+                    now = time.monotonic()
+                    render_cache[key] = (now + RENDER_TTL_S, size, result)
+                    render_bytes += size
+                    expire_renders(now)
+                    if render_cache:
+                        start_prepare_worker()
+                del rendering[key]
+                done.set_result(result)
+            return im, encode_lock
+        except BaseException as error:
+            with render_cond:
+                del rendering[key]
+                done.set_exception(error)
+            raise
+
+    def prepare_worker():
+        while True:
+            with render_cond:
+                while not prepare_pending:
+                    now = time.monotonic()
+                    expire_renders(now)
+                    delay = next(iter(render_cache.values()))[0] - now if render_cache else None
+                    render_cond.wait(timeout=delay)
+                rid, path, edge, auto = prepare_pending.popleft()
+            try:
+                if auto:
+                    auto_render(rid, path, edge, background=True)
+                else:
+                    warm_decode(path)
+            except Exception as error:
+                log.warning("Export preparation failed for %r (%s)", Path(path).name, type(error).__name__)
+
+    @bp.post("/api/export/prepare")
+    def api_export_prepare():
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict) or not isinstance(data.get("ids"), list):
+            abort(400, description="ids must be a list")
+        size = data.get("s", "full")
+        if size not in ("large", "full"):
+            abort(400, description="s must be large or full")
+        auto = data.get("look") == "auto"
+        ids = []
+        for rid in data["ids"]:
+            if sqlite_int(rid) and rid > 0 and rid not in ids:
+                ids.append(rid)
+                if len(ids) == PREPARE_ASK:
+                    break
+        found = {}
+        if ids:
+            con = db_ro()
+            try:
+                found = dict(con.execute(
+                    f"SELECT rowid, path FROM images WHERE status='ok' AND rowid IN ({','.join('?' * len(ids))})",
+                    ids).fetchall())
+            finally:
+                con.close()
+        pending = [(rid, found[rid], EXPORT_EDGES[size], auto) for rid in ids
+                   if rid in found and Path(found[rid]).suffix.lower() in stacks.RAW_EXTENSIONS]
+        with render_cond:
+            prepare_pending.clear()
+            prepare_pending.extend(pending)
+            if pending:
+                start_prepare_worker()
+        return jsonify(queued=len(pending)), 202
+
     def export_jpeg(rowid: int, edge: int | None, *, keep_gps: bool = True,
                     look: str | None = None) -> tuple[bytes, str] | None:
         """A JPEG with the capture time and optional GPS. edge: longest side, None = full size."""
         con = db_ro()
-        faces: list[tuple[float, float, float, float, float]] = []
         try:
             r = con.execute("SELECT path, filename, capture_ts, gps_lat, gps_lon FROM images WHERE rowid=?",
                             (rowid,)).fetchone()
-            if r and look == "auto" and Path(r["path"]).suffix.lower() in stacks.RAW_EXTENSIONS:
-                try:
-                    faces = [
-                        (float(f["x0"]), float(f["y0"]), float(f["x1"]), float(f["y1"]), float(f["score"]))
-                        for f in con.execute(
-                            "SELECT x0, y0, x1, y1, score FROM faces WHERE path=? AND score >= 0.65 "
-                            "AND face_version <> ?",      # a pet's box is not a face for the backlit fill
-                            (r["path"], pc.PET_VERSION),
-                        )
-                    ]
-                except sqlite3.OperationalError:
-                    faces = []
         finally:
             con.close()
         if not r:
@@ -2365,21 +2504,14 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
         src = Path(r["path"])
         apply_auto = look == "auto" and src.suffix.lower() in stacks.RAW_EXTENSIONS
         if apply_auto:
-            with decode_slots:
-                with perf.stage("auto_decode"):
-                    linear = raw_render.decode_raw_headroom(src)
-                with perf.stage("auto_look"):
-                    im = Image.fromarray(autolook.auto_look(linear, faces=faces or None))
-                del linear
+            im, encode_lock = auto_render(rowid, r["path"], edge)
         else:
+            encode_lock = contextlib.nullcontext()
             im = full_decode(r["path"])
-        if edge and max(im.size) > edge:
-            with perf.stage("resize"):
-                if not apply_auto:
+            if edge and max(im.size) > edge:
+                with perf.stage("resize"):
                     im = im.copy()
-                im.thumbnail((edge, edge), Image.LANCZOS)
-                if apply_auto:
-                    im = autolook.output_sharpen(im)
+                    im.thumbnail((edge, edge), Image.LANCZOS)
         exif = Image.Exif()
         if r["capture_ts"]:
             stamp = datetime.fromtimestamp(r["capture_ts"]).strftime("%Y:%m:%d %H:%M:%S")
@@ -2396,7 +2528,7 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
             gps[1], gps[2] = ("N" if r["gps_lat"] >= 0 else "S"), dms(r["gps_lat"])
             gps[3], gps[4] = ("E" if r["gps_lon"] >= 0 else "W"), dms(r["gps_lon"])
         buf = io.BytesIO()
-        with perf.stage("encode"):
+        with perf.stage("encode"), encode_lock:
             options = {} if keep_gps else {"comment": b""}
             im.save(buf, "JPEG", quality=92, exif=exif, **options)
         return buf.getvalue(), Path(r["filename"]).stem + ".jpg"
@@ -2406,7 +2538,7 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
         """?s=full (default) or large (3000 px, also the viewer's zoom image) for a JPEG; ?s=original
         for the file exactly as it is on the NAS, RAWs included, always as a download; ?dl=1 to download."""
         size = request.args.get("s", "full")
-        edge = {"full": None, "large": 3000}.get(size, None)
+        edge = EXPORT_EDGES.get(size)
         how = "attachment" if request.args.get("dl") == "1" else "inline"
         keep_gps = request.args.get("gps") != "0"
         if edge is None:

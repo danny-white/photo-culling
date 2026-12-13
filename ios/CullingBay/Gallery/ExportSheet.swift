@@ -59,6 +59,11 @@ struct ExportSheet: View {
             }
         }
         .presentationDetents([.medium, .large])
+        .onChange(of: autoLook, initial: true) { _, enabled in
+            if enabled {
+                Task { await model.prepare(autoLook: enabled) }
+            }
+        }
         // Dismissing the sheet cancels this, and the download stops with it.
         .task(id: choice) {
             guard model.action != .share, !model.hasStarted else { return }

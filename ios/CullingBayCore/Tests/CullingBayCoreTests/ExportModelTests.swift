@@ -54,12 +54,47 @@ struct ExportModelTests {
 
     private func make(
         _ photos: [Photo], _ action: ExportModel.Action, service: FakeExportService,
-        rawChoice: RawChoice? = nil, onSuccess: (@MainActor () -> Void)? = nil
+        rawChoice: RawChoice? = nil, client: CullingBayClient? = nil,
+        onSuccess: (@MainActor () -> Void)? = nil
     ) -> (ExportModel, PerfReporter) {
         let perf = PerfReporter(client: testBaseURL, transport: perfTransport)
         return (ExportModel(
-            photos: photos, action: action, client: client, perf: perf, service: service,
+            photos: photos, action: action, client: client ?? self.client, perf: perf, service: service,
             rawChoice: rawChoice, onSuccess: onSuccess), perf)
+    }
+
+    @Test func preparesOnlyRawPhotosInTheActualExportSizeOnce() async throws {
+        for (action, expectedSize) in [(ExportModel.Action.share, "large"), (.save, "full")] {
+            let transport = fixedTransport(status: 202, body: #"{"queued":1}"#)
+            let client = CullingBayClient(baseURL: testBaseURL, transport: transport)
+            let (model, _) = make(photos + [photos[0]], action, service: FakeExportService(), client: client)
+            if action == .save { #expect(model.needsChoice) }
+            await model.prepare(autoLook: false)
+            #expect(await transport.requests.isEmpty)
+            await model.prepare(autoLook: true)
+            await model.prepare(autoLook: true)
+
+            let requests = await transport.requests
+            #expect(requests.count == 1)
+            let body = try #require(requests.first?.httpBody)
+            let json = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+            #expect(json["ids"] as? [Int] == [1])
+            #expect(json["s"] as? String == expectedSize)
+            #expect(json["look"] as? String == "auto")
+        }
+    }
+
+    @Test func originalAndNonRawExportsSkipPrepare() async {
+        let transport = fixedTransport()
+        let client = CullingBayClient(baseURL: testBaseURL, transport: transport)
+        let service = FakeExportService()
+        let (saveRaw, _) = make(photos, .save, service: service, rawChoice: .raw, client: client)
+        let (shareRaw, _) = make(photos, .shareOriginal, service: service, client: client)
+        let (shareJpeg, _) = make([photos[1]], .share, service: service, client: client)
+        for model in [saveRaw, shareRaw, shareJpeg] {
+            await model.prepare(autoLook: true)
+        }
+        #expect(await transport.requests.isEmpty)
     }
 
     @Test func aRawAsksForAChoiceFirst() {

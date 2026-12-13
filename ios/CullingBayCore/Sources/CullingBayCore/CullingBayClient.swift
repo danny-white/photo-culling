@@ -202,6 +202,28 @@ public actor CullingBayClient {
         }
     }
 
+    public enum ExportSize: String, Encodable, Sendable {
+        case large, full
+    }
+
+    /// Hints that the sheet may export these photos. The server accepts the hint before rendering.
+    public func prepareExport(ids: [Int], size: ExportSize, autoLook: Bool) async throws {
+        struct Body: Encodable, Sendable {
+            let ids: [Int]
+            let s: ExportSize
+            let look: String?
+        }
+        struct Reply: Decodable, Sendable {
+            let queued: Int
+        }
+        let ids = Array(ids.prefix(ExportModel.shareLimit))
+        guard !ids.isEmpty else { return }
+        let _: Reply = try await writeJSON(
+            method: "POST", path: "/m/api/export/prepare",
+            body: Body(ids: ids, s: size, look: autoLook ? "auto" : nil),
+            staling: .nothing, timeout: Self.warmTimeout)
+    }
+
     // MARK: Camera details
 
     /// How long the PC gets to answer `info`, in seconds. Reading a RAW's tags can mean waking the NAS.
