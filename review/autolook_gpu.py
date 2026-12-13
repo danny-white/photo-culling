@@ -99,8 +99,9 @@ def apply_auto_look_torch(
     return _apply_auto_look_torch(rgb, plan, settings, device=device, tile_rows=tile_rows)
 
 
-def _apply_auto_look_torch(rgb, plan, settings, *, device, tile_rows=None, timings=None):
-    """Shared implementation with optional synchronized stage timings in milliseconds."""
+def _apply_auto_look_torch(rgb, plan, settings, *, device, tile_rows=None, timings=None,
+                           return_tensor=False):
+    """Render to host RGB or a device tensor, with optional stage timings in milliseconds."""
     import torch
     from torch.nn.functional import interpolate
 
@@ -156,11 +157,12 @@ def _apply_auto_look_torch(rgb, plan, settings, *, device, tile_rows=None, timin
 
     if timings is not None:
         computed = timestamp()
+        timings.update(upload=(uploaded - start) * 1000, compute=(computed - uploaded) * 1000)
+    if return_tensor:
+        return out
     result = out.cpu().numpy()
     if timings is not None:
-        downloaded = timestamp()
-        timings.update(upload=(uploaded - start) * 1000, compute=(computed - uploaded) * 1000,
-                       download=(downloaded - computed) * 1000)
+        timings["download"] = (timestamp() - computed) * 1000
     return result
 
 
