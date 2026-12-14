@@ -33,6 +33,7 @@ struct SettingsView: View {
                 } footer: {
                     Text("A yellow box where the camera focused, on the card, in the burst picker and in the 1:1 check. Changes at once.")
                 }
+                highlightsSection
                 offlineSection
                 if let version = AppVersion.label(info: Bundle.main.infoDictionary) {
                     Section {
@@ -53,6 +54,55 @@ struct SettingsView: View {
                     Button("Done") { dismiss() }
                 }
             }
+        }
+    }
+
+    // MARK: Highlights
+
+    @ViewBuilder
+    private var highlightsSection: some View {
+        let highlights = services.highlights
+        Section {
+            NavigationLink {
+                HighlightsServerView()
+            } label: {
+                LabeledContent("TV gallery server", value: services.highlightsURL.absoluteString)
+            }
+            Text(highlightsStatus)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+            Button("Sync Highlights now") {
+                highlights.sync(force: true)
+            }
+            .disabled(services.link.isWorkingOffline)
+            if highlights.totalBytes > 0 {
+                Button("Clear Highlights cache", role: .destructive) {
+                    highlights.clearCache()
+                }
+            }
+        } header: {
+            Text("Highlights")
+        } footer: {
+            Text("Caches your TV album on this phone automatically and updates whenever the TV export folder changes.")
+        }
+    }
+
+    private var highlightsStatus: String {
+        let highlights = services.highlights
+        switch highlights.syncState {
+        case .checking:
+            return "Checking TV album for updates…"
+        case .downloading(let done, let total):
+            return "Caching on iPhone… \(done) of \(total)"
+        case .offline:
+            return "Offline · \(HighlightsFormat.photoCount(highlights.cachedViewCount)) cached · \(HighlightsFormat.bytes(highlights.totalBytes))"
+        case .failed(let message):
+            return message
+        case .idle:
+            if highlights.photos.isEmpty {
+                return "Not cached yet"
+            }
+            return "\(HighlightsFormat.photoCount(highlights.cachedViewCount)) of \(highlights.photos.count) cached · \(HighlightsFormat.bytes(highlights.totalBytes))"
         }
     }
 
@@ -173,6 +223,68 @@ private struct ServerAddressView: View {
                     }
                 }
                 .disabled(model.validURL == nil)
+            }
+        }
+    }
+}
+
+@MainActor
+private struct HighlightsServerView: View {
+    @Environment(AppServices.self) private var services
+    @Environment(\.dismiss) private var dismiss
+    @State private var text: String = HighlightsPreferences.customURLString
+    @State private var checking = false
+    @State private var status = ""
+
+    private var effectiveURL: URL {
+        HighlightsConfig.normalizedURL(text) ?? HighlightsConfig.defaultURL(from: services.serverURL)
+    }
+
+    private var isValid: Bool {
+        text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || HighlightsConfig.normalizedURL(text) != nil
+    }
+
+    var body: some View {
+        Form {
+            Section {
+                TextField(HighlightsConfig.defaultURL(from: services.serverURL).absoluteString, text: $text)
+                    .keyboardType(.URL)
+                    .textContentType(.URL)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                if !text.isEmpty {
+                    Button("Use default (\(HighlightsConfig.defaultURL(from: services.serverURL).absoluteString))") {
+                        text = ""
+                    }
+                }
+            } footer: {
+                Text("Leave blank to use port 8797 on your Culling Bay server. Set a custom address if the TV gallery moves to another host (such as the N100).")
+            }
+            Section {
+                Button("Check connection") {
+                    Task {
+                        checking = true
+                        status = ""
+                        let client = HighlightsClient(baseURL: effectiveURL, transport: URLSessionTransport())
+                        let ok = await client.checkHealth()
+                        status = ok ? "Connected to \(effectiveURL.absoluteString)." : "Could not reach \(effectiveURL.absoluteString)."
+                        checking = false
+                    }
+                }
+                .disabled(!isValid || checking)
+                if checking { ProgressView() }
+                if !status.isEmpty { Text(status).font(.footnote) }
+            }
+        }
+        .navigationTitle("TV gallery server")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .confirmationAction) {
+                Button("Save") {
+                    services.setHighlightsServer(text)
+                    dismiss()
+                }
+                .disabled(!isValid)
             }
         }
     }

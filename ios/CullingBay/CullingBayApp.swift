@@ -20,6 +20,7 @@ struct CullingBayApp: App {
                         Task { await perf.flush() }
                         // Downloads run only while the app is open, and nothing polls the PC.
                         services.offline.cancel()
+                        services.highlights.cancel()
                         services.link.setActive(false)
                     }
                     // Back at the front, the PC is probed again. A tap that failed while the app was
@@ -28,6 +29,7 @@ struct CullingBayApp: App {
                         services.link.setActive(true)
                         services.cullQueue.resume(restartInFlight: true)
                         services.offline.sync()
+                        services.highlights.sync()
                     }
                 }
         }

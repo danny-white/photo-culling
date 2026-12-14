@@ -1,14 +1,15 @@
 import SwiftUI
 
-/// Four tabs in one app: Gallery and Cull (decision N15), Practice, and People.
+/// Five tabs in one app: Gallery, Highlights (offline-cached TV album), Cull, Practice, and People.
 struct RootView: View {
     private enum Tab {
-        case gallery, cull, practice, people
+        case gallery, highlights, cull, practice, people
     }
 
     @Environment(AppServices.self) private var services
     @Environment(\.scenePhase) private var scenePhase
-    @State private var tab = LaunchOptions.startsOnPeople
+    @State private var tab = LaunchOptions.startsOnHighlights
+        ? Tab.highlights : LaunchOptions.startsOnPeople
         ? Tab.people : LaunchOptions.startsOnPractice
         ? Tab.practice : LaunchOptions.startsOnCull ? Tab.cull : Tab.gallery
 
@@ -45,6 +46,10 @@ struct RootView: View {
                 .id(services.generation)
                 .tabItem { Label("Gallery", systemImage: "photo.on.rectangle") }
                 .tag(Tab.gallery)
+            HighlightsTab()
+                .id(services.generation)
+                .tabItem { Label("Highlights", systemImage: "sparkles") }
+                .tag(Tab.highlights)
             CullTabView()
                 .id(services.generation)
                 .tabItem { Label("Cull", systemImage: "rectangle.stack") }

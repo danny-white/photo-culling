@@ -34,6 +34,10 @@ enum LaunchOptions {
         UserDefaults.standard.string(forKey: "CBStartTab") == "people"
     }
 
+    static var startsOnHighlights: Bool {
+        UserDefaults.standard.string(forKey: "CBStartTab") == "highlights"
+    }
+
     /// A person id, as `GET /m/api/people` lists them.
     static var openPerson: Int? { integer("CBOpenPerson") }
 

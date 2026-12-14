@@ -33,6 +33,9 @@ final class AppServices {
     private(set) var importStatus: ImportStatusModel
     /// Days kept on the phone, so they open with no connection (Settings > Offline).
     private(set) var offline: OfflineManager
+    /// Curated TV album ("Highlights") cached on the phone and kept in sync with `photo-gallery`.
+    private(set) var highlightsURL: URL
+    private(set) var highlights: HighlightsModel
     /// Every full-resolution crop of the focus check goes through this, a couple at a time, so
     /// the writes of a decision always have a connection to the server free.
     let cropGate = CropLoadGate(limit: 2)
@@ -58,6 +61,8 @@ final class AppServices {
         self.people = connection.people
         self.importStatus = connection.importStatus
         self.offline = connection.offline
+        self.highlightsURL = connection.highlightsURL
+        self.highlights = connection.highlights
         wireLink()
     }
 
@@ -80,6 +85,7 @@ final class AppServices {
             guard let self, self.link === link else { return }
             self.offline.sync()
         }
+        highlights.sync()
     }
 
     /// Reaching the PC again sends the taps waiting, syncs the saved days, refreshes the days
@@ -87,12 +93,16 @@ final class AppServices {
     /// open Cull day is left as it is. Work offline stops the downloads.
     private func wireLink() {
         link.onReachable = { [weak self] in self?.reachedPC() }
-        link.onWorkOffline = { [weak self] in self?.offline.cancel() }
+        link.onWorkOffline = { [weak self] in
+            self?.offline.cancel()
+            self?.highlights.sync()
+        }
     }
 
     private func reachedPC() {
         cullQueue.resume()
         offline.sync()
+        highlights.sync()
         let days = cullDays, home = home, practice = practice
         Task { await days.refresh() }
         if case .failed = home.phase {
@@ -111,6 +121,7 @@ final class AppServices {
         settings.serverURL = url
         serverURL = url
         offline.cancel()
+        highlights.cancel()
         cullQueue.stop()
         link.stop()
         let connection = Self.connect(to: url, settings: settings)
@@ -126,10 +137,24 @@ final class AppServices {
         people = connection.people
         importStatus = connection.importStatus
         offline = connection.offline
+        highlightsURL = connection.highlightsURL
+        highlights = connection.highlights
         wireLink()
         // This server may still have taps waiting from an earlier visit.
         startLink()
         generation += 1
+    }
+
+    /// Updates the optional custom Highlights (`photo-gallery`) server address. Passing an empty
+    /// string reverts to port 8797 on the Culling Bay server host.
+    func setHighlightsServer(_ raw: String) {
+        HighlightsPreferences.customURLString = raw
+        let nextURL = HighlightsPreferences.effectiveURL(cullingBayURL: serverURL)
+        guard nextURL != highlightsURL else { return }
+        highlights.cancel()
+        highlightsURL = nextURL
+        highlights = Self.makeHighlights(url: nextURL, link: link)
+        highlights.sync(force: true)
     }
 
     /// A session for one day of the Cull tab. `match` is the search hit it was opened from.
@@ -166,6 +191,8 @@ final class AppServices {
         let people: PeopleHomeModel
         let importStatus: ImportStatusModel
         let offline: OfflineManager
+        let highlightsURL: URL
+        let highlights: HighlightsModel
     }
 
     private static func connect(to url: URL, settings: any GallerySettings) -> Connection {
@@ -208,6 +235,8 @@ final class AppServices {
             client: client, store: offlineStore,
             downloader: OfflineDownloader(baseURL: url, transport: network, store: offlineStore),
             canReachPC: { link.isOnline })
+        let highlightsURL = HighlightsPreferences.effectiveURL(cullingBayURL: url)
+        let highlights = makeHighlights(url: highlightsURL, link: link)
         return Connection(
             link: link, network: network, client: client, loader: loader, perf: perf,
             home: HomeModel(client: client, settings: settings),
@@ -216,7 +245,26 @@ final class AppServices {
                 client: client, store: FilePracticeDraftStore(directory: practiceStoreDirectory(for: url))),
             people: PeopleHomeModel(client: client),
             importStatus: ImportStatusModel(client: client, link: link),
-            offline: offline)
+            offline: offline,
+            highlightsURL: highlightsURL,
+            highlights: highlights)
+    }
+
+    private static func makeHighlights(url: URL, link: ServerLink) -> HighlightsModel {
+        let dir = highlightsStoreDirectory(for: url)
+        let store = HighlightsStore(root: dir)
+        let client = HighlightsClient(baseURL: url, transport: URLSessionTransport())
+        return HighlightsModel(
+            client: client,
+            store: store,
+            isWorkingOffline: { link.isWorkingOffline },
+            excludeFromBackup: {
+                try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                var values = URLResourceValues()
+                values.isExcludedFromBackup = true
+                var root = dir
+                try? root.setResourceValues(values)
+            })
     }
 
     /// Where the Cull queue keeps its unsent taps: one folder per server, so changing the server
@@ -237,6 +285,12 @@ final class AppServices {
     private static func offlineStoreDirectory(for url: URL) -> URL {
         URL.applicationSupportDirectory.appending(
             path: "Offline/\(serverFolderName(for: url))", directoryHint: .isDirectory)
+    }
+
+    /// Where the cached Highlights (TV album) photos live: one folder per `photo-gallery` server.
+    private static func highlightsStoreDirectory(for url: URL) -> URL {
+        URL.applicationSupportDirectory.appending(
+            path: "Highlights/\(serverFolderName(for: url))", directoryHint: .isDirectory)
     }
 
     private static func serverFolderName(for url: URL) -> String {
