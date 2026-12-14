@@ -28,30 +28,32 @@ struct CullDaysView: View {
     private static let topID = "days-top"
 
     var body: some View {
-        ScrollViewReader { proxy in
-            list(proxy)
-        }
-    }
-
-    private func list(_ proxy: ScrollViewProxy) -> some View {
         @Bindable var days = services.cullDays
-        return ScrollView {
-            LazyVStack(alignment: .leading, spacing: 0) {
-                Color.clear.frame(height: 0).id(Self.topID)
-                // Work offline, or the taps waiting while the PC is out of reach.
-                CullOfflineBanner(queue: services.cullQueue)
-                if showsUnreachable {
-                    UnreachableBanner(hasSavedDays: OfflinePreferences.isEnabled)
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    // Work offline, or the taps waiting while the PC is out of reach.
+                    CullOfflineBanner(queue: services.cullQueue)
+                        .id(Self.topID)
+                    if showsUnreachable {
+                        UnreachableBanner(hasSavedDays: OfflinePreferences.isEnabled)
+                    }
+                    content
                 }
-                content
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 12)
             }
-            .padding(.horizontal, 12)
-        }
-        .refreshable {
-            // A pull asks the PC at once whether it is there, then loads the list.
-            await services.link.checkNow()
-            await days.refresh()
-            services.offline.sync()
+            .refreshable {
+                // A pull asks the PC at once whether it is there, then loads the list.
+                await services.link.checkNow()
+                await days.refresh()
+                services.offline.sync()
+            }
+            .task {
+                await days.load()
+                await scrollBack(proxy)
+                if LaunchOptions.openSendAll && sendAll == nil { openSendAll() }
+            }
         }
         .navigationTitle("Days")
         .searchable(
@@ -69,11 +71,6 @@ struct CullDaysView: View {
                     Label("Open in Safari", systemImage: "safari")
                 }
             }
-        }
-        .task {
-            await days.load()
-            await scrollBack(proxy)
-            if LaunchOptions.openSendAll && sendAll == nil { openSendAll() }
         }
         .sheet(item: $sendAll) { launch in
             CullSendAllView(model: launch.model, onSent: {
