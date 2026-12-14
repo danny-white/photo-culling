@@ -230,6 +230,32 @@ struct HighlightsTests {
         #expect(syncer.state == .permissionDenied)
     }
 
+    // MARK: Album Comparison
+
+    @Test func albumComparerMatchesDatePrefixedAndEnhancedFilenames() {
+        let highlights = [
+            HighlightPhoto(id: "h1", url: "/img/tv/h1", name: "20240525-DSC01002.jpg"),
+            HighlightPhoto(id: "h2", url: "/img/tv/h2", name: "20240614-DSC00601.jpg"),
+            HighlightPhoto(id: "h3", url: "/img/tv/h3", name: "20150223-DSC_0116-Edit.jpg"),
+        ]
+        let local = [
+            LocalPhotosAlbumItem(id: "l1", filename: "DSC01002.HEIC"),
+            LocalPhotosAlbumItem(id: "l2", filename: "DSC00601-Enhanced-NR.HEIC"),
+            LocalPhotosAlbumItem(id: "l3", filename: "DSC_0116.jpg"),
+            LocalPhotosAlbumItem(id: "l4", filename: "DSC09999.jpg"),
+        ]
+
+        let result = HighlightsAlbumComparer.compare(
+            albumTitle: "CameraDan", localItems: local, highlights: highlights)
+        #expect(result.totalInLocalAlbum == 4)
+        #expect(result.matched.count == 3)
+        #expect(result.matched.first(where: { $0.local.id == "l1" })?.kind == .exactStem)
+        #expect(result.matched.first(where: { $0.local.id == "l2" })?.kind == .baseStem)
+        #expect(result.matched.first(where: { $0.local.id == "l3" })?.kind == .baseStem)
+        #expect(result.onlyInLocalAlbum.map(\.filename) == ["DSC09999.jpg"])
+        #expect(!result.isSubset)
+    }
+
     // MARK: Helpers
 
     private func makeTempDir() -> URL {

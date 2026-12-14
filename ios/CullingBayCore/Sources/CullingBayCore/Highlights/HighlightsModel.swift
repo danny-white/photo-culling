@@ -293,10 +293,12 @@ public final class HighlightsModel {
             return
         }
 
-        let total = missing.count
-        var done = 0
+        let totalPhotos = currentPhotos.count
+        let totalFiles = missing.count
+        var doneFiles = 0
         var hadError = false
-        syncState = .downloading(done: 0, total: total)
+        let initialCached = store.cachedCount(for: .view, in: currentPhotos)
+        syncState = .downloading(done: initialCached, total: totalPhotos)
 
         let client = client
         let maxConcurrent = 4
@@ -322,20 +324,23 @@ public final class HighlightsModel {
                 enqueueNext()
             }
 
+            var cachedViews = initialCached
             while let (kind, succeeded) = await group.next() {
                 if Task.isCancelled || isWorkingOffline() {
                     group.cancelAll()
                     break
                 }
-                done += 1
+                doneFiles += 1
                 if succeeded {
-                    if kind == .thumb || done % 8 == 0 || done == total {
+                    if kind == .view { cachedViews += 1 }
+                    if kind == .thumb || doneFiles % 8 == 0 || doneFiles == totalFiles {
                         cacheRevision += 1
                     }
                 } else {
                     hadError = true
                 }
-                syncState = .downloading(done: done, total: total)
+                // Count completed photos (each photo needs thumb + view; report cachedViews out of totalPhotos).
+                syncState = .downloading(done: min(cachedViews, totalPhotos), total: totalPhotos)
                 enqueueNext()
             }
         }

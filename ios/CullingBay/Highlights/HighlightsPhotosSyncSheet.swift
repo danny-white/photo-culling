@@ -71,6 +71,16 @@ struct HighlightsPhotosSyncSheet: View {
                     Text("Whenever you open Culling Bay (and opportunistically in the background on Wi-Fi), any new or updated photos in your TV album are downloaded at full resolution and added to \"\(syncer.albumName)\". Removed or re-edited photos are updated automatically.")
                 }
 
+                Section {
+                    NavigationLink {
+                        HighlightsCompareAlbumView()
+                    } label: {
+                        Label("Compare an iPhone album (e.g. CameraDan)", systemImage: "checklist")
+                    }
+                } footer: {
+                    Text("Read-only check to see which photos in an existing iPhone album are already in Highlights (3+) before deleting it.")
+                }
+
                 if !syncer.syncedPhotoIDs.isEmpty && !syncer.isSyncing {
                     Section {
                         Button("Reset sync history", role: .destructive) {
