@@ -6,6 +6,7 @@ After=network.target
 [Service]
 Type=simple
 WorkingDirectory=/home/danny/photo-culling
+Environment=PHOTO_CULL_GPU_QUEUE=on
 # The flags (systemd needs the command on one line, so they are explained here):
 #   --db           trial_out/trial.db: the photo index. The server only reads it.
 #   --log          trial_out/run.log: the tagging run's log, shown on the desktop monitor page.

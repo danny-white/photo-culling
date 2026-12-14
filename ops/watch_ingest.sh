@@ -34,8 +34,7 @@
 # their marker's, folders with no marker or an old-format one, and folders with failed photos to
 # retry. Once every 24 hours ($MARKERS/.last-full-scan) it takes every folder's signature, which
 # catches a photo rewritten in place. It logs one "poll: ..." line at least once an hour (the
-# health check reads it to see the watcher is alive), and one email when a poll finishes folders
-# and leaves nothing pending.
+# health check reads it to see the watcher is alive).
 #
 # A visit whose only reason is failed photos to retry (the photos themselves unchanged) is a
 # "retry-only" visit: it runs `run --retry-failed` and, only if at least one photo became ok, the
@@ -60,7 +59,6 @@ PY=${PY:-./venv/bin/python}                            # run from $PROJ, so this
 PETS_PY=${PETS_PY:-./venv-pets/bin/python}             # the venv with torch, for the `pets` step (skipped if absent)
 CHECK_MOUNT=${CHECK_MOUNT:-1}                          # 0 skips both mount guards: for tests only
 STABLE_MINUTES=${STABLE_MINUTES:-15}                   # a folder must be quiet this long before we touch it
-NOTIFY_EMAIL=${NOTIFY_EMAIL:-97danny.white@gmail.com}  # emailed via msmtp (~/.msmtprc) when a poll finishes folders
 DRY_RUN=${DRY_RUN:-0}                                  # 1: log what would happen, run nothing, write nothing
 
 FULL_SCAN_EVERY=$((24 * 3600))   # seconds between passes that take every folder's signature
@@ -107,9 +105,6 @@ if [ "$CHECK_MOUNT" = 1 ]; then
         exit 1
     fi
 fi
-
-# How many photos are done before this poll's work, for the email's "processed" count.
-ok_before=$(sqlite3 "$DB" "SELECT COUNT(*) FROM images WHERE status='ok'" 2>/dev/null || echo 0)
 
 # The extensions a run registers, from photo_cull.py itself so the two can't drift apart. The
 # folder signature counts only these. Without them no signature can be taken, so stop.
@@ -166,11 +161,18 @@ queue() {
     if [ "${3:-}" = retry ]; then retry_only["$1"]=1; fi
 }
 old_format=()     # folders whose marker is the old single number: upgrade it, or process
-# Scoped to YYYY/YYYY-MM-DD -- the date-organized library only. $LIBRARY_ROOT also has other
-# top-level folders (screenshots, $RECYCLE.BIN, one-off trip dumps, ...) that are NOT meant to
-# be auto-culled; a bare */*/ glob would silently wander into those.
-folders=("$LIBRARY_ROOT"/[0-9][0-9][0-9][0-9]/*/)
-folders=("${folders[@]%/}")
+# Scoped to YYYY/YYYY-MM-DD* (with matching year) -- the date-organized library only.
+# $LIBRARY_ROOT also has other top-level folders (screenshots, $RECYCLE.BIN, one-off trip
+# dumps, ...) and nested year folders (e.g. 2026/2026/) that are NOT meant to be auto-culled;
+# a bare */*/ glob would silently wander into those.
+folders=()
+for f in "$LIBRARY_ROOT"/[0-9][0-9][0-9][0-9]/[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*/; do
+    f=${f%/}
+    parent=${f%/*}
+    year=${parent##*/}
+    base=${f##*/}
+    [ "${base:0:4}" = "$year" ] && folders+=("$f")
+done
 # Every folder's own mtime, in one stat call: all an unchanged folder costs.
 declare -A dir_mtime=()
 if [ "${#folders[@]}" -gt 0 ]; then
@@ -301,9 +303,6 @@ if [ "${#todo[@]}" -gt 0 ]; then
     mapfile -t todo < <(printf '%s\n' "${todo[@]}" | sort)
 fi
 
-done_folders=()        # folders finished (marker written) this poll
-batch_retry=0          # photos still pending or waiting for a retry, in folders this poll processed
-batch_unreadable=0     # originals that can't be read, in folders this poll processed
 tsv="$INBOX/pending.tsv"
 
 # read_state FOLDER: the folder's counts from photo_cull's folder-state, in st_disk, st_rows,
@@ -320,15 +319,12 @@ read_state() {
 # files and photos that used all their tries ("unreadable") don't hold it back. Otherwise the
 # folder stays unmarked, with the signature this visit handled kept in <shoot>.visited.
 settle() {
-    batch_retry=$((batch_retry + st_pending + st_retry))
-    batch_unreadable=$((batch_unreadable + st_unreadable))
     if [ "$st_pending" -eq 0 ] && [ "$st_retry" -eq 0 ]; then
         if ! printf '%s\n' "$cur" > "$marker"; then
             log "could not write the finished marker for $folder"
             return
         fi
         rm -f "$MARKERS/$name.visited"
-        done_folders+=("$name")
         "$PY" "$STATUS_HELPER" "$STATUS" finished "$name" "$count" >> "$LOG" 2>&1
         log "done: $folder -> $tsv"
     else
@@ -461,39 +457,6 @@ for folder in "${todo[@]}"; do
 done
 
 [ "$DRY_RUN" = 1 ] || write_resting_status
-
-# Batch-complete email: one per poll that finished at least one folder and left nothing pending
-# in the DB (a poll that stopped early, with Ollama down, leaves rows pending and stays silent; the
-# poll that finishes the batch sends it). Idle polls send nothing.
-if [ "$DRY_RUN" != 1 ] && [ "${#done_folders[@]}" -gt 0 ]; then
-    pending_after=$(sqlite3 "$DB" "SELECT COUNT(*) FROM images WHERE status='pending'" 2>/dev/null || echo 0)
-    ok_after=$(sqlite3 "$DB" "SELECT COUNT(*) FROM images WHERE status='ok'" 2>/dev/null || echo 0)
-    if [ "$pending_after" -eq 0 ]; then
-        processed=$((ok_after - ok_before))
-        [ "$processed" -ge 0 ] || processed=0
-        listed=$(printf '  %s\n' "${done_folders[@]:0:20}")
-        [ "${#done_folders[@]}" -le 20 ] || listed+=$'\n'"  ... and $((${#done_folders[@]} - 20)) more"
-        subject="Photo cull: batch complete ($processed processed)"
-        body="Batch finished: ${#done_folders[@]} folder(s) done, $processed photo(s) processed this run; $ok_after culled in all, $pending_after pending.
-
-Folders done:
-$listed
-
-Photos waiting for a retry: $batch_retry (the watcher tries again every 15 minutes, up to 4 tries each)
-Originals that can't be read: $batch_unreadable (empty or damaged files; see the pipeline health page)
-
-Ready to sync in Lightroom: Library -> Plug-in Extras -> Sync AI Cull Data..."
-        if command -v msmtp >/dev/null 2>&1; then
-            if printf 'Subject: %s\nTo: %s\n\n%s\n' "$subject" "$NOTIFY_EMAIL" "$body" | msmtp "$NOTIFY_EMAIL"; then
-                log "sent batch-complete email ($processed processed)"
-            else
-                log "msmtp send FAILED (check ~/.msmtprc and ~/.msmtp.log) -- batch WAS complete ($processed processed)"
-            fi
-        else
-            log "batch complete ($processed processed) but msmtp isn't installed -- no email sent"
-        fi
-    fi
-fi
 
 # Heartbeat: one line, at most once an hour and always when something was processed, so the log
 # (and the health check reading it) shows the watcher is alive on idle polls too.

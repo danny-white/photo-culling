@@ -1,0 +1,16 @@
+.git
+.claude
+__pycache__
+*.pyc
+venv
+venv-pets
+trial_out
+models
+eval
+ios
+lightroom-plugin
+cull.csv
+review/cache
+review/tests
+review/static/m/ciri-portrait
+review/static/m/expressions

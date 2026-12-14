@@ -48,6 +48,7 @@ from werkzeug.exceptions import HTTPException
 # Reuse the culler's image loading / thresholds.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import photo_cull as pc  # noqa: E402
+import gpu_queue  # noqa: E402
 import mobile  # noqa: E402  -- Culling Bay Mobile, the phone routes under /m
 from eval_audit import make_eval_blueprint  # noqa: E402
 import previews  # noqa: E402
@@ -239,8 +240,18 @@ def api_semantic_search():
         return jsonify({"error": "no embeddings indexed yet -- run `photo_cull.py embed`"}), 503
 
     try:
-        qvec = np.asarray(pc.infer_embed(CFG["embed_base_url"], None, pc.EMBED_MODEL, q),
-                          dtype=np.float32)
+        with gpu_queue.lease(
+            "photo-review",
+            "nomic-query.v1",
+            priority="interactive",
+            timeout=gpu_queue.INTERACTIVE_QUERY_TIMEOUT,
+            on_unavailable="bypass",
+        ) as lease:
+            lease.check_active()
+            lease.progress("run", 0)
+            qvec = np.asarray(pc.infer_embed(CFG["embed_base_url"], None, pc.EMBED_MODEL, q),
+                              dtype=np.float32)
+            lease.finish("ok", "response_end", 1)
     except Exception as e:  # noqa: BLE001 - embedding server hiccup shouldn't 500 the page
         return jsonify({"error": f"embed failed: {pc._exc_text(e)[:200]}"}), 502
     qnorm = np.linalg.norm(qvec)

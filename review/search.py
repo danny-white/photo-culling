@@ -35,6 +35,8 @@ import urllib.request
 
 import numpy as np
 
+import gpu_queue
+
 import perf
 
 log = logging.getLogger(__name__)
@@ -277,29 +279,47 @@ class Search:
         return {"photos": len(idx["ids"]), "captions": int(idx["cap_have"].sum()), "pictures": int(idx["pic_have"].sum())}
 
     # ---------------------------------------------------------------- queries
-    def _ollama_embed(self, text: str) -> list:
+    def _ollama_embed(self, text: str, *, priority: str = "interactive") -> list:
         """The query through nomic-embed-text in Ollama's native /api/embed, which (unlike /v1/embeddings)
         takes keep_alive: the model stays loaded for KEEP_ALIVE after each query, so a search an hour
         after the last one doesn't wait seconds for it to load. The same vector as /v1 gives."""
         req = urllib.request.Request(
             self.ollama + "/api/embed", method="POST", headers={"Content-Type": "application/json"},
             data=json.dumps({"model": self.pc.EMBED_MODEL, "input": text, "keep_alive": KEEP_ALIVE}).encode())
-        try:
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                return json.loads(resp.read().decode())["embeddings"][0]
-        except urllib.error.HTTPError as e:
-            with e:
-                raise RuntimeError(f"HTTP {e.code}: {e.read().decode(errors='replace')[:300]}") from None
+        timeout = (gpu_queue.WARMUP_QUERY_TIMEOUT if priority == "background"
+                   else gpu_queue.INTERACTIVE_QUERY_TIMEOUT)
+        with gpu_queue.lease(
+            "photo-review",
+            "nomic-query.v1",
+            priority=priority,
+            timeout=timeout,
+            on_unavailable="bypass",
+        ) as lease:
+            lease.check_active()
+            lease.progress("run", 0)
+            try:
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    vec = json.loads(resp.read().decode())["embeddings"][0]
+            except urllib.error.HTTPError as e:
+                with e:
+                    lease.finish("error", "response_end", 0)
+                    raise RuntimeError(f"HTTP {e.code}: {e.read().decode(errors='replace')[:300]}") from None
+            lease.finish("ok", "response_end", 1)
+            return vec
 
-    def _caption_vec(self, text: str) -> np.ndarray:
-        v = np.asarray(self._embed(text), np.float32)
+    def _caption_vec(self, text: str, *, priority: str = "interactive") -> np.ndarray:
+        if self._embed == self._ollama_embed:
+            raw = self._ollama_embed(text, priority=priority)
+        else:
+            raw = self._embed(text)
+        v = np.asarray(raw, np.float32)
         return v / (np.linalg.norm(v) or 1)
 
     def prime(self) -> None:
         """Load what a first search would otherwise wait for: CLIP's text half, and the caption model
         in Ollama (kept loaded for KEEP_ALIVE). Run it in the background after the index is built."""
         for what, run in (("CLIP text half", lambda: self.clip.text("warm up")),
-                          ("caption model", lambda: self._caption_vec("warm up"))):
+                          ("caption model", lambda: self._caption_vec("warm up", priority="background"))):
             t = time.perf_counter()
             try:
                 run()

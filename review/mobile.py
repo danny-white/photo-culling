@@ -216,6 +216,27 @@ def day_of(path: str) -> str | None:
     return rel.rsplit("/", 1)[0] if "/" in rel else None
 
 
+_YEAR_RE = re.compile(r"^\d{4}$")
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_LEGACY_FOLDERS = ("2022/PNGs",)
+
+
+def is_expected_library_path(path: str) -> bool:
+    """True if path is <LIBRARY_ROOT>/YYYY/YYYY-MM-DD/<file> (with matching year) or a known legacy folder."""
+    if not path.startswith(LIBRARY_ROOT + "/"):
+        return False
+    rel = path[len(LIBRARY_ROOT) + 1:]
+    parts = rel.split("/")
+    if len(parts) == 3 and f"{parts[0]}/{parts[1]}" in _LEGACY_FOLDERS:
+        return True
+    if len(parts) != 3:
+        return False
+    year, folder, _ = parts
+    if not (_YEAR_RE.match(year) and _DATE_RE.match(folder) and folder.startswith(year + "-")):
+        return False
+    return day_date(f"{year}/{folder}") is not None
+
+
 def day_date(day: str) -> str | None:
     m = re.search(r"(\d{4})-(\d{2})-(\d{2})", day.rsplit("/", 1)[-1])
     if not m:
@@ -1883,9 +1904,14 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
             ungeo = con.execute("SELECT COUNT(*) FROM images WHERE status='ok' AND gps_checked IS NULL "
                                 "AND COALESCE(processed_at, '') < ?", (cutoff,)).fetchone()[0]
             folders: dict[str, str] = {}
+            misplaced_folders: collections.Counter[str] = collections.Counter()
             for r in con.execute("SELECT path, processed_at FROM images WHERE status='ok'"):
-                f = os.path.dirname(r["path"])
+                p = r["path"]
+                f = os.path.dirname(p)
                 folders[f] = max(folders.get(f, ""), r["processed_at"] or "")
+                if not is_expected_library_path(p):
+                    rel_dir = f[len(LIBRARY_ROOT) + 1:] if f.startswith(LIBRARY_ROOT + "/") else f
+                    misplaced_folders[rel_dir] += 1
             summed = {r["folder"] for r in con.execute("SELECT folder FROM day_summaries")}
             errored = con.execute("SELECT COUNT(*) FROM images WHERE status='error'").fetchone()[0]
             # Failed photos: those another try can still help, and those no try will (empty files,
@@ -2006,6 +2032,17 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
                   "Look for another copy on the camera card, the T7, or in the same folder under a name like "
                   "NAME-2.CR3. If the originals are gone for good, list their paths in "
                   "~/photo-culling/trial_out/known-unreadable.txt (one per line) to silence this.")
+        if misplaced_folders:
+            n_misplaced = sum(misplaced_folders.values())
+            top = misplaced_folders.most_common(3)
+            names = [f"{cnt} in {fld}" for fld, cnt in top]
+            where = ", ".join(names[:-1]) + " and " + names[-1] if len(names) > 1 else names[0]
+            if len(misplaced_folders) > 3:
+                where += f" (and {len(misplaced_folders) - 3} more)"
+            alert("warn", f"{n_misplaced:,} photo{'s' if n_misplaced != 1 else ''} in wrong folder",
+                  f"Expected YYYY/YYYY-MM-DD/<file> under {LIBRARY_ROOT}; found {where}.",
+                  "Move the files to /mnt/passport/Pictures/YYYY/YYYY-MM-DD/ on the NAS, "
+                  "remove the old folder's .done marker in trial_out/ingest_markers/, and delete its stale rows from trial.db.")
         mount = None
         if check_mount:
             mount = inbox_problem()

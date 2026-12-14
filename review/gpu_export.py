@@ -10,6 +10,7 @@ from traceback import clear_frames
 
 from PIL import Image
 
+import gpu_queue
 from . import autolook, raw_render
 
 log = logging.getLogger(__name__)
@@ -56,6 +57,24 @@ class GpuGate:
                 if free < int(os.environ.get("CULLING_GPU_MIN_FREE_MB", "2048")) * 1024**2:
                     info["gpu"] = "busy"
                     device = None
+            if device is not None and device.type == "cuda" and gpu_queue.is_enabled():
+                with gpu_queue.lease(
+                    "photo-review",
+                    "photo-export.v1",
+                    priority="interactive",
+                    timeout=self.timeout,
+                    on_unavailable="skip",
+                ) as lease:
+                    if lease.skipped:
+                        info["gpu"] = "busy"
+                        yield None
+                        return
+                    lease.check_active()
+                    lease.progress("run", 0)
+                    info["gpu"] = "yes"
+                    yield device
+                    lease.finish("ok", "unknown", 1)
+                return
             if device is not None:
                 info["gpu"] = "yes"
             yield device

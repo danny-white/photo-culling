@@ -54,6 +54,8 @@ import numpy as np
 from PIL import Image, ImageOps
 import pillow_heif
 
+import gpu_queue
+
 pillow_heif.register_heif_opener()
 
 # exifread logs "File format not recognized." for ISO-BMFF raws (e.g. CR3); we fall back to
@@ -791,8 +793,12 @@ def is_oom(err: Exception) -> bool:
     return any(k in m for k in ("out of memory", "cudamalloc", "cuda error", "vram", "oom"))
 
 
+def _caption_profile(model: str) -> str:
+    return "photo-caption4.v1" if ":4b" in model or model.endswith("4b") else "photo-caption9.v1"
+
+
 def analyze_vlm(client, work: Image.Image, fast: bool, prompt: "str | None" = None,
-                model: "str | None" = None) -> tuple[dict, str]:
+                model: "str | None" = None, parent_workflow: "str | None" = None) -> tuple[dict, str]:
     """Run the VLM with an OOM ladder: primary@1536 -> primary@1024 -> fallback@1024.
     Returns (coerced_fields, model_used). `prompt` and `model` (the primary) default to VLM_PROMPT
     and MODEL_PRIMARY; only eval/run_qwen.py passes them."""
@@ -806,21 +812,35 @@ def analyze_vlm(client, work: Image.Image, fast: bool, prompt: "str | None" = No
     last_err = None
     for model, edge in ladder:
         img = jpeg_bytes(work if edge == MAX_EDGE else to_working(work, edge))
-        try:
-            resp = client.chat(
-                model=model,
-                messages=[{"role": "user", "content": prompt, "images": [img]}],
-                think=False,
-                format=VLM_SCHEMA,
-                options={"num_ctx": NUM_CTX, "temperature": 0},
-                keep_alive=KEEP_ALIVE,
-            )
+        profile = _caption_profile(model)
+        keep_alive = gpu_queue.ollama_keep_alive(KEEP_ALIVE)
+        with gpu_queue.lease(
+            "photo-ingest",
+            profile,
+            priority="background",
+            parent=parent_workflow,
+            timeout=gpu_queue.INGEST_ACQUIRE_TIMEOUT,
+        ) as lease:
+            lease.check_active()
+            lease.progress("run", 0)
+            try:
+                resp = client.chat(
+                    model=model,
+                    messages=[{"role": "user", "content": prompt, "images": [img]}],
+                    think=False,
+                    format=VLM_SCHEMA,
+                    options={"num_ctx": NUM_CTX, "temperature": 0},
+                    keep_alive=keep_alive,
+                )
+            except Exception as e:  # noqa: BLE001
+                last_err = e
+                if is_oom(e):
+                    lease.finish("oom", "response_end", 0)
+                    continue          # shrink / downshift and retry under a fresh lease
+                lease.finish("error", "unknown", 0)
+                raise
+            lease.finish("ok", "response_end", 1)
             return coerce_vlm(extract_json(resp["message"]["content"])), model
-        except Exception as e:  # noqa: BLE001
-            last_err = e
-            if is_oom(e):
-                continue          # shrink / downshift and retry
-            raise
     raise last_err
 
 
@@ -1387,7 +1407,7 @@ def is_transient_model_error(e: Exception) -> bool:
     return is_timeout_error(e) or "disconnected" in str(e).lower()
 
 
-def process_one(client, path: Path, fast: bool) -> dict:
+def process_one(client, path: Path, fast: bool, parent_workflow: "str | None" = None) -> dict:
     """Full pipeline for one image. Returns a dict of DB columns to write.
     On failure returns status='error' with an error_class. A timeout, dropped connection or 5xx
     gets one more try after TRANSIENT_WAIT_S. Raises OllamaDown if Ollama can't be reached."""
@@ -1421,8 +1441,13 @@ def process_one(client, path: Path, fast: bool) -> dict:
 
     for try_no in (1, 2):
         try:
-            vlm, model_used = analyze_vlm(client, work, fast)
+            if parent_workflow is not None:
+                vlm, model_used = analyze_vlm(client, work, fast, parent_workflow=parent_workflow)
+            else:
+                vlm, model_used = analyze_vlm(client, work, fast)
             break
+        except gpu_queue.QueueCancelled:
+            raise
         except Exception as e:  # noqa: BLE001
             if is_connect_error(e):
                 raise OllamaDown(_exc_text(e)) from e
@@ -1865,34 +1890,41 @@ def cmd_run(args):
         left_pending = 0
         t_start = time.time()
         try:
-            for i, path in enumerate(todo, 1):
-                prev = conn.execute("SELECT attempts FROM images WHERE path=?", (str(path),)).fetchone()
-                attempts = ((prev["attempts"] if prev else 0) or 0) + 1
-                t0 = time.time()
-                try:
-                    result = process_one(client, path, args.fast)
-                except OllamaDown:
-                    # Ollama went away mid-run: this photo and the rest keep their rows as they were
-                    # (no attempt recorded), so the next run starts where this one stopped.
-                    left_pending = len(todo) - i + 1
-                    break
-                result["attempts"] = attempts
-                result["last_attempt_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
-                result["prompt_version"] = VLM_PROMPT_VERSION
-                result["harness_version"] = harness_ver
-                upsert_result(conn, str(path), result)
-                done += 1
-                dt = time.time() - t0
-                avg = (time.time() - t_start) / done
-                eta = avg * (len(todo) - i)
-                if result["status"] == "ok":
-                    msg = (f"{result['verdict'].upper():6s} {result['quality_stars']}* "
-                           f"sharp={result['sharpness']:.0f} exp={result['exposure_flag']:5s} "
-                           f"{result['subject'][:32]}")
-                else:
-                    msg = f"ERROR [{result['error_class']}] {result['error_msg'][:60]}"
-                print(f"[{i}/{len(todo)}] {path.name:24s} -> {msg}  ({dt:.1f}s, ETA {_fmt_eta(eta)})")
-        except KeyboardInterrupt:
+            with gpu_queue.Workflow("photo-ingest", priority="background", total=len(todo)) as wf:
+                for i, path in enumerate(todo, 1):
+                    wf.wait_if_paused()
+                    prev = conn.execute("SELECT attempts FROM images WHERE path=?", (str(path),)).fetchone()
+                    attempts = ((prev["attempts"] if prev else 0) or 0) + 1
+                    t0 = time.time()
+                    try:
+                        if wf.id is not None:
+                            result = process_one(client, path, args.fast, parent_workflow=wf.id)
+                        else:
+                            result = process_one(client, path, args.fast)
+                    except OllamaDown:
+                        # Ollama went away mid-run: this photo and the rest keep their rows as they were
+                        # (no attempt recorded), so the next run starts where this one stopped.
+                        left_pending = len(todo) - i + 1
+                        wf.mark_failed()
+                        break
+                    result["attempts"] = attempts
+                    result["last_attempt_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+                    result["prompt_version"] = VLM_PROMPT_VERSION
+                    result["harness_version"] = harness_ver
+                    upsert_result(conn, str(path), result)
+                    done += 1
+                    wf.advance(done)
+                    dt = time.time() - t0
+                    avg = (time.time() - t_start) / done
+                    eta = avg * (len(todo) - i)
+                    if result["status"] == "ok":
+                        msg = (f"{result['verdict'].upper():6s} {result['quality_stars']}* "
+                               f"sharp={result['sharpness']:.0f} exp={result['exposure_flag']:5s} "
+                               f"{result['subject'][:32]}")
+                    else:
+                        msg = f"ERROR [{result['error_class']}] {result['error_msg'][:60]}"
+                    print(f"[{i}/{len(todo)}] {path.name:24s} -> {msg}  ({dt:.1f}s, ETA {_fmt_eta(eta)})")
+        except (KeyboardInterrupt, gpu_queue.QueueCancelled):
             print("\nInterrupted — progress saved. Re-run to resume.")
 
         print(f"\nProcessed {done} image(s) in {_fmt_eta(time.time() - t_start)}.")
@@ -2410,29 +2442,66 @@ def cmd_embed(args):
 
     done = errs = skipped = 0
     t0 = time.time()
-    for i, r in enumerate(rows, 1):
-        path = r["path"]
-        text = build_embed_text(r)
-        if not text:
-            skipped += 1
-            continue  # nothing to embed (e.g. blank caption) -- leave unindexed, not an error
-        try:
-            vec = infer_embed(args.base_url, api_key, EMBED_MODEL, text)
-            conn.execute(
-                "INSERT OR REPLACE INTO embeddings(path, embed_version, model, dims, vector, created_at) "
-                "VALUES(?,?,?,?,?,?)",
-                (path, EMBED_VERSION, EMBED_MODEL, len(vec), pack_vector(vec),
-                 datetime.now(timezone.utc).isoformat(timespec="seconds")))
-            conn.commit()
-            done += 1
-        except Exception as e:  # noqa: BLE001
-            errs += 1
-            print(f"[{i}/{len(rows)}] {Path(path).name:24s} -> ERROR {_exc_text(e)[:70]}")
-            continue
-        if i % 200 == 0 or i == len(rows):
-            elapsed = time.time() - t0
-            eta = (elapsed / i) * (len(rows) - i)
-            print(f"[{i}/{len(rows)}] embedded  ({elapsed/i*1000:.0f}ms/img, ETA {_fmt_eta(eta)})")
+    embed_chunk = 16
+    processed = 0
+    try:
+        with gpu_queue.Workflow("photo-ingest", priority="background", total=len(rows)) as wf:
+            idx = 0
+            while idx < len(rows):
+                wf.wait_if_paused()
+                batch = rows[idx:idx + embed_chunk]
+                with gpu_queue.lease(
+                    "photo-ingest",
+                    "photo-embed.v1",
+                    priority="background",
+                    parent=wf.id,
+                    timeout=gpu_queue.INGEST_ACQUIRE_TIMEOUT,
+                    total=len(batch),
+                ) as lease:
+                    lease.check_active()
+                    lease.progress("run", 0)
+                    batch_done = 0
+                    yielded = False
+                    for r in batch:
+                        idx += 1
+                        processed += 1
+                        path = r["path"]
+                        text = build_embed_text(r)
+                        if not text:
+                            skipped += 1
+                            batch_done += 1
+                            lease.progress("run", batch_done)
+                            continue  # nothing to embed (e.g. blank caption) -- leave unindexed, not an error
+                        try:
+                            vec = infer_embed(args.base_url, api_key, EMBED_MODEL, text)
+                            conn.execute(
+                                "INSERT OR REPLACE INTO embeddings(path, embed_version, model, dims, vector, created_at) "
+                                "VALUES(?,?,?,?,?,?)",
+                                (path, EMBED_VERSION, EMBED_MODEL, len(vec), pack_vector(vec),
+                                 datetime.now(timezone.utc).isoformat(timespec="seconds")))
+                            conn.commit()
+                            done += 1
+                        except Exception as e:  # noqa: BLE001
+                            errs += 1
+                            print(f"[{processed}/{len(rows)}] {Path(path).name:24s} -> ERROR {_exc_text(e)[:70]}")
+                        batch_done += 1
+                        lease.progress("run", batch_done)
+                        if processed % 200 == 0 or processed == len(rows):
+                            elapsed = time.time() - t0
+                            eta = (elapsed / processed) * (len(rows) - processed)
+                            print(f"[{processed}/{len(rows)}] embedded  ({elapsed/processed*1000:.0f}ms/img, ETA {_fmt_eta(eta)})")
+                        if lease.should_yield and batch_done < len(batch):
+                            yielded = True
+                            break
+                    if yielded:
+                        lease.finish("checkpoint", "response_end", batch_done)
+                    else:
+                        lease.finish("ok", "response_end", batch_done)
+                    wf.advance(processed)
+            if errs:
+                wf.mark_failed()
+    except (KeyboardInterrupt, gpu_queue.QueueCancelled):
+        print("\nInterrupted — progress saved. Re-run to resume.")
     print(f"\nDone: {done} ok / {skipped} skipped (no text) / {errs} error in {_fmt_eta(time.time() - t0)}.")
     if errs:   # non-zero, so the ingest watcher logs "embed FAILED" instead of carrying on silently
         sys.exit(1)
@@ -2598,6 +2667,81 @@ def cmd_pets(args):
     missing = [f for f in (PET_DET_FILE, "projection.npz") if not (PET_DIR / f).exists()]
     if missing:
         sys.exit(f"No pet model files in {PET_DIR}: missing {', '.join(missing)}.")
+    conn = connect(args.db)
+    folders = [Path(f).resolve() for f in args.folder] if args.folder else None
+    chunk_paths_file = getattr(args, "_chunk_paths", None)
+    if chunk_paths_file:
+        paths = [line for line in Path(chunk_paths_file).read_text(encoding="utf-8").splitlines() if line]
+    else:
+        done_paths = set() if args.force else {r["path"] for r in conn.execute(
+            "SELECT path FROM faces_checked WHERE face_version=?", (PET_VERSION,))}
+        paths = [r["path"] for r in conn.execute("SELECT path FROM images WHERE status='ok' ORDER BY path DESC")
+                 if r["path"] not in done_paths]
+        if folders:
+            paths = [p for p in paths if any(_is_under(Path(p), f) for f in folders)]
+        if args.limit:
+            paths = paths[: args.limit]
+    if not paths:
+        print(f"Nothing to check (all ok images already at {PET_VERSION}).")
+        return
+
+    chunk = 16   # read ahead a chunk at a time, so loaded pictures never pile up in memory
+    if gpu_queue.is_enabled() and not chunk_paths_file and args.device != "cpu":
+        # Run each bounded chunk in a short-lived child process inside a `photo-pets.v1` lease
+        # so process exit frees 100% of CUDA memory before yielding to other apps.
+        print(f"Finding pets in {len(paths)} picture(s) with {PET_VERSION} via GPU scheduler "
+              f"(bounded {chunk}-photo chunks, {args.workers} readers) -> faces.")
+        t0 = time.time()
+        errs = 0
+        try:
+            with gpu_queue.Workflow("photo-ingest", priority="background", total=len(paths)) as wf:
+                for start in range(0, len(paths), chunk):
+                    wf.wait_if_paused()
+                    batch = paths[start:start + chunk]
+                    with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8") as tf:
+                        tf.write("\n".join(batch) + "\n")
+                        tmp_path = tf.name
+                    try:
+                        with gpu_queue.lease(
+                            "photo-ingest",
+                            "photo-pets.v1",
+                            priority="background",
+                            parent=wf.id,
+                            timeout=gpu_queue.INGEST_ACQUIRE_TIMEOUT,
+                        ) as lease:
+                            lease.check_active()
+                            lease.progress("run", 0)
+                            cmd = [
+                                sys.executable, str(Path(__file__).resolve()), "pets",
+                                "--db", str(args.db),
+                                "--workers", str(args.workers),
+                                "--device", args.device,
+                                "--_chunk-paths", tmp_path,
+                            ]
+                            if args.force:
+                                cmd.append("--force")
+                            child_env = {**os.environ, "PHOTO_CULL_GPU_QUEUE": "off"}
+                            rc = subprocess.run(cmd, env=child_env, check=False).returncode
+                            if rc == 0:
+                                lease.finish("ok", "child_exit", 1)
+                            else:
+                                errs += 1
+                                lease.finish("error", "child_exit", 0)
+                        wf.advance(min(start + chunk, len(paths)))
+                    finally:
+                        try:
+                            os.unlink(tmp_path)
+                        except OSError:
+                            pass
+                if errs:
+                    wf.mark_failed()
+        except (KeyboardInterrupt, gpu_queue.QueueCancelled):
+            print("\nInterrupted — progress saved. Re-run to resume.")
+        print(f"\nDone: {len(paths)} checked in {_fmt_eta(time.time() - t0)} ({errs} chunk error(s)).")
+        if errs:
+            sys.exit(1)
+        return
+
     from concurrent.futures import ThreadPoolExecutor
     pets = Pets(device=args.device)
     try:
@@ -2605,19 +2749,6 @@ def cmd_pets(args):
     except ImportError as e:
         sys.exit(f"Pets need torch, ultralytics and timm ({e}). Run it with venv-pets/bin/python "
                  f"(how to build it: requirements-pets.txt).")
-    conn = connect(args.db)
-    folders = [Path(f).resolve() for f in args.folder] if args.folder else None
-    done_paths = set() if args.force else {r["path"] for r in conn.execute(
-        "SELECT path FROM faces_checked WHERE face_version=?", (PET_VERSION,))}
-    paths = [r["path"] for r in conn.execute("SELECT path FROM images WHERE status='ok' ORDER BY path DESC")
-             if r["path"] not in done_paths]
-    if folders:
-        paths = [p for p in paths if any(_is_under(Path(p), f) for f in folders)]
-    if args.limit:
-        paths = paths[: args.limit]
-    if not paths:
-        print(f"Nothing to check (all ok images already at {PET_VERSION}).")
-        return
     print(f"Finding pets in {len(paths)} picture(s) with {PET_VERSION} on {device} ({args.workers} readers) -> faces.")
 
     def load(p):
@@ -3147,17 +3278,30 @@ def day_facts(rows: "list[dict]") -> str:
     ] + lines)
 
 
-def infer_daysum(base_url: str, model: str, facts: str, timeout: float = 300) -> str:
+def infer_daysum(base_url: str, model: str, facts: str, timeout: float = 300,
+                 parent_workflow: "str | None" = None) -> str:
     """One call to Ollama's native /api/chat (it takes num_ctx and think, which the OpenAI endpoint
     doesn't). Returns the two lines joined by a newline."""
     import urllib.request
     body = {"model": model, "think": False, "stream": False, "format": DAYSUM_SCHEMA,
             "options": {"num_ctx": 8192, "temperature": 0.3},
             "messages": [{"role": "user", "content": DAYSUM_PROMPT.format(facts=facts)}]}
+    if gpu_queue.is_enabled():
+        body["keep_alive"] = gpu_queue.ollama_keep_alive("5m")
     req = urllib.request.Request(base_url.rstrip("/") + "/api/chat", data=json.dumps(body).encode(),
                                  headers={"Content-Type": "application/json"}, method="POST")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        out = json.loads(json.loads(resp.read().decode())["message"]["content"])
+    with gpu_queue.lease(
+        "photo-ingest",
+        "photo-summary9.v1",
+        priority="background",
+        parent=parent_workflow,
+        timeout=gpu_queue.INGEST_ACQUIRE_TIMEOUT,
+    ) as lease:
+        lease.check_active()
+        lease.progress("run", 0)
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            out = json.loads(json.loads(resp.read().decode())["message"]["content"])
+        lease.finish("ok", "response_end", 1)
     day = _WEEKDAY_LEAD.sub("", out["day"].strip()).strip()
     day = day[:1].upper() + day[1:]
     return day.rstrip(".") + ".\n" + out["highlights"].strip().rstrip(".") + "."
@@ -3189,20 +3333,34 @@ def cmd_daysum(args):
         return
     print(f"Summarising {len(todo)} folder(s) with {args.model} via {args.ollama} ...", flush=True)
     t0, errs = time.time(), 0
-    for i, (folder, rows, facts, h) in enumerate(todo, 1):
-        try:
-            summary = infer_daysum(args.ollama, args.model, facts)
-        except Exception as e:  # noqa: BLE001 -- one bad day never stops the rest
-            errs += 1
-            print(f"[{i}/{len(todo)}] {folder}: ERROR {_exc_text(e)[:100]}", flush=True)
-            continue
-        conn.execute("INSERT OR REPLACE INTO day_summaries(folder, summary, model, version, frames, input_hash, created_at) "
-                     "VALUES (?,?,?,?,?,?,?)",
-                     (folder, summary, args.model, DAYSUM_VERSION, len(rows), h,
-                      datetime.now(timezone.utc).isoformat(timespec="seconds")))
-        conn.commit()
-        if i % 25 == 0 or i == len(todo):
-            print(f"[{i}/{len(todo)}] {Path(folder).name}: {summary.splitlines()[0]}  ({_fmt_eta(time.time() - t0)})", flush=True)
+    try:
+        with gpu_queue.Workflow("photo-ingest", priority="background", total=len(todo)) as wf:
+            for i, (folder, rows, facts, h) in enumerate(todo, 1):
+                wf.wait_if_paused()
+                try:
+                    if wf.id is not None:
+                        summary = infer_daysum(args.ollama, args.model, facts, parent_workflow=wf.id)
+                    else:
+                        summary = infer_daysum(args.ollama, args.model, facts)
+                except gpu_queue.QueueCancelled:
+                    raise
+                except Exception as e:  # noqa: BLE001 -- one bad day never stops the rest
+                    errs += 1
+                    print(f"[{i}/{len(todo)}] {folder}: ERROR {_exc_text(e)[:100]}", flush=True)
+                    wf.advance(i)
+                    continue
+                conn.execute("INSERT OR REPLACE INTO day_summaries(folder, summary, model, version, frames, input_hash, created_at) "
+                             "VALUES (?,?,?,?,?,?,?)",
+                             (folder, summary, args.model, DAYSUM_VERSION, len(rows), h,
+                              datetime.now(timezone.utc).isoformat(timespec="seconds")))
+                conn.commit()
+                wf.advance(i)
+                if i % 25 == 0 or i == len(todo):
+                    print(f"[{i}/{len(todo)}] {Path(folder).name}: {summary.splitlines()[0]}  ({_fmt_eta(time.time() - t0)})", flush=True)
+            if errs:
+                wf.mark_failed()
+    except (KeyboardInterrupt, gpu_queue.QueueCancelled):
+        print("\nInterrupted — progress saved. Re-run to resume.")
     print(f"Done: {len(todo) - errs} summarised, {errs} error(s).")
     if errs:   # non-zero, so the ingest watcher logs "daysum FAILED"
         sys.exit(1)
@@ -3411,6 +3569,7 @@ def build_parser() -> argparse.ArgumentParser:
                     help="Check photos already done too: their old pet rows are deleted and fresh ones "
                          "inserted, which CHANGES THEIR FACE IDS (labels in annotations.db point at them). "
                          "Default: skip them, so a killed run resumes for free.")
+    pe.add_argument("--_chunk-paths", dest="_chunk_paths", help=argparse.SUPPRESS)
     pe.set_defaults(func=cmd_pets)
 
     fg = sub.add_parser("faces-group", help="Group every face (from `faces`) by who it looks like into "
