@@ -13,6 +13,7 @@ import Observation
 final class AppServices {
     let settings: UserDefaultsGallerySettings
     let exporter = PhotoLibraryExportService()
+    let photosAlbumService: PhotosAlbumService
     /// The phone's network, for the link.
     let path = NetworkPathWatcher()
     private(set) var serverURL: URL
@@ -36,6 +37,7 @@ final class AppServices {
     /// Curated TV album ("Highlights") cached on the phone and kept in sync with `photo-gallery`.
     private(set) var highlightsURL: URL
     private(set) var highlights: HighlightsModel
+    private(set) var highlightsPhotosSync: HighlightsPhotosSyncModel
     /// Every full-resolution crop of the focus check goes through this, a couple at a time, so
     /// the writes of a decision always have a connection to the server free.
     let cropGate = CropLoadGate(limit: 2)
@@ -46,8 +48,10 @@ final class AppServices {
 
     init() {
         let settings = UserDefaultsGallerySettings()
-        let connection = Self.connect(to: settings.serverURL, settings: settings)
+        let albumService = PhotosAlbumService()
+        let connection = Self.connect(to: settings.serverURL, settings: settings, albumService: albumService)
         self.settings = settings
+        self.photosAlbumService = albumService
         self.serverURL = settings.serverURL
         self.link = connection.link
         self.network = connection.network
@@ -63,6 +67,7 @@ final class AppServices {
         self.offline = connection.offline
         self.highlightsURL = connection.highlightsURL
         self.highlights = connection.highlights
+        self.highlightsPhotosSync = connection.highlightsPhotosSync
         wireLink()
     }
 
@@ -71,6 +76,7 @@ final class AppServices {
     func launch() {
         guard !launched else { return }
         launched = true
+        HighlightsBackgroundSync.register(services: self)
         path.start { [weak self] hasPath in self?.link.pathChanged(hasPath: hasPath) }
         startLink()
     }
@@ -85,7 +91,20 @@ final class AppServices {
             guard let self, self.link === link else { return }
             self.offline.sync()
         }
-        highlights.sync()
+        syncHighlightsAndPhotos()
+    }
+
+    /// Refreshes the Highlights cache and, when auto-sync to Apple Photos is enabled, pulls any
+    /// new or updated photos at full resolution into the configured Photos album.
+    func syncHighlightsAndPhotos() {
+        let highlights = highlights
+        let photosSync = highlightsPhotosSync
+        Task {
+            await highlights.syncAndWait()
+            if HighlightsPreferences.autoSyncToPhotos, !highlights.photos.isEmpty {
+                photosSync.sync(photos: highlights.photos, interactive: false)
+            }
+        }
     }
 
     /// Reaching the PC again sends the taps waiting, syncs the saved days, refreshes the days
@@ -95,6 +114,7 @@ final class AppServices {
         link.onReachable = { [weak self] in self?.reachedPC() }
         link.onWorkOffline = { [weak self] in
             self?.offline.cancel()
+            self?.highlightsPhotosSync.cancel()
             self?.highlights.sync()
         }
     }
@@ -102,7 +122,7 @@ final class AppServices {
     private func reachedPC() {
         cullQueue.resume()
         offline.sync()
-        highlights.sync()
+        syncHighlightsAndPhotos()
         let days = cullDays, home = home, practice = practice
         Task { await days.refresh() }
         if case .failed = home.phase {
@@ -122,9 +142,10 @@ final class AppServices {
         serverURL = url
         offline.cancel()
         highlights.cancel()
+        highlightsPhotosSync.cancel()
         cullQueue.stop()
         link.stop()
-        let connection = Self.connect(to: url, settings: settings)
+        let connection = Self.connect(to: url, settings: settings, albumService: photosAlbumService)
         link = connection.link
         network = connection.network
         client = connection.client
@@ -139,6 +160,7 @@ final class AppServices {
         offline = connection.offline
         highlightsURL = connection.highlightsURL
         highlights = connection.highlights
+        highlightsPhotosSync = connection.highlightsPhotosSync
         wireLink()
         // This server may still have taps waiting from an earlier visit.
         startLink()
@@ -152,9 +174,12 @@ final class AppServices {
         let nextURL = HighlightsPreferences.effectiveURL(cullingBayURL: serverURL)
         guard nextURL != highlightsURL else { return }
         highlights.cancel()
+        highlightsPhotosSync.cancel()
         highlightsURL = nextURL
-        highlights = Self.makeHighlights(url: nextURL, link: link)
-        highlights.sync(force: true)
+        let built = Self.makeHighlights(url: nextURL, link: link, albumService: photosAlbumService)
+        highlights = built.model
+        highlightsPhotosSync = built.photosSync
+        syncHighlightsAndPhotos()
     }
 
     /// A session for one day of the Cull tab. `match` is the search hit it was opened from.
@@ -193,9 +218,12 @@ final class AppServices {
         let offline: OfflineManager
         let highlightsURL: URL
         let highlights: HighlightsModel
+        let highlightsPhotosSync: HighlightsPhotosSyncModel
     }
 
-    private static func connect(to url: URL, settings: any GallerySettings) -> Connection {
+    private static func connect(
+        to url: URL, settings: any GallerySettings, albumService: PhotosAlbumService
+    ) -> Connection {
         // `-CBReadOnly`: a simulator run that looks at the real server and cannot write to it.
         let real: any HTTPTransport = LaunchOptions.readOnly ? ReadOnlyTransport() : URLSessionTransport()
         // The probe goes out on the real network; everything else through the link, which fails
@@ -236,7 +264,7 @@ final class AppServices {
             downloader: OfflineDownloader(baseURL: url, transport: network, store: offlineStore),
             canReachPC: { link.isOnline })
         let highlightsURL = HighlightsPreferences.effectiveURL(cullingBayURL: url)
-        let highlights = makeHighlights(url: highlightsURL, link: link)
+        let builtHighlights = makeHighlights(url: highlightsURL, link: link, albumService: albumService)
         return Connection(
             link: link, network: network, client: client, loader: loader, perf: perf,
             home: HomeModel(client: client, settings: settings),
@@ -247,14 +275,17 @@ final class AppServices {
             importStatus: ImportStatusModel(client: client, link: link),
             offline: offline,
             highlightsURL: highlightsURL,
-            highlights: highlights)
+            highlights: builtHighlights.model,
+            highlightsPhotosSync: builtHighlights.photosSync)
     }
 
-    private static func makeHighlights(url: URL, link: ServerLink) -> HighlightsModel {
+    private static func makeHighlights(
+        url: URL, link: ServerLink, albumService: PhotosAlbumService
+    ) -> (model: HighlightsModel, photosSync: HighlightsPhotosSyncModel) {
         let dir = highlightsStoreDirectory(for: url)
         let store = HighlightsStore(root: dir)
         let client = HighlightsClient(baseURL: url, transport: URLSessionTransport())
-        return HighlightsModel(
+        let model = HighlightsModel(
             client: client,
             store: store,
             isWorkingOffline: { link.isWorkingOffline },
@@ -265,6 +296,14 @@ final class AppServices {
                 var root = dir
                 try? root.setResourceValues(values)
             })
+        let ledgerStore = HighlightsPhotosLedgerStore(
+            url: dir.appendingPathComponent("photos-sync.json"))
+        let photosSync = HighlightsPhotosSyncModel(
+            client: client,
+            ledgerStore: ledgerStore,
+            bridge: albumService,
+            isWorkingOffline: { link.isWorkingOffline })
+        return (model, photosSync)
     }
 
     /// Where the Cull queue keeps its unsent taps: one folder per server, so changing the server

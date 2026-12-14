@@ -39,7 +39,13 @@ targets:
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
         NSPhotoLibraryAddUsageDescription: Save the photos you choose to your photo library.
+        NSPhotoLibraryUsageDescription: Keep your Highlights album (such as Dan Pics) in sync with your TV photo export.
         NSLocalNetworkUsageDescription: Connect to your photo server to browse and download photos.
+        UIBackgroundModes:
+          - fetch
+          - processing
+        BGTaskSchedulerPermittedIdentifiers:
+          - co.dannywhite.cullingbay.highlights-sync
         UILaunchScreen: {}
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait

@@ -5,6 +5,12 @@ import Foundation
 /// 8797 on the same host as the Culling Bay server.
 enum HighlightsPreferences {
     static let serverURLKey = "highlightsServerURL"
+    static let autoSyncToPhotosKey = "highlightsAutoSyncToPhotos"
+
+    static var autoSyncToPhotos: Bool {
+        get { UserDefaults.standard.bool(forKey: autoSyncToPhotosKey) }
+        set { UserDefaults.standard.set(newValue, forKey: autoSyncToPhotosKey) }
+    }
 
     static var customURLString: String {
         get { UserDefaults.standard.string(forKey: serverURLKey) ?? "" }

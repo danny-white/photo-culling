@@ -7,8 +7,10 @@ import UIKit
 struct HighlightsHomeView: View {
     @Environment(AppServices.self) private var services
     @State private var viewerSelection: ViewerSelection?
+    @State private var showsPhotosSync = false
 
     private var model: HighlightsModel { services.highlights }
+    private var photosSync: HighlightsPhotosSyncModel { services.highlightsPhotosSync }
     private let columns = Array(repeating: GridItem(.flexible(), spacing: 2), count: 3)
 
     private struct ViewerSelection: Identifiable {
@@ -22,6 +24,7 @@ struct HighlightsHomeView: View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
                 WorkingOfflineBar()
+                photosSyncBanner
                 statusBar
                 content
             }
@@ -38,11 +41,22 @@ struct HighlightsHomeView: View {
                     Label("Settings", systemImage: "gearshape")
                 }
             }
-            ToolbarItem(placement: .topBarTrailing) {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Button {
+                    showsPhotosSync = true
+                } label: {
+                    let pending = photosSync.pendingCount(for: model.photos)
+                    Label(
+                        pending > 0 ? "Sync \(pending) to Photos" : "Sync to Photos",
+                        systemImage: pending > 0 ? "photo.badge.arrow.down" : "checkmark.circle")
+                }
                 sortMenu
             }
         }
-        .task { model.sync() }
+        .task { services.syncHighlightsAndPhotos() }
+        .sheet(isPresented: $showsPhotosSync) {
+            HighlightsPhotosSyncSheet()
+        }
         .fullScreenCover(item: $viewerSelection) { selection in
             HighlightsViewerView(photos: selection.photos, initialIndex: selection.index)
         }
@@ -75,6 +89,25 @@ struct HighlightsHomeView: View {
     }
 
     // MARK: Status bar
+
+    @ViewBuilder
+    private var photosSyncBanner: some View {
+        if case .syncing(let done, let total, _) = photosSync.state {
+            Button { showsPhotosSync = true } label: {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Syncing to Apple Photos (\(photosSync.albumName))… \(done) of \(total)")
+                        .font(.caption.weight(.medium))
+                        .monospacedDigit()
+                    ProgressView(value: Double(done), total: Double(max(total, 1)))
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(.thinMaterial)
+            }
+            .buttonStyle(.plain)
+        }
+    }
 
     @ViewBuilder
     private var statusBar: some View {

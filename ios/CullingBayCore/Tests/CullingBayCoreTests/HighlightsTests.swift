@@ -162,6 +162,74 @@ struct HighlightsTests {
         #expect(model.displayedPhotos.map(\.id) == ["b"])
     }
 
+    // MARK: Apple Photos Album Sync
+
+    @Test @MainActor func photosAlbumSyncExportsFullResIncrementallyAndTracksRemovals() async {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let baseURL = URL(string: "http://100.82.57.4:8797")!
+        let p1 = HighlightPhoto(id: "p1", url: "/img/tv/p1", name: "one.jpg", takenAt: "2025-01-01")
+        let p2 = HighlightPhoto(id: "p2", url: "/img/tv/p2", name: "two.jpg", takenAt: "2025-01-02")
+        let p3 = HighlightPhoto(id: "p3", url: "/img/tv/p3", name: "three.jpg", takenAt: "2025-01-03")
+
+        let server = FakeHighlightsServer(album: HighlightsAlbum(album: "tv", generatedAt: "t1", photos: [p1, p2]), etag: "\"v1\"")
+        let client = HighlightsClient(baseURL: baseURL, transport: server)
+        let ledgerStore = HighlightsPhotosLedgerStore(url: dir.appendingPathComponent("photos-sync.json"))
+        let bridge = FakePhotosAlbumBridge(authorized: true)
+        let syncer = HighlightsPhotosSyncModel(client: client, ledgerStore: ledgerStore, bridge: bridge)
+
+        // 1. Initial sync downloads p1 and p2 at full resolution ("full") into "Dan Pics".
+        #expect(syncer.albumName == "Dan Pics")
+        #expect(syncer.pendingCount(for: [p1, p2]) == 2)
+        await syncer.syncAndWait(photos: [p1, p2], interactive: true)
+        #expect(syncer.state == .completed(added: 2, removed: 0))
+        #expect(syncer.pendingCount(for: [p1, p2]) == 0)
+        #expect(bridge.albums["Dan Pics"]?.count == 2)
+        #expect(bridge.addedPayloads["one.jpg"] == Data("img:p1:full".utf8))
+        #expect(bridge.addedPayloads["two.jpg"] == Data("img:p2:full".utf8))
+        #expect(server.imageRequests == 2)
+
+        // 2. Re-running sync with same photos does zero downloads and zero duplicates.
+        await syncer.syncAndWait(photos: [p1, p2], interactive: true)
+        #expect(syncer.state == .completed(added: 0, removed: 0))
+        #expect(server.imageRequests == 2)
+        #expect(bridge.albums["Dan Pics"]?.count == 2)
+
+        // 3. p2 is removed/re-edited and p3 is added: removes p2 from album, imports only p3.
+        await syncer.syncAndWait(photos: [p1, p3], interactive: true)
+        #expect(syncer.state == .completed(added: 1, removed: 1))
+        #expect(server.imageRequests == 3)
+        #expect(bridge.albums["Dan Pics"]?.count == 2)
+        #expect(bridge.addedPayloads["three.jpg"] == Data("img:p3:full".utf8))
+
+        // 4. If user deletes a photo from the Photos album manually, next sync restores it.
+        bridge.albums["Dan Pics"]?.removeAll()
+        await syncer.syncAndWait(photos: [p1, p3], interactive: false)
+        #expect(syncer.state == .completed(added: 2, removed: 0))
+        #expect(bridge.albums["Dan Pics"]?.count == 2)
+    }
+
+    @Test @MainActor func nonInteractiveAutoSyncDoesNotPromptWithoutPermission() async {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let p1 = HighlightPhoto(id: "p1", url: "/img/tv/p1", name: "one.jpg", takenAt: "2025-01-01")
+        let server = FakeHighlightsServer(album: HighlightsAlbum(album: "tv", generatedAt: "t1", photos: [p1]), etag: "\"v1\"")
+        let client = HighlightsClient(baseURL: URL(string: "http://100.82.57.4:8797")!, transport: server)
+        let ledgerStore = HighlightsPhotosLedgerStore(url: dir.appendingPathComponent("photos-sync.json"))
+        let bridge = FakePhotosAlbumBridge(authorized: false)
+        let syncer = HighlightsPhotosSyncModel(client: client, ledgerStore: ledgerStore, bridge: bridge)
+
+        await syncer.syncAndWait(photos: [p1], interactive: false)
+        #expect(bridge.promptCount == 0)
+        #expect(syncer.state == .idle)
+
+        await syncer.syncAndWait(photos: [p1], interactive: true)
+        #expect(bridge.promptCount == 1)
+        #expect(syncer.state == .permissionDenied)
+    }
+
     // MARK: Helpers
 
     private func makeTempDir() -> URL {
@@ -243,5 +311,51 @@ private final class FakeHighlightsServer: HTTPTransport, Sendable {
         }
         let resp = HTTPURLResponse(url: url, statusCode: 404, httpVersion: "HTTP/1.1", headerFields: nil)!
         return (Data(), resp)
+    }
+}
+
+@MainActor
+private final class FakePhotosAlbumBridge: PhotosAlbumBridge {
+    var authorized: Bool
+    var promptCount = 0
+    var albums: [String: Set<String>] = [:]
+    var addedPayloads: [String: Data] = [:]
+    private var nextAssetNum = 1
+
+    init(authorized: Bool) {
+        self.authorized = authorized
+    }
+
+    func requestReadWritePermission() async -> Bool {
+        promptCount += 1
+        return authorized
+    }
+
+    func hasReadWritePermission() -> Bool {
+        authorized
+    }
+
+    func ensureAlbum(named name: String, existingIdentifier: String?) async throws -> String {
+        if albums[name] == nil { albums[name] = [] }
+        return name
+    }
+
+    func existingAssetIdentifiers(inAlbum albumIdentifier: String, candidates: Set<String>) async -> Set<String> {
+        let present = albums[albumIdentifier] ?? []
+        return candidates.intersection(present)
+    }
+
+    func addPhoto(data: Data, filename: String, toAlbum albumIdentifier: String) async throws -> String {
+        let id = "asset-\(nextAssetNum)"
+        nextAssetNum += 1
+        albums[albumIdentifier, default: []].insert(id)
+        addedPayloads[filename] = data
+        return id
+    }
+
+    func removeAssets(_ assetIdentifiers: [String], fromAlbum albumIdentifier: String) async throws {
+        for id in assetIdentifiers {
+            albums[albumIdentifier]?.remove(id)
+        }
     }
 }

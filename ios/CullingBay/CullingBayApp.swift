@@ -21,7 +21,9 @@ struct CullingBayApp: App {
                         // Downloads run only while the app is open, and nothing polls the PC.
                         services.offline.cancel()
                         services.highlights.cancel()
+                        services.highlightsPhotosSync.cancel()
                         services.link.setActive(false)
+                        HighlightsBackgroundSync.scheduleIfNeeded()
                     }
                     // Back at the front, the PC is probed again. A tap that failed while the app was
                     // away is tried at once, not after the 4 s wait.
@@ -29,7 +31,7 @@ struct CullingBayApp: App {
                         services.link.setActive(true)
                         services.cullQueue.resume(restartInFlight: true)
                         services.offline.sync()
-                        services.highlights.sync()
+                        services.syncHighlightsAndPhotos()
                     }
                 }
         }

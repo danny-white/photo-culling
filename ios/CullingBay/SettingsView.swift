@@ -12,6 +12,7 @@ struct SettingsView: View {
     @AppStorage(OfflinePreferences.enabled) private var offlineEnabled = false
     @AppStorage(OfflinePreferences.limitGB) private var offlineLimit = OfflinePreferences.defaultLimitGB
     @AppStorage(OfflinePreferences.crops) private var offlineCrops = true
+    @AppStorage(HighlightsPreferences.autoSyncToPhotosKey) private var highlightsAutoSyncToPhotos = false
 
     var body: some View {
         NavigationStack {
@@ -62,6 +63,7 @@ struct SettingsView: View {
     @ViewBuilder
     private var highlightsSection: some View {
         let highlights = services.highlights
+        let photosSync = services.highlightsPhotosSync
         Section {
             NavigationLink {
                 HighlightsServerView()
@@ -71,8 +73,14 @@ struct SettingsView: View {
             Text(highlightsStatus)
                 .font(.footnote)
                 .foregroundStyle(.secondary)
+            Toggle("Auto-sync to Apple Photos (\(photosSync.albumName))", isOn: $highlightsAutoSyncToPhotos)
+            if !photosSync.syncedPhotoIDs.isEmpty {
+                Text("\(HighlightsFormat.photoCount(photosSync.syncedPhotoIDs.count)) synced to \"\(photosSync.albumName)\" at full resolution.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
             Button("Sync Highlights now") {
-                highlights.sync(force: true)
+                services.syncHighlightsAndPhotos()
             }
             .disabled(services.link.isWorkingOffline)
             if highlights.totalBytes > 0 {
@@ -83,7 +91,7 @@ struct SettingsView: View {
         } header: {
             Text("Highlights")
         } footer: {
-            Text("Caches your TV album on this phone automatically and updates whenever the TV export folder changes.")
+            Text("Caches your TV album on this phone automatically and can keep an Apple Photos album in sync at full resolution without iCloud.")
         }
     }
 
