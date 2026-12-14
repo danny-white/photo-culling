@@ -31,10 +31,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY --from=deps /opt/venv /opt/venv
 WORKDIR /app
 COPY photo_cull.py gpu_queue.py ./
+COPY eval/evalcommon.py ./eval/evalcommon.py
 COPY review/ ./review/
 COPY ops/ ./ops/
 
 ENV PATH="/opt/venv/bin:${PATH}" \
+    PYTHONPATH="/app" \
     PYTHONUNBUFFERED=1 \
     OPENBLAS_NUM_THREADS=1 \
     GIT_SHA="${GIT_SHA}"
