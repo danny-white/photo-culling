@@ -1,0 +1,2165 @@
+#!/usr/bin/env python3
+"""Sync photos from the Mac and T7 drive to the Passport NAS over home Ethernet.
+
+Single-file Python 3.9+ script (standard library only). Never overwrites or
+deletes anything on the NAS or on source drives. Uses a local SQLite state DB
+to skip previously verified/adopted files without touching the NAS, and lists a
+NAS destination folder at most once when unrecorded files are present.
+
+Commands:
+    check                Run preflight checks only.
+    plan (--dry-run)     Run checks and compute sync plan. Writes nothing.
+    run                  Run checks, plan, copy one folder at a time, verify.
+    status               Show last run and recorded totals (read-only).
+
+Exit codes:
+    0  OK or nothing to do
+    1  Copy or verify error
+    2  Checks not met (skipped)
+    3  Done, but there are conflicts or changed sources
+    4  Already running
+"""
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import errno
+import fcntl
+import hashlib
+import json
+import os
+import plistlib
+import re
+import shutil
+import signal
+import socket
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+
+# Keep in sync with photo_cull.py ALL_EXTENSIONS.
+RAW_EXTENSIONS = frozenset({
+    ".arw", ".cr2", ".cr3", ".nef", ".raf", ".rw2", ".dng", ".orf", ".pef", ".srw",
+})
+IMG_EXTENSIONS = frozenset({
+    ".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp", ".tif", ".tiff",
+})
+ALL_EXTENSIONS = RAW_EXTENSIONS | IMG_EXTENSIONS
+
+EXIT_OK = 0
+EXIT_ERROR = 1
+EXIT_CHECKS_FAILED = 2
+EXIT_CONFLICT = 3
+EXIT_ALREADY_RUNNING = 4
+
+YEAR_RE = re.compile(r"^\d{4}$")
+DATE_FOLDER_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+DEFAULT_NAS_IP = "192.168.1.7"
+DEFAULT_NAS_PORT = 445
+DEFAULT_HOME_ROUTER_MAC = "80:cc:9c:89:e5:26"
+DEFAULT_T7_UUID = "FE764A94-B5CB-3959-971D-1EE3810DEC6D"
+DEFAULT_T7_VOLUME = "/Volumes/T7"
+DEFAULT_T7_ROOT = "/Volumes/T7/Pictures"
+DEFAULT_DEST_MOUNT = "/Volumes/Passport"
+DEFAULT_DEST_ROOT = "/Volumes/Passport/Pictures"
+DEFAULT_MIN_FREE_PAD_BYTES = 10 * 1024 * 1024 * 1024  # 10 GiB (>= 10 GB)
+RSYNC_TIMEOUT_S = 120
+SMB_PROBE_TIMEOUT_S = 1.0
+CMD_TIMEOUT_S = 5.0
+HASH_CHUNK_BYTES = 1024 * 1024  # 1 MiB
+STATUS_UPDATE_INTERVAL_S = 5.0
+
+REJECTED_IFACE_PREFIXES = ("utun", "bridge", "lo", "awdl", "llw", "ipsec", "ppp", "feth")
+REJECTED_PORT_SUBSTRINGS = (
+    "wi-fi",
+    "wifi",
+    "airport",
+    "thunderbolt bridge",
+    "bluetooth",
+    "iphone",
+    "ipad",
+)
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def format_bytes(num_bytes: int) -> str:
+    value = float(num_bytes)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if abs(value) < 1024.0 or unit == "TB":
+            if unit == "B":
+                return f"{int(value)} B"
+            return f"{value:.1f} {unit}"
+        value /= 1024.0
+    return f"{num_bytes} B"
+
+
+def norm_mac(mac: str) -> str:
+    """Canonicalize MAC address (lowercase, strip leading zeros per octet)."""
+    parts = mac.strip().lower().split(":")
+    out = []
+    for part in parts:
+        stripped = part.lstrip("0")
+        out.append(stripped if stripped else "0")
+    return ":".join(out)
+
+
+@dataclasses.dataclass
+class Config:
+    state_dir: Path
+    t7_volume: Path
+    t7_root: Path
+    t7_uuid: str
+    mac_root: Path
+    dest_mount: Path
+    dest_root: Path
+    nas_ip: str
+    nas_port: int
+    home_router_mac: str
+    min_free_pad_bytes: int
+    rsync_bin: str
+    skip_env_checks: bool = False
+    check_mount_type: bool = True
+
+    @property
+    def db_path(self) -> Path:
+        return self.state_dir / "state.db"
+
+    @property
+    def last_run_path(self) -> Path:
+        return self.state_dir / "last-run.json"
+
+    @property
+    def log_path(self) -> Path:
+        return self.state_dir / "photo-sync.log"
+
+    @property
+    def lock_path(self) -> Path:
+        return self.state_dir / "photo-sync.lock"
+
+    @classmethod
+    def from_env(cls, env: Optional[Dict[str, str]] = None) -> "Config":
+        e = os.environ if env is None else env
+        home = Path(e.get("HOME", str(Path.home()))).expanduser()
+        default_state = home / "Library" / "Application Support" / "photo-sync"
+        default_mac_root = home / "Pictures"
+        default_rsync = "/usr/bin/rsync" if os.access("/usr/bin/rsync", os.X_OK) else (shutil.which("rsync") or "rsync")
+        return cls(
+            state_dir=Path(e.get("PHOTO_SYNC_STATE_DIR", str(default_state))).expanduser(),
+            t7_volume=Path(e.get("PHOTO_SYNC_T7_VOLUME", DEFAULT_T7_VOLUME)),
+            t7_root=Path(e.get("PHOTO_SYNC_T7_ROOT", DEFAULT_T7_ROOT)),
+            t7_uuid=e.get("PHOTO_SYNC_T7_UUID", DEFAULT_T7_UUID).strip(),
+            mac_root=Path(e.get("PHOTO_SYNC_MAC_ROOT", str(default_mac_root))).expanduser(),
+            dest_mount=Path(e.get("PHOTO_SYNC_DEST_MOUNT", DEFAULT_DEST_MOUNT)),
+            dest_root=Path(e.get("PHOTO_SYNC_DEST_ROOT", DEFAULT_DEST_ROOT)),
+            nas_ip=e.get("PHOTO_SYNC_NAS_IP", DEFAULT_NAS_IP).strip(),
+            nas_port=int(e.get("PHOTO_SYNC_NAS_PORT", str(DEFAULT_NAS_PORT))),
+            home_router_mac=e.get("PHOTO_SYNC_HOME_ROUTER_MAC", DEFAULT_HOME_ROUTER_MAC).strip(),
+            min_free_pad_bytes=int(e.get("PHOTO_SYNC_MIN_FREE_PAD_BYTES", str(DEFAULT_MIN_FREE_PAD_BYTES))),
+            rsync_bin=e.get("PHOTO_SYNC_RSYNC_BIN", default_rsync),
+            skip_env_checks=e.get("PHOTO_SYNC_SKIP_ENV_CHECKS", "0") == "1",
+        )
+
+
+def resolve_cmd(default_path: str, name: str, env: Optional[Dict[str, str]] = None) -> str:
+    """Resolve a system command, allowing PATH/env overrides for testing."""
+    e = os.environ if env is None else env
+    override_dir = e.get("PHOTO_SYNC_STUB_BIN")
+    if override_dir:
+        candidate = os.path.join(override_dir, name)
+        if os.access(candidate, os.X_OK):
+            return candidate
+    if os.access(default_path, os.X_OK):
+        return default_path
+    found = shutil.which(name, path=e.get("PATH"))
+    return found or default_path
+
+
+def run_sys_cmd(
+    cmd: Sequence[str],
+    timeout: float = CMD_TIMEOUT_S,
+) -> Tuple[int, str, str]:
+    try:
+        proc = subprocess.run(
+            list(cmd),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        return proc.returncode, proc.stdout, proc.stderr
+    except FileNotFoundError as exc:
+        return 127, "", str(exc)
+    except subprocess.TimeoutExpired:
+        return 124, "", f"command timed out after {timeout}s"
+    except OSError as exc:
+        return 1, "", str(exc)
+
+
+def probe_tcp(host: str, port: int, timeout: float = SMB_PROBE_TIMEOUT_S) -> Tuple[bool, str]:
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True, f"{host}:{port} reachable"
+    except OSError as exc:
+        return False, f"{host}:{port} unreachable ({exc})"
+
+
+class SystemProbe:
+    """System inspection methods (kept overridable for unit tests)."""
+
+    def __init__(self, env: Optional[Dict[str, str]] = None):
+        self.env = os.environ if env is None else env
+
+    def run(self, default_path: str, name: str, args: Sequence[str], timeout: float = CMD_TIMEOUT_S) -> Tuple[int, str, str]:
+        exe = resolve_cmd(default_path, name, self.env)
+        return run_sys_cmd([exe, *args], timeout=timeout)
+
+    def tcp_probe(self, host: str, port: int, timeout: float = SMB_PROBE_TIMEOUT_S) -> Tuple[bool, str]:
+        if self.env.get("PHOTO_SYNC_STUB_TCP_OK") == "1":
+            return True, f"{host}:{port} reachable (stub)"
+        if self.env.get("PHOTO_SYNC_STUB_TCP_OK") == "0":
+            return False, f"{host}:{port} unreachable (stub)"
+        return probe_tcp(host, port, timeout=timeout)
+
+    def statvfs_free_bytes(self, path: Path) -> int:
+        override = self.env.get("PHOTO_SYNC_STUB_FREE_BYTES")
+        if override is not None:
+            return int(override)
+        st = os.statvfs(str(path))
+        return int(st.f_bavail) * int(st.f_frsize)
+
+    def sleep(self, seconds: float) -> None:
+        time.sleep(seconds)
+
+
+# ----------------------------------------------------------------------------
+# Preflight checks
+# ----------------------------------------------------------------------------
+
+
+@dataclasses.dataclass
+class CheckResult:
+    ok: bool
+    detail: str
+    skipped: bool = False
+    extra: Dict[str, Any] = dataclasses.field(default_factory=dict)
+
+    def to_dict(self) -> Dict[str, Any]:
+        d: Dict[str, Any] = {"ok": self.ok, "detail": self.detail}
+        if self.skipped:
+            d["skipped"] = True
+        d.update(self.extra)
+        return d
+
+
+def parse_mount_table(mount_output: str) -> Dict[str, Tuple[str, str]]:
+    """Parse `/sbin/mount` lines into {mount_point: (source, options_str)}."""
+    mounts: Dict[str, Tuple[str, str]] = {}
+    for line in mount_output.splitlines():
+        m = re.match(r"^(.+?)\s+on\s+(.+?)\s+\(([^)]*)\)\s*$", line)
+        if m:
+            src, mp, opts = m.group(1), m.group(2), m.group(3)
+            mounts[mp] = (src, opts)
+    return mounts
+
+
+def parse_hardware_ports(output: str) -> Dict[str, str]:
+    """Parse `networksetup -listallhardwareports` into {device: hardware_port}."""
+    ports: Dict[str, str] = {}
+    current_port: Optional[str] = None
+    for raw in output.splitlines():
+        line = raw.strip()
+        if line.startswith("Hardware Port:"):
+            current_port = line.split(":", 1)[1].strip()
+        elif line.startswith("Device:") and current_port is not None:
+            dev = line.split(":", 1)[1].strip()
+            ports[dev] = current_port
+            current_port = None
+    return ports
+
+
+def parse_route_interface(output: str) -> Optional[str]:
+    for line in output.splitlines():
+        m = re.match(r"^\s*interface:\s*(\S+)\s*$", line)
+        if m:
+            return m.group(1)
+    return None
+
+
+def parse_arp_mac(output: str) -> Optional[str]:
+    """Match `mount-passport.sh`: `arp -n <gw> | awk '{print $4; exit}'`."""
+    for line in output.splitlines():
+        tokens = line.split()
+        if len(tokens) >= 4 and ":" in tokens[3]:
+            return tokens[3]
+        break
+    return None
+
+
+def parse_diskutil_uuid(output: str) -> Optional[str]:
+    text = output.strip()
+    if not text:
+        return None
+    if text.startswith("<?xml") or text.startswith("<plist"):
+        try:
+            data = plistlib.loads(text.encode("utf-8"))
+            if isinstance(data, dict):
+                val = data.get("VolumeUUID")
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+        except Exception:
+            pass
+    for line in text.splitlines():
+        m = re.match(r"^\s*Volume UUID:\s*(\S+)\s*$", line, re.IGNORECASE)
+        if m:
+            return m.group(1).strip()
+    return None
+
+
+def check_not_running_readonly(lock_path: Path) -> CheckResult:
+    """Check whether another run holds the flock without creating/writing files."""
+    if not lock_path.exists():
+        return CheckResult(True, "no other run in progress")
+    fd = None
+    try:
+        fd = os.open(str(lock_path), os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            return CheckResult(True, "no other run in progress")
+        except BlockingIOError:
+            holder = ""
+            try:
+                raw = os.read(fd, 256).decode("utf-8", errors="replace").strip()
+                if raw:
+                    holder = f" ({raw})"
+            except OSError:
+                pass
+            return CheckResult(False, f"another photo-sync run is already in progress{holder}")
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            return CheckResult(True, "no other run in progress")
+        return CheckResult(False, f"could not check lock file {lock_path}: {exc}")
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+class RunLock:
+    """Exclusive non-blocking flock held for the duration of a `run`."""
+
+    def __init__(self, lock_path: Path):
+        self.lock_path = lock_path
+        self.fd: Optional[int] = None
+
+    def acquire(self) -> CheckResult:
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(self.lock_path), os.O_CREAT | os.O_RDWR, 0o644)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            holder = ""
+            try:
+                raw = os.pread(fd, 256, 0).decode("utf-8", errors="replace").strip()
+                if raw:
+                    holder = f" ({raw})"
+            except OSError:
+                pass
+            os.close(fd)
+            return CheckResult(False, f"another photo-sync run is already in progress{holder}")
+        except OSError as exc:
+            os.close(fd)
+            return CheckResult(False, f"could not acquire lock {self.lock_path}: {exc}")
+        self.fd = fd
+        try:
+            os.ftruncate(fd, 0)
+            os.lseek(fd, 0, os.SEEK_SET)
+            os.write(fd, f"pid={os.getpid()} started_at={utc_now()}\n".encode("utf-8"))
+        except OSError:
+            pass
+        return CheckResult(True, f"lock acquired (pid={os.getpid()})")
+
+    def release(self) -> None:
+        if self.fd is not None:
+            try:
+                fcntl.flock(self.fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+            self.fd = None
+
+
+def check_home_lan(cfg: Config, probe: SystemProbe) -> CheckResult:
+    """Reuse `on_home_lan` logic from `~/bin/mount-passport.sh`."""
+    target_mac = norm_mac(cfg.home_router_mac)
+    rc, out, err = probe.run("/sbin/ifconfig", "ifconfig", ["-l"])
+    if rc != 0:
+        return CheckResult(False, f"ifconfig -l failed: {err.strip() or rc}")
+
+    ifaces = [tok for tok in out.split() if re.match(r"^en\d+$", tok)]
+    checked: List[str] = []
+    for iface in ifaces:
+        rc_if, out_if, _ = probe.run("/sbin/ifconfig", "ifconfig", [iface])
+        if rc_if != 0 or "inet " not in out_if:
+            continue
+        rc_gw, out_gw, _ = probe.run("/sbin/ipconfig", "ipconfig", ["getoption", iface, "router"])
+        gw = out_gw.strip().splitlines()[0].strip() if (rc_gw == 0 and out_gw.strip()) else ""
+        if not gw or gw == "0.0.0.0":
+            continue
+
+        # Fast path: check ARP cache before pinging.
+        rc_arp, out_arp, _ = probe.run("/sbin/arp", "arp", ["-n", gw])
+        mac = parse_arp_mac(out_arp) if rc_arp == 0 else None
+        if not mac or norm_mac(mac) != target_mac:
+            for attempt in range(3):
+                rc_ping, _, _ = probe.run("/sbin/ping", "ping", ["-c", "1", "-t", "2", gw], timeout=4.0)
+                if rc_ping == 0:
+                    break
+                if attempt < 2:
+                    probe.sleep(1.0)
+            rc_arp, out_arp, _ = probe.run("/sbin/arp", "arp", ["-n", gw])
+            mac = parse_arp_mac(out_arp) if rc_arp == 0 else None
+
+        checked.append(f"{iface}->{gw}({mac or 'no-arp'})")
+        if mac and norm_mac(mac) == target_mac:
+            return CheckResult(
+                True,
+                f"on home LAN via {iface} (router {gw}, MAC {norm_mac(mac)})",
+                extra={"interface": iface, "gateway": gw, "router_mac": norm_mac(mac)},
+            )
+
+    seen = ", ".join(checked) if checked else "no active en* interfaces with gateway"
+    return CheckResult(False, f"not on home LAN (expected router MAC {target_mac}; saw {seen})")
+
+
+def check_ethernet(cfg: Config, probe: SystemProbe) -> CheckResult:
+    """Confirm NAS route uses an active wired Ethernet interface, not Wi-Fi/Thunderbolt Bridge/utun."""
+    rc_rt, out_rt, err_rt = probe.run("/sbin/route", "route", ["-n", "get", cfg.nas_ip])
+    if rc_rt != 0:
+        return CheckResult(False, f"route -n get {cfg.nas_ip} failed: {err_rt.strip() or rc_rt}")
+    iface = parse_route_interface(out_rt)
+    if not iface:
+        return CheckResult(False, f"could not determine route interface to {cfg.nas_ip}")
+
+    if any(iface.startswith(prefix) for prefix in REJECTED_IFACE_PREFIXES):
+        return CheckResult(
+            False,
+            f"route to {cfg.nas_ip} uses disallowed interface {iface}",
+            extra={"interface": iface},
+        )
+
+    rc_hw, out_hw, err_hw = probe.run("/usr/sbin/networksetup", "networksetup", ["-listallhardwareports"])
+    if rc_hw != 0:
+        return CheckResult(False, f"networksetup -listallhardwareports failed: {err_hw.strip() or rc_hw}")
+    ports = parse_hardware_ports(out_hw)
+    port_name = ports.get(iface)
+    if not port_name:
+        return CheckResult(
+            False,
+            f"route interface {iface} is not a recognized hardware port",
+            extra={"interface": iface},
+        )
+
+    lower_port = port_name.lower()
+    for bad in REJECTED_PORT_SUBSTRINGS:
+        if bad in lower_port:
+            return CheckResult(
+                False,
+                f"route to {cfg.nas_ip} uses {iface} ({port_name}), not Ethernet",
+                extra={"interface": iface, "hardware_port": port_name},
+            )
+
+    rc_if, out_if, err_if = probe.run("/sbin/ifconfig", "ifconfig", [iface])
+    if rc_if != 0:
+        return CheckResult(False, f"ifconfig {iface} failed: {err_if.strip() or rc_if}")
+    if not re.search(r"^\s*status:\s*active\b", out_if, re.MULTILINE | re.IGNORECASE):
+        return CheckResult(
+            False,
+            f"interface {iface} ({port_name}) is not active",
+            extra={"interface": iface, "hardware_port": port_name},
+        )
+
+    return CheckResult(
+        True,
+        f"route to {cfg.nas_ip} uses active Ethernet {iface} ({port_name})",
+        extra={"interface": iface, "hardware_port": port_name},
+    )
+
+
+def check_passport(
+    cfg: Config,
+    probe: SystemProbe,
+    mounts: Optional[Dict[str, Tuple[str, str]]],
+    write_probe: bool = False,
+) -> CheckResult:
+    """Verify Passport is mounted via /sbin/mount, TCP 445 responds, and dest is writable."""
+    if mounts is None:
+        rc_m, out_m, err_m = probe.run("/sbin/mount", "mount", [])
+        if rc_m != 0:
+            return CheckResult(False, f"/sbin/mount failed: {err_m.strip() or rc_m}")
+        mounts = parse_mount_table(out_m)
+
+    mount_key = str(cfg.dest_mount)
+    if mount_key not in mounts:
+        return CheckResult(False, f"{mount_key} is not mounted")
+
+    src, opts = mounts[mount_key]
+    opt_tokens = [o.strip().lower() for o in opts.split(",") if o.strip()]
+    if "smbfs" not in opt_tokens:
+        return CheckResult(False, f"{mount_key} is mounted as {opts!r}, expected smbfs")
+    if "read-only" in opt_tokens or "ro" in opt_tokens:
+        return CheckResult(False, f"{mount_key} is mounted read-only ({opts})")
+
+    # Probe TCP 445 BEFORE any stat/access on /Volumes/Passport so a stale mount cannot hang.
+    tcp_ok, tcp_detail = probe.tcp_probe(cfg.nas_ip, cfg.nas_port, timeout=SMB_PROBE_TIMEOUT_S)
+    if not tcp_ok:
+        return CheckResult(False, f"NAS SMB port unreachable: {tcp_detail}")
+
+    if not cfg.dest_root.is_dir():
+        return CheckResult(False, f"destination root {cfg.dest_root} does not exist or is not a directory")
+    if not os.access(str(cfg.dest_root), os.W_OK | os.X_OK):
+        return CheckResult(False, f"destination root {cfg.dest_root} is not writable")
+
+    if write_probe:
+        probe_file = cfg.dest_mount / f".photo-sync-write-test.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+        try:
+            with open(str(probe_file), "wb") as fh:
+                fh.write(b"")
+            probe_file.unlink()
+        except OSError as exc:
+            try:
+                probe_file.unlink()
+            except OSError:
+                pass
+            return CheckResult(False, f"write probe on {cfg.dest_mount} failed: {exc}")
+
+    return CheckResult(
+        True,
+        f"{mount_key} mounted ({src}) and writable",
+        extra={"mount_source": src, "dest_root": str(cfg.dest_root)},
+    )
+
+
+def check_t7_drive(
+    cfg: Config,
+    probe: SystemProbe,
+    source_filter: str,
+    mounts: Optional[Dict[str, Tuple[str, str]]],
+) -> CheckResult:
+    """Confirm /Volumes/T7 is mounted and matches the expected volume UUID."""
+    if source_filter == "mac":
+        return CheckResult(True, "skipped (--source mac)", skipped=True)
+
+    if mounts is None:
+        rc_m, out_m, err_m = probe.run("/sbin/mount", "mount", [])
+        if rc_m != 0:
+            return CheckResult(False, f"/sbin/mount failed: {err_m.strip() or rc_m}")
+        mounts = parse_mount_table(out_m)
+
+    vol_key = str(cfg.t7_volume)
+    if vol_key not in mounts:
+        return CheckResult(False, f"{vol_key} is not mounted")
+
+    rc_du, out_du, err_du = probe.run("/usr/sbin/diskutil", "diskutil", ["info", "-plist", vol_key])
+    actual_uuid = parse_diskutil_uuid(out_du) if rc_du == 0 else None
+    if actual_uuid is None:
+        rc_du2, out_du2, err_du2 = probe.run("/usr/sbin/diskutil", "diskutil", ["info", vol_key])
+        actual_uuid = parse_diskutil_uuid(out_du2) if rc_du2 == 0 else None
+        if actual_uuid is None:
+            msg = err_du.strip() or err_du2.strip() or f"rc={rc_du}"
+            return CheckResult(False, f"could not read volume UUID for {vol_key}: {msg}")
+
+    if actual_uuid.upper() != cfg.t7_uuid.upper():
+        return CheckResult(
+            False,
+            f"{vol_key} volume UUID mismatch (expected {cfg.t7_uuid}, got {actual_uuid})",
+            extra={"expected_uuid": cfg.t7_uuid, "actual_uuid": actual_uuid},
+        )
+
+    return CheckResult(
+        True,
+        f"{vol_key} verified (UUID {actual_uuid})",
+        extra={"volume_uuid": actual_uuid},
+    )
+
+
+def check_free_space(
+    cfg: Config,
+    probe: SystemProbe,
+    planned_bytes: int,
+    passport_ok: bool,
+) -> CheckResult:
+    if not passport_ok:
+        return CheckResult(False, "skipped because passport check failed", skipped=True)
+    required = planned_bytes + cfg.min_free_pad_bytes
+    try:
+        free_bytes = probe.statvfs_free_bytes(cfg.dest_root)
+    except OSError as exc:
+        return CheckResult(False, f"could not inspect free space on {cfg.dest_root}: {exc}")
+
+    ok = free_bytes >= required
+    detail = (
+        f"{format_bytes(free_bytes)} free (need {format_bytes(required)}: "
+        f"{format_bytes(planned_bytes)} planned + {format_bytes(cfg.min_free_pad_bytes)} buffer)"
+    )
+    return CheckResult(
+        ok,
+        detail,
+        extra={
+            "free_bytes": free_bytes,
+            "planned_bytes": planned_bytes,
+            "buffer_bytes": cfg.min_free_pad_bytes,
+            "required_bytes": required,
+        },
+    )
+
+
+def run_env_checks(
+    cfg: Config,
+    probe: SystemProbe,
+    source_filter: str,
+    lock_result: CheckResult,
+    write_probe: bool = False,
+) -> Dict[str, CheckResult]:
+    results: Dict[str, CheckResult] = {"not_running": lock_result}
+    if cfg.skip_env_checks:
+        results["home_lan"] = CheckResult(True, "skipped (test mode)", skipped=True)
+        results["ethernet"] = CheckResult(True, "skipped (test mode)", skipped=True)
+        dest_ok = cfg.dest_root.is_dir() and os.access(str(cfg.dest_root), os.W_OK | os.X_OK)
+        results["passport"] = CheckResult(
+            dest_ok,
+            f"{cfg.dest_root} ready (test mode)" if dest_ok else f"{cfg.dest_root} missing or not writable",
+        )
+        if source_filter == "mac":
+            results["t7_drive"] = CheckResult(True, "skipped (--source mac)", skipped=True)
+        else:
+            results["t7_drive"] = CheckResult(True, "skipped (test mode)", skipped=True)
+        return results
+
+    rc_m, out_m, err_m = probe.run("/sbin/mount", "mount", [])
+    mounts = parse_mount_table(out_m) if rc_m == 0 else None
+
+    results["home_lan"] = check_home_lan(cfg, probe)
+    results["ethernet"] = check_ethernet(cfg, probe)
+    results["passport"] = check_passport(cfg, probe, mounts=mounts, write_probe=write_probe)
+    results["t7_drive"] = check_t7_drive(cfg, probe, source_filter=source_filter, mounts=mounts)
+    return results
+
+
+# ----------------------------------------------------------------------------
+# SQLite state DB
+# ----------------------------------------------------------------------------
+
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS files (
+    source      TEXT NOT NULL,
+    rel_path    TEXT NOT NULL,
+    size        INTEGER NOT NULL,
+    mtime       INTEGER NOT NULL,
+    dest_path   TEXT NOT NULL,
+    sha256      TEXT,
+    status      TEXT NOT NULL,
+    run_id      TEXT NOT NULL,
+    recorded_at TEXT NOT NULL,
+    PRIMARY KEY (source, rel_path)
+);
+
+CREATE TABLE IF NOT EXISTS runs (
+    run_id       TEXT PRIMARY KEY,
+    started_at   TEXT NOT NULL,
+    finished_at  TEXT NOT NULL,
+    mode         TEXT NOT NULL,
+    exit_code    INTEGER NOT NULL,
+    summary_json TEXT NOT NULL
+);
+"""
+
+
+def open_db_rw(db_path: Path) -> sqlite3.Connection:
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path))
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA_SQL)
+    conn.commit()
+    return conn
+
+
+def open_db_ro(db_path: Path) -> Optional[sqlite3.Connection]:
+    """Open state.db read-only without ever creating it or its parent dir."""
+    if not db_path.exists():
+        return None
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def load_recorded_files(conn: Optional[sqlite3.Connection]) -> Dict[Tuple[str, str], Dict[str, Any]]:
+    if conn is None:
+        return {}
+    try:
+        rows = conn.execute(
+            "SELECT source, rel_path, size, mtime, dest_path, sha256, status, run_id, recorded_at FROM files"
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return {}
+    return {(row["source"], row["rel_path"]): dict(row) for row in rows}
+
+
+def upsert_file_record(
+    conn: sqlite3.Connection,
+    *,
+    source: str,
+    rel_path: str,
+    size: int,
+    mtime: int,
+    dest_path: str,
+    sha256: Optional[str],
+    status: str,
+    run_id: str,
+    recorded_at: str,
+) -> None:
+    conn.execute(
+        """
+        INSERT INTO files (source, rel_path, size, mtime, dest_path, sha256, status, run_id, recorded_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(source, rel_path) DO UPDATE SET
+            size = excluded.size,
+            mtime = excluded.mtime,
+            dest_path = excluded.dest_path,
+            sha256 = excluded.sha256,
+            status = excluded.status,
+            run_id = excluded.run_id,
+            recorded_at = excluded.recorded_at
+        """,
+        (source, rel_path, size, mtime, dest_path, sha256, status, run_id, recorded_at),
+    )
+    conn.commit()
+
+
+def record_run_row(
+    conn: sqlite3.Connection,
+    *,
+    run_id: str,
+    started_at: str,
+    finished_at: str,
+    mode: str,
+    exit_code: int,
+    summary: Dict[str, Any],
+) -> None:
+    conn.execute(
+        """
+        INSERT OR REPLACE INTO runs (run_id, started_at, finished_at, mode, exit_code, summary_json)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (run_id, started_at, finished_at, mode, exit_code, json.dumps(summary, sort_keys=True)),
+    )
+    conn.commit()
+
+
+# ----------------------------------------------------------------------------
+# Atomic status JSON & logging
+# ----------------------------------------------------------------------------
+
+
+def read_json_file(path: Path) -> Dict[str, Any]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def write_json_atomic(path: Path, payload: Dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(path.parent),
+            prefix=path.name + ".",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            json.dump(payload, fh, indent=2, sort_keys=True)
+            fh.write("\n")
+        os.replace(str(tmp_path), str(path))
+    except OSError:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
+
+
+class RunLogger:
+    def __init__(self, log_path: Path, enabled: bool = True):
+        self.log_path = log_path
+        self.enabled = enabled
+
+    def log(self, message: str) -> None:
+        if not self.enabled:
+            return
+        self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(str(self.log_path), "a", encoding="utf-8") as fh:
+            fh.write(f"[{utc_now()}] {message}\n")
+
+
+# ----------------------------------------------------------------------------
+# Source scanning & planning
+# ----------------------------------------------------------------------------
+
+
+@dataclasses.dataclass
+class SourceFile:
+    source: str
+    year: str
+    folder: str
+    name: str
+    rel_path: str
+    src_path: Path
+    dest_path: Path
+    size: int
+    mtime: int
+
+
+@dataclasses.dataclass
+class PlannedItem:
+    file: SourceFile
+    action: str  # "copy" | "adopt" | "skip" | "conflict" | "source_changed"
+    detail: str = ""
+    nas_size: Optional[int] = None
+    recorded_size: Optional[int] = None
+    recorded_mtime: Optional[int] = None
+
+
+@dataclasses.dataclass
+class FolderPlan:
+    source: str
+    year: str
+    folder: str
+    src_dir: Path
+    dest_dir: Path
+    items: List[PlannedItem] = dataclasses.field(default_factory=list)
+    nas_listed: bool = False
+
+    @property
+    def rel_folder(self) -> str:
+        return f"{self.year}/{self.folder}"
+
+    def by_action(self, action: str) -> List[PlannedItem]:
+        return [it for it in self.items if it.action == action]
+
+    def summary_dict(self) -> Dict[str, Any]:
+        copies = self.by_action("copy")
+        adopts = self.by_action("adopt")
+        skips = self.by_action("skip")
+        conflicts = self.by_action("conflict")
+        changed = self.by_action("source_changed")
+        return {
+            "source": self.source,
+            "year": self.year,
+            "folder": self.folder,
+            "rel_folder": self.rel_folder,
+            "copy_files": len(copies),
+            "copy_bytes": sum(it.file.size for it in copies),
+            "adopt_files": len(adopts),
+            "adopt_bytes": sum(it.file.size for it in adopts),
+            "skip_files": len(skips),
+            "skip_bytes": sum(it.file.size for it in skips),
+            "conflict_files": len(conflicts),
+            "source_changed_files": len(changed),
+            "nas_listed": self.nas_listed,
+        }
+
+
+@dataclasses.dataclass
+class SyncPlan:
+    folders: List[FolderPlan]
+    nas_folders_listed: int
+
+    def all_items(self, action: str) -> List[PlannedItem]:
+        return [it for fp in self.folders for it in fp.items if it.action == action]
+
+    @property
+    def copy_bytes(self) -> int:
+        return sum(it.file.size for it in self.all_items("copy"))
+
+    def to_dict(self) -> Dict[str, Any]:
+        copies = self.all_items("copy")
+        adopts = self.all_items("adopt")
+        skips = self.all_items("skip")
+        conflicts = self.all_items("conflict")
+        changed = self.all_items("source_changed")
+        return {
+            "copy_files": len(copies),
+            "copy_bytes": sum(it.file.size for it in copies),
+            "adopt_files": len(adopts),
+            "adopt_bytes": sum(it.file.size for it in adopts),
+            "skip_files": len(skips),
+            "skip_bytes": sum(it.file.size for it in skips),
+            "conflict_files": len(conflicts),
+            "source_changed_files": len(changed),
+            "nas_folders_listed": self.nas_folders_listed,
+            "folders": [fp.summary_dict() for fp in self.folders],
+            "conflicts": [
+                {
+                    "source": it.file.source,
+                    "rel_path": it.file.rel_path,
+                    "source_size": it.file.size,
+                    "nas_size": it.nas_size,
+                    "detail": it.detail,
+                }
+                for it in conflicts
+            ],
+            "source_changed": [
+                {
+                    "source": it.file.source,
+                    "rel_path": it.file.rel_path,
+                    "source_size": it.file.size,
+                    "source_mtime": it.file.mtime,
+                    "recorded_size": it.recorded_size,
+                    "recorded_mtime": it.recorded_mtime,
+                    "detail": it.detail,
+                }
+                for it in changed
+            ],
+        }
+
+
+def is_photo_filename(name: str) -> bool:
+    if not name or name.startswith("."):
+        return False
+    _, ext = os.path.splitext(name)
+    return ext.lower() in ALL_EXTENSIONS
+
+
+def scan_source_folders(
+    cfg: Config,
+    source_filter: str,
+    folder_filters: Optional[Set[str]] = None,
+) -> List[Tuple[str, str, str, Path, List[SourceFile]]]:
+    """Discover (source, year, folder, src_dir, files) in deterministic date order.
+
+    Only inspects <source_root>/YYYY/YYYY-MM-DD/ and only direct regular photo files.
+    """
+    sources: List[Tuple[str, Path]] = []
+    if source_filter in ("mac", "all"):
+        sources.append(("mac", cfg.mac_root))
+    if source_filter in ("t7", "all"):
+        sources.append(("t7", cfg.t7_root))
+
+    discovered: List[Tuple[str, str, str, Path, List[SourceFile]]] = []
+    for source_name, root in sources:
+        if not root.is_dir():
+            continue
+        try:
+            year_entries = list(os.scandir(str(root)))
+        except OSError:
+            continue
+        for y_entry in year_entries:
+            if not YEAR_RE.match(y_entry.name):
+                continue
+            try:
+                if not y_entry.is_dir(follow_symlinks=False):
+                    continue
+                date_entries = list(os.scandir(y_entry.path))
+            except OSError:
+                continue
+            for d_entry in date_entries:
+                if not DATE_FOLDER_RE.match(d_entry.name):
+                    continue
+                if folder_filters and d_entry.name not in folder_filters:
+                    continue
+                try:
+                    if not d_entry.is_dir(follow_symlinks=False):
+                        continue
+                    file_entries = list(os.scandir(d_entry.path))
+                except OSError:
+                    continue
+
+                files: List[SourceFile] = []
+                for f_entry in file_entries:
+                    if not is_photo_filename(f_entry.name):
+                        continue
+                    try:
+                        if not f_entry.is_file(follow_symlinks=False):
+                            continue
+                        st = f_entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    rel_path = f"{y_entry.name}/{d_entry.name}/{f_entry.name}"
+                    files.append(
+                        SourceFile(
+                            source=source_name,
+                            year=y_entry.name,
+                            folder=d_entry.name,
+                            name=f_entry.name,
+                            rel_path=rel_path,
+                            src_path=Path(f_entry.path),
+                            dest_path=cfg.dest_root / y_entry.name / d_entry.name / f_entry.name,
+                            size=int(st.st_size),
+                            mtime=int(st.st_mtime),
+                        )
+                    )
+                if files:
+                    files.sort(key=lambda sf: sf.name.lower())
+                    discovered.append((source_name, y_entry.name, d_entry.name, Path(d_entry.path), files))
+
+    # Date order first, then deterministic source order.
+    source_rank = {"mac": 0, "t7": 1}
+    discovered.sort(key=lambda row: (row[2], row[1], source_rank.get(row[0], 99)))
+    return discovered
+
+
+def list_nas_folder_sizes(dest_dir: Path) -> Dict[str, Tuple[str, int]]:
+    """Single readdir of a NAS shoot folder -> {lower_name: (actual_name, size)}."""
+    entries: Dict[str, Tuple[str, int]] = {}
+    try:
+        with os.scandir(str(dest_dir)) as it:
+            for entry in it:
+                if entry.name.startswith("."):
+                    continue
+                try:
+                    if not entry.is_file(follow_symlinks=False):
+                        continue
+                    st = entry.stat(follow_symlinks=False)
+                    entries[entry.name.lower()] = (entry.name, int(st.st_size))
+                except OSError:
+                    continue
+    except FileNotFoundError:
+        return {}
+    return entries
+
+
+def build_plan(
+    cfg: Config,
+    recorded: Dict[Tuple[str, str], Dict[str, Any]],
+    source_filter: str,
+    folder_filters: Optional[Set[str]] = None,
+    nas_lister: Callable[[Path], Dict[str, Tuple[str, int]]] = list_nas_folder_sizes,
+) -> SyncPlan:
+    discovered = scan_source_folders(cfg, source_filter=source_filter, folder_filters=folder_filters)
+    nas_cache: Dict[str, Dict[str, Tuple[str, int]]] = {}
+    planned_dest_copies: Dict[str, Tuple[str, int]] = {}  # lower rel_path -> (source, size)
+    folder_plans: List[FolderPlan] = []
+    nas_folders_listed = 0
+
+    for source_name, year, folder, src_dir, files in discovered:
+        dest_dir = cfg.dest_root / year / folder
+        rel_folder = f"{year}/{folder}"
+        fp = FolderPlan(
+            source=source_name,
+            year=year,
+            folder=folder,
+            src_dir=src_dir,
+            dest_dir=dest_dir,
+        )
+
+        # First pass: resolve everything we can purely from state.db without NAS I/O.
+        needs_nas: List[Tuple[SourceFile, Optional[Dict[str, Any]]]] = []
+        for sf in files:
+            row = recorded.get((sf.source, sf.rel_path))
+            if row is not None and row["status"] in ("copied", "adopted"):
+                if sf.size == int(row["size"]) and sf.mtime == int(row["mtime"]):
+                    fp.items.append(PlannedItem(file=sf, action="skip", detail=f"already {row['status']}"))
+                else:
+                    fp.items.append(
+                        PlannedItem(
+                            file=sf,
+                            action="source_changed",
+                            detail=(
+                                f"source changed since recorded as {row['status']} "
+                                f"(was size={row['size']} mtime={row['mtime']}, "
+                                f"now size={sf.size} mtime={sf.mtime})"
+                            ),
+                            recorded_size=int(row["size"]),
+                            recorded_mtime=int(row["mtime"]),
+                        )
+                    )
+            elif row is not None and row["status"] == "source_changed":
+                fp.items.append(
+                    PlannedItem(
+                        file=sf,
+                        action="source_changed",
+                        detail="previously flagged as source_changed; not copying",
+                        recorded_size=int(row["size"]),
+                        recorded_mtime=int(row["mtime"]),
+                    )
+                )
+            else:
+                needs_nas.append((sf, row))
+
+        # Second pass: ONLY list the NAS folder if at least one file needs NAS lookup.
+        if needs_nas:
+            if rel_folder not in nas_cache:
+                nas_cache[rel_folder] = nas_lister(dest_dir)
+                nas_folders_listed += 1
+                fp.nas_listed = True
+            nas_entries = nas_cache[rel_folder]
+
+            for sf, row in needs_nas:
+                key = sf.name.lower()
+                dest_key = sf.rel_path.lower()
+                if key in nas_entries:
+                    nas_name, nas_size = nas_entries[key]
+                    if row is not None and row["status"] == "verify_failed":
+                        fp.items.append(
+                            PlannedItem(
+                                file=sf,
+                                action="conflict",
+                                detail=(
+                                    f"previous verify_failed and destination {nas_name} still exists "
+                                    f"on NAS (size={nas_size}); refusing to adopt"
+                                ),
+                                nas_size=nas_size,
+                            )
+                        )
+                    elif nas_size == sf.size:
+                        fp.items.append(
+                            PlannedItem(
+                                file=sf,
+                                action="adopt",
+                                detail=f"matches existing NAS file {nas_name} ({nas_size} bytes)",
+                                nas_size=nas_size,
+                            )
+                        )
+                    else:
+                        fp.items.append(
+                            PlannedItem(
+                                file=sf,
+                                action="conflict",
+                                detail=(
+                                    f"NAS file {nas_name} has different size "
+                                    f"(NAS={nas_size}, source={sf.size})"
+                                ),
+                                nas_size=nas_size,
+                            )
+                        )
+                elif dest_key in planned_dest_copies:
+                    prev_src, prev_size = planned_dest_copies[dest_key]
+                    if prev_size == sf.size:
+                        fp.items.append(
+                            PlannedItem(
+                                file=sf,
+                                action="adopt",
+                                detail=f"same file already scheduled for copy from {prev_src}",
+                                nas_size=prev_size,
+                            )
+                        )
+                    else:
+                        fp.items.append(
+                            PlannedItem(
+                                file=sf,
+                                action="conflict",
+                                detail=(
+                                    f"size mismatch against {prev_src} copy in same run "
+                                    f"({prev_src}={prev_size}, {sf.source}={sf.size})"
+                                ),
+                                nas_size=prev_size,
+                            )
+                        )
+                else:
+                    planned_dest_copies[dest_key] = (sf.source, sf.size)
+                    fp.items.append(PlannedItem(file=sf, action="copy", detail="missing on NAS"))
+
+        fp.items.sort(key=lambda it: it.file.name.lower())
+        folder_plans.append(fp)
+
+    return SyncPlan(folders=folder_plans, nas_folders_listed=nas_folders_listed)
+
+
+# ----------------------------------------------------------------------------
+# Copy & Verify
+# ----------------------------------------------------------------------------
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(str(path), "rb") as fh:
+        while True:
+            chunk = fh.read(HASH_CHUNK_BYTES)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+class ActiveChildTracker:
+    """Tracks the running rsync child so SIGTERM/SIGINT cleans it up cleanly."""
+
+    def __init__(self) -> None:
+        self.proc: Optional[subprocess.Popen] = None
+        self.interrupted: bool = False
+
+    def handle_signal(self, signum: int, _frame: Any) -> None:
+        self.interrupted = True
+        if self.proc is not None and self.proc.poll() is None:
+            try:
+                self.proc.terminate()
+            except OSError:
+                pass
+
+
+def copy_folder_rsync(
+    cfg: Config,
+    src_dir: Path,
+    dest_dir: Path,
+    filenames: Sequence[str],
+    tracker: ActiveChildTracker,
+    on_tick: Optional[Callable[[], None]] = None,
+) -> Tuple[int, str]:
+    """Copy exact filenames from src_dir/ to dest_dir/ using openrsync.
+
+    Never passes -a or --partial. Uses --ignore-existing and --files-from.
+    """
+    os.makedirs(str(dest_dir), exist_ok=True)
+    list_path: Optional[str] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            prefix="photo-sync-files-",
+            suffix=".txt",
+            delete=False,
+        ) as fh:
+            list_path = fh.name
+            for name in filenames:
+                fh.write(name + "\n")
+
+        cmd = [
+            cfg.rsync_bin,
+            "-rt",
+            "--ignore-existing",
+            f"--files-from={list_path}",
+            "--exclude=._*",
+            "--exclude=.DS_Store",
+            f"--timeout={RSYNC_TIMEOUT_S}",
+            str(src_dir).rstrip("/") + "/",
+            str(dest_dir).rstrip("/") + "/",
+        ]
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        tracker.proc = proc
+        try:
+            while True:
+                try:
+                    _out, err = proc.communicate(timeout=STATUS_UPDATE_INTERVAL_S)
+                    return proc.returncode, (err or "").strip()
+                except subprocess.TimeoutExpired:
+                    if on_tick is not None:
+                        on_tick()
+        finally:
+            tracker.proc = None
+    finally:
+        if list_path is not None:
+            try:
+                os.unlink(list_path)
+            except OSError:
+                pass
+
+
+def verify_copied_file(
+    sf: SourceFile,
+    verify_mode: str,
+) -> Tuple[bool, Optional[str], str]:
+    """Verify destination exists, matches size, and (for sha256) matches SHA-256."""
+    try:
+        dest_st = os.stat(str(sf.dest_path))
+    except OSError as exc:
+        return False, None, f"destination missing or unreadable after copy: {exc}"
+
+    if int(dest_st.st_size) != sf.size:
+        return (
+            False,
+            None,
+            f"size mismatch after copy (source={sf.size}, dest={dest_st.st_size})",
+        )
+
+    if verify_mode == "size":
+        return True, None, "size verified"
+
+    try:
+        src_hash = sha256_file(sf.src_path)
+    except OSError as exc:
+        return False, None, f"failed hashing source file: {exc}"
+
+    try:
+        dest_hash = sha256_file(sf.dest_path)
+    except OSError as exc:
+        return False, src_hash, f"failed hashing destination file: {exc}"
+
+    if src_hash != dest_hash:
+        return (
+            False,
+            src_hash,
+            f"SHA-256 mismatch (source={src_hash}, dest={dest_hash})",
+        )
+    return True, src_hash, "size and SHA-256 verified"
+
+
+# ----------------------------------------------------------------------------
+# Command handlers
+# ----------------------------------------------------------------------------
+
+
+def checks_payload(checks: Dict[str, CheckResult]) -> Dict[str, Any]:
+    all_ok = all(res.ok for res in checks.values())
+    return {
+        "ok": all_ok,
+        "items": {name: res.to_dict() for name, res in checks.items()},
+    }
+
+
+def print_checks_human(checks: Dict[str, CheckResult]) -> None:
+    print("Checks:")
+    for name, res in checks.items():
+        if res.skipped:
+            tag = "SKIP"
+        elif res.ok:
+            tag = "OK"
+        else:
+            tag = "FAIL"
+        print(f"  [{tag:4s}] {name}: {res.detail}")
+
+
+def print_plan_human(plan: SyncPlan) -> None:
+    data = plan.to_dict()
+    if not data["folders"]:
+        print("Plan: no matching photo folders found.")
+        return
+
+    print("Folders (date order):")
+    for f in data["folders"]:
+        parts = []
+        if f["copy_files"]:
+            parts.append(f"{f['copy_files']} copy ({format_bytes(f['copy_bytes'])})")
+        if f["adopt_files"]:
+            parts.append(f"{f['adopt_files']} adopt ({format_bytes(f['adopt_bytes'])})")
+        if f["skip_files"]:
+            parts.append(f"{f['skip_files']} skipped")
+        if f["conflict_files"]:
+            parts.append(f"{f['conflict_files']} conflict")
+        if f["source_changed_files"]:
+            parts.append(f"{f['source_changed_files']} source_changed")
+        summary = ", ".join(parts) if parts else "empty"
+        print(f"  {f['rel_folder']} ({f['source']}): {summary}")
+
+    print(
+        f"Summary: {data['copy_files']} to copy ({format_bytes(data['copy_bytes'])}), "
+        f"{data['adopt_files']} already synced (adopt), "
+        f"{data['skip_files']} skipped (recorded), "
+        f"{data['conflict_files']} conflicts, "
+        f"{data['source_changed_files']} source changed "
+        f"(NAS folders listed: {data['nas_folders_listed']})"
+    )
+
+    if data["conflicts"]:
+        print("Conflicts (left untouched):")
+        for c in data["conflicts"]:
+            print(f"  [{c['source']}] {c['rel_path']}: {c['detail']}")
+
+    if data["source_changed"]:
+        print("Source changed (not copied):")
+        for c in data["source_changed"]:
+            print(f"  [{c['source']}] {c['rel_path']}: {c['detail']}")
+
+
+def handle_check(cfg: Config, args: argparse.Namespace, probe: SystemProbe) -> int:
+    lock_res = check_not_running_readonly(cfg.lock_path)
+    checks = run_env_checks(cfg, probe, source_filter=args.source, lock_result=lock_res, write_probe=False)
+    checks["free_space"] = check_free_space(
+        cfg, probe, planned_bytes=0, passport_ok=checks["passport"].ok
+    )
+
+    if not lock_res.ok:
+        exit_code = EXIT_ALREADY_RUNNING
+    elif all(res.ok for res in checks.values()):
+        exit_code = EXIT_OK
+    else:
+        exit_code = EXIT_CHECKS_FAILED
+
+    payload = {
+        "mode": "check",
+        "exit_code": exit_code,
+        "ok": exit_code == EXIT_OK,
+        "checks": checks_payload(checks),
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2, sort_keys=True))
+    else:
+        print_checks_human(checks)
+    return exit_code
+
+
+def handle_plan(cfg: Config, args: argparse.Namespace, probe: SystemProbe) -> int:
+    lock_res = check_not_running_readonly(cfg.lock_path)
+    checks = run_env_checks(cfg, probe, source_filter=args.source, lock_result=lock_res, write_probe=False)
+
+    env_ok = all(res.ok for res in checks.values())
+    plan: Optional[SyncPlan] = None
+
+    if env_ok:
+        conn = open_db_ro(cfg.db_path)
+        try:
+            recorded = load_recorded_files(conn)
+        finally:
+            if conn is not None:
+                conn.close()
+        folder_filters = set(args.folder) if args.folder else None
+        plan = build_plan(cfg, recorded=recorded, source_filter=args.source, folder_filters=folder_filters)
+        checks["free_space"] = check_free_space(
+            cfg, probe, planned_bytes=plan.copy_bytes, passport_ok=checks["passport"].ok
+        )
+    else:
+        checks["free_space"] = check_free_space(
+            cfg, probe, planned_bytes=0, passport_ok=False
+        )
+
+    if not lock_res.ok:
+        exit_code = EXIT_ALREADY_RUNNING
+    elif not all(res.ok for res in checks.values()):
+        exit_code = EXIT_CHECKS_FAILED
+    elif plan is not None and (plan.all_items("conflict") or plan.all_items("source_changed")):
+        exit_code = EXIT_CONFLICT
+    else:
+        exit_code = EXIT_OK
+
+    payload: Dict[str, Any] = {
+        "mode": "plan",
+        "exit_code": exit_code,
+        "ok": exit_code == EXIT_OK,
+        "checks": checks_payload(checks),
+        "plan": plan.to_dict() if plan is not None else None,
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2, sort_keys=True))
+    else:
+        print_checks_human(checks)
+        if plan is not None:
+            print_plan_human(plan)
+    return exit_code
+
+
+def handle_run(cfg: Config, args: argparse.Namespace, probe: SystemProbe) -> int:
+    started_at = utc_now()
+    run_id = f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:8]}"
+
+    # Acquire exclusive lock first; if already running, exit 4 without touching state/last-run.
+    lock = RunLock(cfg.lock_path)
+    lock_res = lock.acquire()
+    if not lock_res.ok:
+        checks = {"not_running": lock_res}
+        payload = {
+            "mode": "run",
+            "run_id": run_id,
+            "state": "already_running",
+            "exit_code": EXIT_ALREADY_RUNNING,
+            "ok": False,
+            "started_at": started_at,
+            "finished_at": utc_now(),
+            "checks": checks_payload(checks),
+        }
+        if args.json:
+            print(json.dumps(payload, indent=2, sort_keys=True))
+        else:
+            print_checks_human(checks)
+        return EXIT_ALREADY_RUNNING
+
+    logger = RunLogger(cfg.log_path, enabled=True)
+    previous_status = read_json_file(cfg.last_run_path)
+    last_ok_at = previous_status.get("last_ok_at")
+    last_file_at = previous_status.get("last_file_at")
+
+    tracker = ActiveChildTracker()
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+    prev_sigint = signal.getsignal(signal.SIGINT)
+    signal.signal(signal.SIGTERM, tracker.handle_signal)
+    signal.signal(signal.SIGINT, tracker.handle_signal)
+
+    conn: Optional[sqlite3.Connection] = None
+    try:
+        logger.log(f"run {run_id} started (source={args.source}, verify={args.verify}, folders={args.folder or 'all'})")
+        checks = run_env_checks(
+            cfg,
+            probe,
+            source_filter=args.source,
+            lock_result=lock_res,
+            write_probe=not cfg.skip_env_checks,
+        )
+        env_ok = all(res.ok for res in checks.values())
+
+        conn = open_db_rw(cfg.db_path)
+
+        if not env_ok:
+            checks["free_space"] = check_free_space(cfg, probe, planned_bytes=0, passport_ok=False)
+            finished_at = utc_now()
+            summary = {
+                "mode": "run",
+                "run_id": run_id,
+                "state": "skipped",
+                "exit_code": EXIT_CHECKS_FAILED,
+                "ok": False,
+                "started_at": started_at,
+                "updated_at": finished_at,
+                "finished_at": finished_at,
+                "last_ok_at": last_ok_at,
+                "last_file_at": last_file_at,
+                "checks": checks_payload(checks),
+                "plan": None,
+                "results": None,
+            }
+            record_run_row(conn, run_id=run_id, started_at=started_at, finished_at=finished_at,
+                           mode="run", exit_code=EXIT_CHECKS_FAILED, summary=summary)
+            write_json_atomic(cfg.last_run_path, summary)
+            failed = [k for k, v in checks.items() if not v.ok]
+            logger.log(f"run {run_id} skipped (checks failed: {', '.join(failed)})")
+            if args.json:
+                print(json.dumps(summary, indent=2, sort_keys=True))
+            else:
+                print_checks_human(checks)
+            return EXIT_CHECKS_FAILED
+
+        recorded = load_recorded_files(conn)
+        folder_filters = set(args.folder) if args.folder else None
+        plan = build_plan(cfg, recorded=recorded, source_filter=args.source, folder_filters=folder_filters)
+        checks["free_space"] = check_free_space(
+            cfg, probe, planned_bytes=plan.copy_bytes, passport_ok=checks["passport"].ok
+        )
+
+        if not checks["free_space"].ok:
+            finished_at = utc_now()
+            summary = {
+                "mode": "run",
+                "run_id": run_id,
+                "state": "skipped",
+                "exit_code": EXIT_CHECKS_FAILED,
+                "ok": False,
+                "started_at": started_at,
+                "updated_at": finished_at,
+                "finished_at": finished_at,
+                "last_ok_at": last_ok_at,
+                "last_file_at": last_file_at,
+                "checks": checks_payload(checks),
+                "plan": plan.to_dict(),
+                "results": None,
+            }
+            record_run_row(conn, run_id=run_id, started_at=started_at, finished_at=finished_at,
+                           mode="run", exit_code=EXIT_CHECKS_FAILED, summary=summary)
+            write_json_atomic(cfg.last_run_path, summary)
+            logger.log(f"run {run_id} skipped (free_space: {checks['free_space'].detail})")
+            if args.json:
+                print(json.dumps(summary, indent=2, sort_keys=True))
+            else:
+                print_checks_human(checks)
+            return EXIT_CHECKS_FAILED
+
+        plan_dict = plan.to_dict()
+        folders_to_copy = [fp for fp in plan.folders if fp.by_action("copy")]
+        results: Dict[str, Any] = {
+            "copied_files": 0,
+            "copied_bytes": 0,
+            "adopted_files": 0,
+            "adopted_bytes": 0,
+            "skipped_files": plan_dict["skip_files"],
+            "skipped_bytes": plan_dict["skip_bytes"],
+            "conflict_files": 0,
+            "source_changed_files": 0,
+            "verify_failed_files": 0,
+            "folders_copied": 0,
+            "folders_failed": 0,
+            "folders_total": len(folders_to_copy),
+            "folders": [],
+            "errors": [],
+            "conflicts": [],
+            "source_changed": [],
+        }
+
+        def write_live_status(
+            state: str,
+            current_folder: Optional[str] = None,
+            current_source: Optional[str] = None,
+            phase: Optional[str] = None,
+        ) -> None:
+            now = utc_now()
+            live = {
+                "mode": "run",
+                "run_id": run_id,
+                "state": state,
+                "phase": phase,
+                "current_folder": current_folder,
+                "current_source": current_source,
+                "started_at": started_at,
+                "updated_at": now,
+                "finished_at": None,
+                "last_ok_at": last_ok_at,
+                "last_file_at": last_file_at,
+                "checks": checks_payload(checks),
+                "plan": plan_dict,
+                "results": results,
+            }
+            write_json_atomic(cfg.last_run_path, live)
+
+        write_live_status("running", phase="starting")
+
+        fatal_error = False
+        last_progress_write = time.monotonic()
+
+        for fp in plan.folders:
+            if tracker.interrupted:
+                fatal_error = True
+                results["errors"].append({"folder": fp.rel_folder, "detail": "run interrupted by signal"})
+                break
+
+            skips = fp.by_action("skip")
+            folder_rec: Dict[str, Any] = {
+                "source": fp.source,
+                "rel_folder": fp.rel_folder,
+                "copied_files": 0,
+                "copied_bytes": 0,
+                "adopted_files": 0,
+                "adopted_bytes": 0,
+                "skipped_files": len(skips),
+                "skipped_bytes": sum(it.file.size for it in skips),
+                "conflict_files": 0,
+                "source_changed_files": 0,
+                "verify_failed_files": 0,
+                "failed": False,
+                "clean": True,
+                "verify_mode": args.verify,
+            }
+            results["folders"].append(folder_rec)
+
+            now_ts = utc_now()
+            # Record adopted, conflict, and source_changed items for this folder.
+            for it in fp.by_action("adopt"):
+                sf = it.file
+                upsert_file_record(
+                    conn,
+                    source=sf.source,
+                    rel_path=sf.rel_path,
+                    size=sf.size,
+                    mtime=sf.mtime,
+                    dest_path=str(sf.dest_path),
+                    sha256=None,
+                    status="adopted",
+                    run_id=run_id,
+                    recorded_at=now_ts,
+                )
+                results["adopted_files"] += 1
+                results["adopted_bytes"] += sf.size
+                folder_rec["adopted_files"] += 1
+                folder_rec["adopted_bytes"] += sf.size
+
+            for it in fp.by_action("conflict"):
+                sf = it.file
+                upsert_file_record(
+                    conn,
+                    source=sf.source,
+                    rel_path=sf.rel_path,
+                    size=sf.size,
+                    mtime=sf.mtime,
+                    dest_path=str(sf.dest_path),
+                    sha256=None,
+                    status="conflict",
+                    run_id=run_id,
+                    recorded_at=now_ts,
+                )
+                results["conflict_files"] += 1
+                folder_rec["conflict_files"] += 1
+                folder_rec["clean"] = False
+                results["conflicts"].append({
+                    "source": sf.source,
+                    "rel_path": sf.rel_path,
+                    "source_size": sf.size,
+                    "nas_size": it.nas_size,
+                    "detail": it.detail,
+                })
+                logger.log(f"conflict [{sf.source}] {sf.rel_path}: {it.detail}")
+
+            for it in fp.by_action("source_changed"):
+                sf = it.file
+                # Keep original recorded size/mtime if available? We record status='source_changed'.
+                upsert_file_record(
+                    conn,
+                    source=sf.source,
+                    rel_path=sf.rel_path,
+                    size=it.recorded_size if it.recorded_size is not None else sf.size,
+                    mtime=it.recorded_mtime if it.recorded_mtime is not None else sf.mtime,
+                    dest_path=str(sf.dest_path),
+                    sha256=None,
+                    status="source_changed",
+                    run_id=run_id,
+                    recorded_at=now_ts,
+                )
+                results["source_changed_files"] += 1
+                folder_rec["source_changed_files"] += 1
+                folder_rec["clean"] = False
+                results["source_changed"].append({
+                    "source": sf.source,
+                    "rel_path": sf.rel_path,
+                    "source_size": sf.size,
+                    "source_mtime": sf.mtime,
+                    "recorded_size": it.recorded_size,
+                    "recorded_mtime": it.recorded_mtime,
+                    "detail": it.detail,
+                })
+                logger.log(f"source_changed [{sf.source}] {sf.rel_path}: {it.detail}")
+
+            copies = fp.by_action("copy")
+            if not copies:
+                continue
+
+            logger.log(
+                f"copying {fp.rel_folder} ({fp.source}): {len(copies)} files "
+                f"({format_bytes(sum(it.file.size for it in copies))})"
+            )
+            write_live_status("running", current_folder=fp.rel_folder, current_source=fp.source, phase="copying")
+
+            def on_copy_tick() -> None:
+                write_live_status("running", current_folder=fp.rel_folder, current_source=fp.source, phase="copying")
+
+            rc, err_msg = copy_folder_rsync(
+                cfg,
+                src_dir=fp.src_dir,
+                dest_dir=fp.dest_dir,
+                filenames=[it.file.name for it in copies],
+                tracker=tracker,
+                on_tick=on_copy_tick,
+            )
+            if rc != 0 or tracker.interrupted:
+                fatal_error = True
+                results["folders_failed"] += 1
+                folder_rec["failed"] = True
+                folder_rec["clean"] = False
+                detail = f"rsync failed for {fp.rel_folder} ({fp.source}) with exit {rc}: {err_msg}"
+                results["errors"].append({"folder": fp.rel_folder, "source": fp.source, "detail": detail})
+                logger.log(f"ERROR: {detail}")
+                break
+
+            logger.log(f"verifying {fp.rel_folder} ({fp.source}): {len(copies)} files (mode={args.verify})")
+            write_live_status("running", current_folder=fp.rel_folder, current_source=fp.source, phase="verifying")
+
+            folder_verify_failed = False
+            for it in copies:
+                if tracker.interrupted:
+                    fatal_error = True
+                    folder_verify_failed = True
+                    results["errors"].append({"folder": fp.rel_folder, "source": fp.source, "detail": "run interrupted during verify"})
+                    break
+                sf = it.file
+                ok, digest, vdetail = verify_copied_file(sf, verify_mode=args.verify)
+                verified_at = utc_now()
+                if ok:
+                    upsert_file_record(
+                        conn,
+                        source=sf.source,
+                        rel_path=sf.rel_path,
+                        size=sf.size,
+                        mtime=sf.mtime,
+                        dest_path=str(sf.dest_path),
+                        sha256=digest,
+                        status="copied",
+                        run_id=run_id,
+                        recorded_at=verified_at,
+                    )
+                    results["copied_files"] += 1
+                    results["copied_bytes"] += sf.size
+                    folder_rec["copied_files"] += 1
+                    folder_rec["copied_bytes"] += sf.size
+                    last_file_at = verified_at
+                    now_mono = time.monotonic()
+                    if now_mono - last_progress_write >= STATUS_UPDATE_INTERVAL_S:
+                        write_live_status("running", current_folder=fp.rel_folder, current_source=fp.source, phase="verifying")
+                        last_progress_write = now_mono
+                else:
+                    upsert_file_record(
+                        conn,
+                        source=sf.source,
+                        rel_path=sf.rel_path,
+                        size=sf.size,
+                        mtime=sf.mtime,
+                        dest_path=str(sf.dest_path),
+                        sha256=digest,
+                        status="verify_failed",
+                        run_id=run_id,
+                        recorded_at=verified_at,
+                    )
+                    results["verify_failed_files"] += 1
+                    folder_rec["verify_failed_files"] += 1
+                    folder_rec["clean"] = False
+                    results["errors"].append({
+                        "folder": fp.rel_folder,
+                        "source": sf.source,
+                        "rel_path": sf.rel_path,
+                        "detail": vdetail,
+                    })
+                    logger.log(f"ERROR verify_failed [{sf.source}] {sf.rel_path}: {vdetail}")
+                    fatal_error = True
+                    folder_verify_failed = True
+                    break
+
+            if folder_verify_failed:
+                results["folders_failed"] += 1
+                folder_rec["failed"] = True
+                folder_rec["clean"] = False
+                break
+
+            results["folders_copied"] += 1
+            logger.log(f"finished {fp.rel_folder} ({fp.source}): {len(copies)} files verified")
+
+        finished_at = utc_now()
+        if fatal_error:
+            exit_code = EXIT_ERROR
+            final_state = "error"
+        elif results["conflict_files"] > 0 or results["source_changed_files"] > 0:
+            exit_code = EXIT_CONFLICT
+            final_state = "conflict"
+            last_ok_at = finished_at
+        else:
+            exit_code = EXIT_OK
+            final_state = "ok"
+            last_ok_at = finished_at
+
+        summary = {
+            "mode": "run",
+            "run_id": run_id,
+            "state": final_state,
+            "phase": None,
+            "current_folder": None,
+            "current_source": None,
+            "exit_code": exit_code,
+            "ok": exit_code == EXIT_OK,
+            "started_at": started_at,
+            "updated_at": finished_at,
+            "finished_at": finished_at,
+            "last_ok_at": last_ok_at,
+            "last_file_at": last_file_at,
+            "verify_mode": args.verify,
+            "checks": checks_payload(checks),
+            "plan": plan_dict,
+            "results": results,
+        }
+        record_run_row(conn, run_id=run_id, started_at=started_at, finished_at=finished_at,
+                       mode="run", exit_code=exit_code, summary=summary)
+        write_json_atomic(cfg.last_run_path, summary)
+        logger.log(
+            f"run {run_id} finished (exit={exit_code}, copied={results['copied_files']}, "
+            f"adopted={results['adopted_files']}, skipped={results['skipped_files']}, "
+            f"conflicts={results['conflict_files']}, source_changed={results['source_changed_files']}, "
+            f"verify_failed={results['verify_failed_files']})"
+        )
+
+        if args.json:
+            print(json.dumps(summary, indent=2, sort_keys=True))
+        else:
+            print_checks_human(checks)
+            if results["folders"]:
+                print("Folders:")
+                for fr in results["folders"]:
+                    tag = "FAIL " if fr["failed"] else ("CLEAN" if fr["clean"] else "ISSUE")
+                    parts = []
+                    if fr["copied_files"]:
+                        parts.append(
+                            f"{fr['copied_files']} copied ({format_bytes(fr['copied_bytes'])}, {fr['verify_mode']})"
+                        )
+                    if fr["adopted_files"]:
+                        parts.append(
+                            f"{fr['adopted_files']} adopted ({format_bytes(fr['adopted_bytes'])}, size-only)"
+                        )
+                    if fr["skipped_files"]:
+                        parts.append(
+                            f"{fr['skipped_files']} already recorded ({format_bytes(fr['skipped_bytes'])})"
+                        )
+                    if fr["conflict_files"]:
+                        parts.append(f"{fr['conflict_files']} conflict")
+                    if fr["source_changed_files"]:
+                        parts.append(f"{fr['source_changed_files']} source_changed")
+                    if fr["verify_failed_files"]:
+                        parts.append(f"{fr['verify_failed_files']} verify_failed")
+                    if fr["failed"] and not fr["verify_failed_files"]:
+                        parts.append("copy failed")
+                    detail = ", ".join(parts) if parts else "no files"
+                    print(f"  [{tag}] {fr['rel_folder']} ({fr['source']}): {detail}")
+            print(
+                f"Run {run_id} ({final_state}, exit {exit_code}): "
+                f"{results['copied_files']} copied ({format_bytes(results['copied_bytes'])}), "
+                f"{results['adopted_files']} adopted, "
+                f"{results['skipped_files']} skipped, "
+                f"{results['conflict_files']} conflicts, "
+                f"{results['source_changed_files']} source changed, "
+                f"{results['verify_failed_files']} verify failed."
+            )
+            if results["conflicts"]:
+                print("Conflicts (left untouched):")
+                for c in results["conflicts"]:
+                    print(f"  [{c['source']}] {c['rel_path']}: {c['detail']}")
+            if results["source_changed"]:
+                print("Source changed (not copied):")
+                for c in results["source_changed"]:
+                    print(f"  [{c['source']}] {c['rel_path']}: {c['detail']}")
+            if results["errors"]:
+                print("Errors:")
+                for err in results["errors"]:
+                    print(f"  {err.get('rel_path') or err.get('folder', '-')}: {err['detail']}")
+        return exit_code
+    finally:
+        signal.signal(signal.SIGTERM, prev_sigterm)
+        signal.signal(signal.SIGINT, prev_sigint)
+        if conn is not None:
+            conn.close()
+        lock.release()
+
+
+def handle_status(cfg: Config, args: argparse.Namespace) -> int:
+    running = not check_not_running_readonly(cfg.lock_path).ok
+    last_run = read_json_file(cfg.last_run_path) if cfg.last_run_path.exists() else None
+
+    totals_by_status: Dict[str, Dict[str, int]] = {}
+    totals_by_source: Dict[str, Dict[str, int]] = {}
+    folder_map: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    total_files = 0
+    total_bytes = 0
+    run_count = 0
+
+    conn = open_db_ro(cfg.db_path)
+    if conn is not None:
+        try:
+            for row in conn.execute("SELECT status, COUNT(*) AS cnt, COALESCE(SUM(size), 0) AS sz FROM files GROUP BY status"):
+                totals_by_status[row["status"]] = {"files": int(row["cnt"]), "bytes": int(row["sz"])}
+                total_files += int(row["cnt"])
+                total_bytes += int(row["sz"])
+            for row in conn.execute("SELECT source, COUNT(*) AS cnt, COALESCE(SUM(size), 0) AS sz FROM files GROUP BY source"):
+                totals_by_source[row["source"]] = {"files": int(row["cnt"]), "bytes": int(row["sz"])}
+            for row in conn.execute("SELECT source, rel_path, size, sha256, status FROM files"):
+                rel_folder = "/".join(row["rel_path"].split("/")[:2])
+                key = (row["source"], rel_folder)
+                entry = folder_map.get(key)
+                if entry is None:
+                    entry = {
+                        "source": row["source"],
+                        "rel_folder": rel_folder,
+                        "total_files": 0,
+                        "total_bytes": 0,
+                        "sha256_verified_files": 0,
+                        "sha256_verified_bytes": 0,
+                        "size_verified_files": 0,
+                        "size_verified_bytes": 0,
+                        "adopted_files": 0,
+                        "adopted_bytes": 0,
+                        "issue_files": 0,
+                        "clean": True,
+                    }
+                    folder_map[key] = entry
+                sz = int(row["size"])
+                st = row["status"]
+                entry["total_files"] += 1
+                entry["total_bytes"] += sz
+                if st == "copied":
+                    if row["sha256"]:
+                        entry["sha256_verified_files"] += 1
+                        entry["sha256_verified_bytes"] += sz
+                    else:
+                        entry["size_verified_files"] += 1
+                        entry["size_verified_bytes"] += sz
+                elif st == "adopted":
+                    entry["adopted_files"] += 1
+                    entry["adopted_bytes"] += sz
+                else:
+                    entry["issue_files"] += 1
+                    entry["clean"] = False
+            r = conn.execute("SELECT COUNT(*) AS cnt FROM runs").fetchone()
+            run_count = int(r["cnt"]) if r is not None else 0
+            if last_run is None:
+                latest = conn.execute(
+                    "SELECT summary_json FROM runs ORDER BY started_at DESC LIMIT 1"
+                ).fetchone()
+                if latest is not None:
+                    last_run = json.loads(latest["summary_json"])
+        except (sqlite3.OperationalError, ValueError):
+            pass
+        finally:
+            conn.close()
+
+    folders_list = sorted(folder_map.values(), key=lambda f: (f["rel_folder"], f["source"]))
+
+    payload = {
+        "mode": "status",
+        "running": running,
+        "state_dir": str(cfg.state_dir),
+        "totals": {
+            "files": total_files,
+            "bytes": total_bytes,
+            "runs": run_count,
+            "by_status": totals_by_status,
+            "by_source": totals_by_source,
+            "folders": folders_list,
+        },
+        "last_run": last_run,
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2, sort_keys=True))
+    else:
+        print(f"State: {'running' if running else 'idle'}")
+        if running and last_run and last_run.get("state") == "running":
+            res = last_run.get("results") or {}
+            pl = last_run.get("plan") or {}
+            print(
+                f"Active: {last_run.get('phase') or 'running'} "
+                f"{last_run.get('current_folder') or '-'} ({last_run.get('current_source') or '-'}) — "
+                f"{res.get('copied_files', 0)}/{pl.get('copy_files', 0)} files verified, "
+                f"{res.get('folders_copied', 0)}/{res.get('folders_total', 0)} folders done"
+            )
+        print(f"Recorded files: {total_files} ({format_bytes(total_bytes)}) across {run_count} run(s)")
+        for st_name, info in sorted(totals_by_status.items()):
+            print(f"  {st_name}: {info['files']} ({format_bytes(info['bytes'])})")
+        if folders_list:
+            print("Folders recorded:")
+            for f in folders_list:
+                tag = "CLEAN" if f["clean"] else "ISSUE"
+                parts = []
+                if f["sha256_verified_files"]:
+                    parts.append(f"{f['sha256_verified_files']} sha256-verified ({format_bytes(f['sha256_verified_bytes'])})")
+                if f["size_verified_files"]:
+                    parts.append(f"{f['size_verified_files']} copied/size-only ({format_bytes(f['size_verified_bytes'])})")
+                if f["adopted_files"]:
+                    parts.append(f"{f['adopted_files']} adopted/size-only ({format_bytes(f['adopted_bytes'])})")
+                if f["issue_files"]:
+                    parts.append(f"{f['issue_files']} issue(s)")
+                print(f"  [{tag}] {f['rel_folder']} ({f['source']}): {', '.join(parts)}")
+        if last_run:
+            print(
+                f"Last run: {last_run.get('run_id', '?')} "
+                f"state={last_run.get('state', '?')} "
+                f"exit={last_run.get('exit_code', '?')} "
+                f"started={last_run.get('started_at', '?')} "
+                f"finished={last_run.get('finished_at', '-')}"
+            )
+            if last_run.get("last_ok_at"):
+                print(f"Last OK: {last_run['last_ok_at']}")
+        else:
+            print("Last run: none")
+    return EXIT_OK
+
+
+# ----------------------------------------------------------------------------
+# CLI parsing & caffeinate wrapper
+# ----------------------------------------------------------------------------
+
+
+def validate_folder_arg(value: str) -> str:
+    if not DATE_FOLDER_RE.match(value):
+        raise argparse.ArgumentTypeError(f"folder must match YYYY-MM-DD, got {value!r}")
+    return value
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="photo-sync",
+        description="Sync photos from the Mac and T7 drive to the Passport NAS over home Ethernet.",
+    )
+    parser.add_argument(
+        "command",
+        nargs="?",
+        choices=("check", "plan", "run", "status"),
+        help="Subcommand to run (omit with --dry-run as alias for plan).",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Alias for `plan` (checks and plan, writes nothing).",
+    )
+    parser.add_argument(
+        "--source",
+        choices=("t7", "mac", "all"),
+        default="all",
+        help="Which source(s) to sync (default: all).",
+    )
+    parser.add_argument(
+        "--folder",
+        action="append",
+        type=validate_folder_arg,
+        default=[],
+        metavar="YYYY-MM-DD",
+        help="Limit to specific shoot folder(s); repeatable.",
+    )
+    parser.add_argument(
+        "--verify",
+        choices=("sha256", "size"),
+        default="sha256",
+        help="Verification mode after copy (default: sha256).",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON on stdout.",
+    )
+    return parser
+
+
+def maybe_reexec_under_caffeinate(argv: Sequence[str]) -> None:
+    """Run the whole command under `caffeinate -i` on macOS when available."""
+    if os.environ.get("PHOTO_SYNC_CAFFEINATED") == "1":
+        return
+    if os.environ.get("PHOTO_SYNC_NO_CAFFEINATE") == "1":
+        return
+    caffeinate = "/usr/bin/caffeinate"
+    if not os.access(caffeinate, os.X_OK):
+        return
+    os.environ["PHOTO_SYNC_CAFFEINATED"] = "1"
+    os.execv(caffeinate, [caffeinate, "-i", sys.executable, *argv])
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    parser = build_parser()
+    args = parser.parse_args(raw_argv)
+
+    if args.dry_run:
+        if args.command in (None, "plan", "run"):
+            args.command = "plan"
+        else:
+            parser.error(f"--dry-run cannot be combined with {args.command}")
+    if args.command is None:
+        parser.print_help(sys.stderr)
+        return EXIT_ERROR
+
+    cfg = Config.from_env()
+    probe = SystemProbe()
+
+    if args.command == "check":
+        return handle_check(cfg, args, probe)
+    if args.command == "plan":
+        return handle_plan(cfg, args, probe)
+    if args.command == "run":
+        return handle_run(cfg, args, probe)
+    if args.command == "status":
+        return handle_status(cfg, args)
+    return EXIT_ERROR
+
+
+if __name__ == "__main__":
+    maybe_reexec_under_caffeinate(sys.argv)
+    sys.exit(main())
