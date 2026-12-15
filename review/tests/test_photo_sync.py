@@ -7,6 +7,7 @@ plus direct unit tests for every preflight check and edge case.
 Run from the repo root:
     ./venv/bin/python -m unittest review/tests/test_photo_sync.py
 """
+import errno
 import fcntl
 import hashlib
 import importlib.machinery
@@ -731,6 +732,78 @@ sys.exit(0)
             ("2026/2026-10-01", True),
             ("2026/2026-12-05", False),
         ])
+
+
+class TransferProgressTests(PhotoSyncCase):
+    def test_run_reports_transfer_counters_equal_to_plan(self):
+        self.add_photo(self.mac_root, "2026", "2026-06-09", "DSC00001.ARW", b"a" * 1000)
+        self.add_photo(self.mac_root, "2026", "2026-06-09", "DSC00002.ARW", b"b" * 500)
+        self.add_photo(self.t7_root, "2026", "2026-12-04", "DSC00003.ARW", b"c" * 300)
+        r = self.run_cli("run", "--json")
+        self.assertEqual(r.returncode, ps.EXIT_OK, r.stderr + r.stdout)
+        d = json.loads(r.stdout)
+        res = d["results"]
+        self.assertEqual(res["transferred_files"], d["plan"]["copy_files"])
+        self.assertEqual(res["transferred_bytes"], d["plan"]["copy_bytes"])
+        self.assertEqual(res["transferred_files"], 3)
+        self.assertEqual(res["transferred_bytes"], 1800)
+        self.assertGreaterEqual(res["transferred_files"], res["copied_files"])
+        self.assertGreaterEqual(res["transferred_bytes"], res["copied_bytes"])
+        self.assertIsInstance(res["transfer_seconds"], float)
+        self.assertGreaterEqual(res["transfer_seconds"], 0.0)
+        for fr in res["folders"]:
+            self.assertEqual(fr["transferred_files"], fr["copied_files"])
+            self.assertEqual(fr["transferred_bytes"], fr["copied_bytes"])
+            self.assertIn("transfer_seconds", fr)
+        live = json.loads((self.state_dir / "last-run.json").read_text())
+        self.assertEqual(live["results"]["transferred_files"], 3)
+
+    def test_measure_helper_completed_partial_and_missing(self):
+        d = self.root / "dest"
+        d.mkdir()
+        (d / "DONE.ARW").write_bytes(b"x" * 100)
+        (d / ".PART.ARW.Ab12Cd").write_bytes(b"y" * 40)
+        (d / ".other.ARW.Zz9999").write_bytes(b"z" * 77)  # not in the copy list
+        sizes = {"DONE.ARW": 100, "PART.ARW": 200, "MISSING.ARW": 300}
+        files, nbytes = ps.measure_transfer_progress(d, sizes)
+        self.assertEqual(files, 1)
+        self.assertEqual(nbytes, 140)
+        # Unrecognised temp naming counts as zero partial bytes.
+        (d / ".PART.ARW.Ab12Cd").rename(d / "weird-tmp-name")
+        self.assertEqual(ps.measure_transfer_progress(d, sizes), (1, 100))
+
+    def test_listdir_oserror_keeps_last_values_and_copy_succeeds(self):
+        src = self.root / "src"
+        dst = self.root / "dst"
+        src.mkdir()
+        (src / "A.ARW").write_bytes(b"a" * 64)
+        slow = self.write_exec(
+            self.stub_bin / "slow-rsync",
+            "#!/usr/bin/env python3\nimport sys, time, shutil, os\ntime.sleep(0.6)\n"
+            "shutil.copy2(sys.argv[-2].rstrip('/') + '/A.ARW', sys.argv[-1].rstrip('/') + '/A.ARW')\n",
+        )
+        cfg = self.make_config(rsync_bin=str(slow))
+        tp = ps.TransferProgress()
+        tp.begin_folder(dst, {"A.ARW": 64})
+        tp.cur_files, tp.cur_bytes = 0, 5
+        ticks = []
+
+        def on_tick():
+            tp.tick()
+            ticks.append((tp.cur_files, tp.cur_bytes))
+
+        with mock.patch.object(ps, "STATUS_UPDATE_INTERVAL_S", 0.1), \
+                mock.patch.object(ps.os, "listdir", side_effect=OSError(errno.EIO, "SMB gone")):
+            rc, err = ps.copy_folder_rsync(
+                cfg, src, dst, ["A.ARW"], ps.ActiveChildTracker(), on_tick=on_tick
+            )
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(ticks)
+        self.assertEqual(set(ticks), {(0, 5)})
+        tp.end_folder(ok=True)
+        results = {}
+        tp.export(results)
+        self.assertEqual((results["transferred_files"], results["transferred_bytes"]), (1, 64))
 
 
 if __name__ == "__main__":

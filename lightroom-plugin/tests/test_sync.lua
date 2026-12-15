@@ -589,8 +589,8 @@ do
     local info = assert(loadfile('lightroom-plugin/AICull.lrplugin/Info.lua'))()
     eq('Info.lua has no LrInitPlugin startup hook', info.LrInitPlugin, nil)
     eq('Info.lua has no LrForceInitPlugin flag', info.LrForceInitPlugin, nil)
-    eq('Info.lua version bumped to 2.4.5',
-        string.format('%d.%d.%d', info.VERSION.major, info.VERSION.minor, info.VERSION.revision), '2.4.5')
+    eq('Info.lua version bumped to 2.5.0',
+        string.format('%d.%d.%d', info.VERSION.major, info.VERSION.minor, info.VERSION.revision), '2.5.0')
     eq('Startup.lua is removed', exists('lightroom-plugin/AICull.lrplugin/Startup.lua'), false)
 end
 

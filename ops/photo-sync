@@ -1219,6 +1219,97 @@ class ActiveChildTracker:
                 pass
 
 
+class TransferProgress:
+    """Measured rsync copy progress, from the destination folder listing.
+
+    rsync writes each file to a hidden temp name and renames it into place when
+    done, so a planned filename present in the listing is complete. Partial
+    bytes come from temp-named entries (".<name>.XXXXXX"); if the naming
+    differs they are simply not counted. Measurement errors never propagate.
+    """
+
+    def __init__(self) -> None:
+        self.base_files = 0
+        self.base_bytes = 0
+        self.base_seconds = 0.0
+        self.cur_files = 0
+        self.cur_bytes = 0
+        self.cur_seconds = 0.0
+        self._t0: Optional[float] = None
+        self._dest_dir: Optional[Path] = None
+        self._sizes: Dict[str, int] = {}
+
+    def begin_folder(self, dest_dir: Path, sizes: Dict[str, int]) -> None:
+        self._dest_dir = dest_dir
+        self._sizes = dict(sizes)
+        self.cur_files = 0
+        self.cur_bytes = 0
+        self.cur_seconds = 0.0
+        self._t0 = time.monotonic()
+
+    def tick(self) -> None:
+        if self._t0 is not None:
+            self.cur_seconds = time.monotonic() - self._t0
+        if self._dest_dir is None:
+            return
+        try:
+            self.cur_files, self.cur_bytes = measure_transfer_progress(self._dest_dir, self._sizes)
+        except Exception:
+            pass  # keep the last values; the SMB share may hiccup
+
+    def end_folder(self, ok: bool) -> None:
+        """Bank the folder. On success every planned file counts as transferred."""
+        if self._t0 is not None:
+            self.cur_seconds = time.monotonic() - self._t0
+        if ok:
+            self.cur_files = len(self._sizes)
+            self.cur_bytes = sum(self._sizes.values())
+        self.base_files += self.cur_files
+        self.base_bytes += self.cur_bytes
+        self.base_seconds += self.cur_seconds
+        self._t0 = None
+        self._dest_dir = None
+
+    def export(self, results: Dict[str, Any]) -> None:
+        active = self._dest_dir is not None
+        results["transferred_files"] = self.base_files + (self.cur_files if active else 0)
+        results["transferred_bytes"] = self.base_bytes + (self.cur_bytes if active else 0)
+        results["transfer_seconds"] = round(self.base_seconds + (self.cur_seconds if active else 0.0), 1)
+
+    def export_folder(self, rec: Dict[str, Any]) -> None:
+        rec["transferred_files"] = self.cur_files
+        rec["transferred_bytes"] = self.cur_bytes
+        rec["transfer_seconds"] = round(self.cur_seconds, 1)
+
+
+def measure_transfer_progress(dest_dir: Path, sizes: Dict[str, int]) -> Tuple[int, int]:
+    """Return (completed files, bytes) for planned names in dest_dir, with one listdir.
+
+    Bytes are the planned sizes of completed files plus the current size of any
+    rsync temp file for a not-yet-complete planned name. Raises OSError on listing failure.
+    """
+    names = os.listdir(str(dest_dir))
+    present = set(names)
+    files = 0
+    total = 0
+    for name, size in sizes.items():
+        if name in present:
+            files += 1
+            total += size
+    for entry in names:
+        if not entry.startswith(".") or entry in sizes:
+            continue
+        stem = entry[1:]
+        orig = stem if stem in sizes else stem.rpartition(".")[0]
+        if orig not in sizes or orig in present:
+            continue
+        try:
+            total += min(int(os.stat(os.path.join(str(dest_dir), entry)).st_size), sizes[orig])
+        except OSError:
+            pass
+    return files, total
+
+
 def copy_folder_rsync(
     cfg: Config,
     src_dir: Path,
@@ -1581,6 +1672,9 @@ def handle_run(cfg: Config, args: argparse.Namespace, probe: SystemProbe) -> int
         results: Dict[str, Any] = {
             "copied_files": 0,
             "copied_bytes": 0,
+            "transferred_files": 0,
+            "transferred_bytes": 0,
+            "transfer_seconds": 0.0,
             "adopted_files": 0,
             "adopted_bytes": 0,
             "skipped_files": plan_dict["skip_files"],
@@ -1622,6 +1716,7 @@ def handle_run(cfg: Config, args: argparse.Namespace, probe: SystemProbe) -> int
             }
             write_json_atomic(cfg.last_run_path, live)
 
+        transfer = TransferProgress()
         write_live_status("running", phase="starting")
 
         fatal_error = False
@@ -1639,6 +1734,9 @@ def handle_run(cfg: Config, args: argparse.Namespace, probe: SystemProbe) -> int
                 "rel_folder": fp.rel_folder,
                 "copied_files": 0,
                 "copied_bytes": 0,
+                "transferred_files": 0,
+                "transferred_bytes": 0,
+                "transfer_seconds": 0.0,
                 "adopted_files": 0,
                 "adopted_bytes": 0,
                 "skipped_files": len(skips),
@@ -1739,16 +1837,28 @@ def handle_run(cfg: Config, args: argparse.Namespace, probe: SystemProbe) -> int
             write_live_status("running", current_folder=fp.rel_folder, current_source=fp.source, phase="copying")
 
             def on_copy_tick() -> None:
+                transfer.tick()
+                transfer.export(results)
+                transfer.export_folder(folder_rec)
                 write_live_status("running", current_folder=fp.rel_folder, current_source=fp.source, phase="copying")
 
-            rc, err_msg = copy_folder_rsync(
-                cfg,
-                src_dir=fp.src_dir,
-                dest_dir=fp.dest_dir,
-                filenames=[it.file.name for it in copies],
-                tracker=tracker,
-                on_tick=on_copy_tick,
-            )
+            transfer.begin_folder(fp.dest_dir, {it.file.name: it.file.size for it in copies})
+            rc = -1
+            try:
+                rc, err_msg = copy_folder_rsync(
+                    cfg,
+                    src_dir=fp.src_dir,
+                    dest_dir=fp.dest_dir,
+                    filenames=[it.file.name for it in copies],
+                    tracker=tracker,
+                    on_tick=on_copy_tick,
+                )
+            finally:
+                if rc != 0:
+                    transfer.tick()
+                transfer.end_folder(ok=(rc == 0 and not tracker.interrupted))
+                transfer.export(results)
+                transfer.export_folder(folder_rec)
             if rc != 0 or tracker.interrupted:
                 fatal_error = True
                 results["folders_failed"] += 1

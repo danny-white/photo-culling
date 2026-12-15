@@ -1,4 +1,4 @@
-# AI Cull Sync 2.4.5 for Lightroom Classic
+# AI Cull Sync 2.5.0 for Lightroom Classic
 
 Syncs AI captions and keywords, phone culls, and named people from Culling Bay on demand via
 **Library → Plug-in Extras → Sync with Culling Bay…** (no startup hook, no background polling,
@@ -133,11 +133,50 @@ Lightroom runs Lua 5.1, and so do the tests:
 ```bash
 lua5.1 lightroom-plugin/tests/test_cullcore.lua   # the rules
 lua5.1 lightroom-plugin/tests/test_sync.lua       # the manual menu sync and NAS/mount checks, on a fake SDK
+lua5.1 lightroom-plugin/tests/test_remote.lua     # the remote URL trigger, its events and JSON
 ```
 
 [`TESTING.md`](TESTING.md) has the 2.4 scratch-catalog checklist for Lightroom and Passport
 on the Mac. `review/tests/test_round_trip.py` exercises the server-to-plug-in round trip on
 the fake SDK.
+
+## Remote sync from the Photo Workflow dashboard (2.5.0)
+
+Version 2.5.0 registers a `lightroom://` URL handler so the Photo Workflow dashboard can start a
+sync. Pressing the dashboard button makes a local Mac agent run `open <url>`:
+
+```
+lightroom://com.dannywhite.photocull.aicull/sync?job_id=<id>&token=<token>&port=<port>&catalog=<url-encoded absolute catalog path>
+```
+
+It is an explicit user invocation, so the DAN-224 rules still hold: no startup hook, no polling,
+no automatic sync, no mounting of shares, and no direct catalog database writes. Only the action
+`sync` is accepted; anything else is logged and, if a token was sent, reported as `failed`.
+
+- **No token:** the same flow as Library > Plug-in Extras > Sync with Culling Bay… (with dialogs).
+- **With a token:** the same `check` and `apply` code, so matching, CullCore rules, receipts, the
+  waiting file, `applied/` archiving and the catalog write-back are identical. The only differences:
+  no dialogs at all (the remote request is the confirmation), and events are POSTed as JSON to
+  `http://127.0.0.1:<port>/internal/plugin-event` (port 1024 to 65535, default 18793) with the headers
+  `Content-Type: application/json` and `X-Plugin-Token: <token>`. The token is never logged. The
+  Lightroom progress bar still shows.
+
+Events, each with `job_id` and `event`, in order:
+
+| Event | When | Fields |
+|---|---|---|
+| `busy` | a sync check is already running (terminal) | `error` |
+| `failed` | `catalog` given and a different catalog is open (nothing is read); the inbox is unreachable; a Lua error; or Cancel in the progress bar | `error`, and `catalog_path`, or `processed` and `total` on cancel |
+| `accepted` | the busy and catalog checks passed | `catalog_path` |
+| `nothing` | nothing is waiting (terminal) | `catalog_path`, `message`, `missing_repairs`, `skipped_inbox_files` |
+| `ack` | where the menu flow would ask Apply? | `catalog_path`, `total`, `phone_culls`, `ai_photos`, `people_photos`, `caption_repairs`, `skipped_inbox_files` |
+| `progress` | after each write batch (and after the People read pass) | `processed`, `total`, `ai_applied`, `phone_applied`, `people_photos_changed` |
+| `completed` | instead of the final dialog | `catalog_path`, `total`, `processed`, `ai_rows`, `ai_applied`, `phone_rows`, `phone_applied`, `flags_set`, `flags_kept`, `stars_kept`, `captions_left`, `captions_repaired`, `captions_repair_left`, `people_rows`, `people_photos_changed`, `people_added`, `people_removed`, `unmatched_phone_rows`, `waiting_ai_rows`, `receipt`, `catalog_rows_sent`, `summary`, `notes` |
+
+Install or update on the Mac: quit Lightroom (or use File > Plug-in Manager > Reload Plug-in),
+then copy `AICull.lrplugin` over `~/Pictures/Lightroom/plugins/AICull.lrplugin`. Lightroom
+registers the URL handler when it loads the plug-in, so Lightroom must be running with the plug-in
+enabled for the URL to do anything.
 
 ## AI Semantic Search
 

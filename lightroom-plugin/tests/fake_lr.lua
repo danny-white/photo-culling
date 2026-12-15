@@ -197,11 +197,15 @@ function catalog:createSmartCollection(name, desc, parent, canReturnPrior)
     self.collections[name] = self.collections[name] or desc
     return self.collections[name]
 end
+catalog.path = '/Users/test/Lightroom/Test.lrcat'
+function catalog:getPath() return self.path end
 F.catalog = catalog
 
 -- the rest of the SDK ----------------------------------------------------------------------
 F.dialog = { answers = {}, messages = {}, confirms = {}, details = {} }
 F.drive = { mounted = true, reachable = false, mountStatus = 1, mounts = '' }
+F.http = { posts = {}, status = 200, fail = false }   -- LrHttp.post calls: { url, body, headers, method, timeout }
+F.logs = {}                                           -- every LrLogger line
 F.commands, F.sleeps, F.prefs, F.prefWrites, F.existsCalls = {}, {}, {}, {}, {}
 local prefs = setmetatable({}, {
     __index = F.prefs,
@@ -261,10 +265,23 @@ local modules = {
             end
         end,
     },
+    LrHttp = { post = function(url, body, headers, method, timeout)
+        assert(not inWrite, 'http inside write access')
+        F.http.posts[#F.http.posts + 1] = { url = url, body = body, headers = headers, method = method, timeout = timeout }
+        if F.http.fail then error('connection refused') end
+        return '', { status = F.http.status }
+    end },
+    LrLogger = function()
+        local log = { enable = function() end }
+        for _, level in ipairs({ 'trace', 'debug', 'info', 'warn', 'error' }) do
+            log[level] = function(_, msg) F.logs[#F.logs + 1] = level .. ': ' .. tostring(msg) end
+        end
+        return log
+    end,
     LrFunctionContext = { postAsyncTaskWithContext = function(_, fn) fn({}) end },
     LrProgressScope = setmetatable({}, { __call = function()
         return { setCancelable = function() end, setCaption = function() end,
-                 setPortionComplete = function() end, isCanceled = function() return false end,
+                 setPortionComplete = function() end, isCanceled = function() return F.progressCanceled or false end,
                  done = function() end }
     end }),
     LrFileUtils = {

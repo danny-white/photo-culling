@@ -257,3 +257,16 @@ The kit is staged on the inbox share at `/Volumes/Passport/AICullInbox/plugin-v2
 Note the photo and what you saw (a screenshot of any error dialog helps). To roll back, put
 `AICull-v1.lrplugin`'s contents back in the plugin folder and Reload. The hidden fields v2 added
 stay in the catalog, unused.
+
+# 2.5.0 remote sync check (scratch catalog)
+
+Use the same scratch catalog and a fresh `run1` inbox as above, with 2.5.0 installed and the
+plug-in enabled. In Terminal, with a local listener or the dashboard agent standing in for the
+agent on port 18793 (for example `nc -l 18793`), run:
+
+1. `open 'lightroom://com.dannywhite.photocull.aicull/sync?job_id=t1&token=test&port=18793&catalog=<url-encoded path of the scratch .lrcat>'`.
+   Expect no Lightroom dialog, the progress bar, and events `accepted`, `ack`, `progress`,
+   `completed` with the same results as the menu run (flags, captions, receipt in `applied/`).
+2. Run it again: expect `accepted` then `nothing`.
+3. Repeat with a different `catalog=` value: expect only `failed`, and nothing read or changed.
+4. Open the URL without `token`: it behaves like the menu item, with the Apply dialog.

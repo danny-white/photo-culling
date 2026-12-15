@@ -1,9 +1,11 @@
 --[[
-  AI Cull Sync 2.4.5 checks the Passport inbox on demand from the Library menu.
+  AI Cull Sync 2.5.0 checks the Passport inbox on demand from the Library menu.
   One offer covers phone culls, AI captions and keywords, and People keywords.
   CullCore protects hand-set metadata. A complete sync writes a receipt when needed
   and a whole-catalog read-back. AI rows for absent photos stay in pending-waiting.tsv.
   Mounting Passport is handled outside Lightroom; this plug-in never runs at startup or mounts shares.
+  The lightroom:// URL handler runs this same check/apply on explicit request, with no dialogs
+  (opts.remote) and reports events to the Mac agent instead.
 ]]
 
 local LrApplication     = import 'LrApplication'
@@ -16,6 +18,7 @@ local LrPathUtils       = import 'LrPathUtils'
 local LrUUID            = import 'LrUUID'
 
 local Core = require 'CullCore'
+local RemoteReport = require 'RemoteReport'
 
 local M = {}
 M.INBOX               = '/Volumes/Passport/AICullInbox'
@@ -343,6 +346,8 @@ local function apply(context, work)
                 end
             end
         end
+        work.emit('progress', { processed = 0, total = total, ai_applied = 0, phone_applied = 0,
+                                people_photos_changed = 0 })
     end
 
     -- Apply in batches. Create each keyword once: calling createKeyword
@@ -525,6 +530,8 @@ local function apply(context, work)
         progress:setPortionComplete(batchEnd, total)
         progress:setCaption(string.format('%d / %d photos (%d AI, %d phone, %d people)',
             batchEnd, total, counts.ai, counts.dec, counts.peoplePhotos))
+        work.emit('progress', { processed = batchEnd, total = total, ai_applied = counts.ai,
+                                phone_applied = counts.dec, people_photos_changed = counts.peoplePhotos })
         LrTasks.yield()  -- only safe between batches, outside write access
         i = batchEnd + 1
     end
@@ -546,6 +553,12 @@ local function apply(context, work)
     end
     if collectionNote then summary = summary .. '\n\n' .. collectionNote end
 
+    if progress:isCanceled() and work.remote then
+        work.emit('failed', { error = string.format('Canceled in Lightroom after %d of %d photos. '
+            .. 'Already-applied changes were kept; run it again to finish.', i - 1, total),
+            processed = i - 1, total = total })
+        return
+    end
     if progress:isCanceled() then
         LrDialogs.message('AI Cull Sync canceled',
             summary .. '\n\nStopped after ' .. (i - 1) .. ' photo(s). Already-applied changes were '
@@ -573,9 +586,11 @@ local function apply(context, work)
     end
     local notes = {}
     local receiptOK = true
+    local receiptLeaf
     if work.decisions.path or #receipt > 0 then
         local ok, info = writeReceipt(M.INBOX, stamp, receipt)
         receiptOK = ok
+        if ok then receiptLeaf = LrPathUtils.leafName(info) end
         notes[#notes + 1] = ok and ('Receipt: applied/' .. LrPathUtils.leafName(info))
             or ('Could not write the receipt: ' .. tostring(info))
     end
@@ -608,6 +623,22 @@ local function apply(context, work)
     local cok, cinfo = writeCatalog(catalog, work.photos, M.INBOX, stamp)
     notes[#notes + 1] = cok and string.format('Flags and ratings of %d photo(s) sent back to Culling Bay.', cinfo)
         or ('Could not write the catalog file for Culling Bay: ' .. tostring(cinfo))
+    if work.remote then
+        work.emit('completed', {
+            catalog_path = work.catalogPath, total = total, processed = i - 1,
+            ai_rows = work.aiRows, ai_applied = counts.ai,
+            phone_rows = decRows, phone_applied = counts.dec,
+            flags_set = counts.flags, flags_kept = counts.flagKept, stars_kept = counts.starsKept,
+            captions_left = counts.captionLeft, captions_repaired = counts.captionRepaired,
+            captions_repair_left = counts.captionRepairLeft,
+            people_rows = peopleRows, people_photos_changed = counts.peoplePhotos,
+            people_added = counts.peopleAdded, people_removed = counts.peopleRemoved,
+            unmatched_phone_rows = missing, waiting_ai_rows = #work.waitingLines,
+            receipt = receiptLeaf, catalog_rows_sent = cok and cinfo or nil,
+            summary = summary, notes = notes,
+        })
+        return
+    end
     LrDialogs.message('AI Cull Sync complete', summary .. '\n\n' .. table.concat(notes, '\n'))
 end
 
@@ -630,12 +661,30 @@ local function offerText(phone, ai, people, repairs)
     return 'Culling Bay has ' .. text .. ' waiting. Apply now?'
 end
 
-local function check(context, interactive)
+local function noEmit() end
+
+local function check(context, opts)
+    local interactive = not opts or opts.interactive ~= false
+    local remote = opts and opts.remote
+    local emit = noEmit
+    local catalogPath
+    if remote then
+        emit = function(event, payload) RemoteReport.send(remote, event, payload) end
+        catalogPath = LrApplication.activeCatalog():getPath()
+        if remote.catalog and remote.catalog ~= catalogPath then
+            emit('failed', { error = 'Lightroom has a different catalog open than the one requested.',
+                catalog_path = catalogPath })
+            return
+        end
+        emit('accepted', { catalog_path = catalogPath })
+    end
+
     local ok, reachable, reason = LrTasks.pcall(reachInbox)
     if not ok or not reachable then
+        local msg = (ok and reason)
+            or ("Could not check the Culling Bay inbox: " .. tostring(reachable))
+        emit('failed', { error = msg })
         if interactive then
-            local msg = (ok and reason)
-                or ("Could not check the Culling Bay inbox: " .. tostring(reachable))
             LrDialogs.message('AI Cull Sync', msg)
         end
         return
@@ -649,11 +698,13 @@ local function check(context, interactive)
     local repair = readInbox(Core.REPAIR_FILE, Core.parseRepairLine, Core.isRepairHeader, skipped, true)
     local warning = #skipped > 0 and ('Skipped inbox files: ' .. table.concat(skipped, ', ') .. '.')
     local function nothingWaiting(missingRepairs)
+        local message = 'Nothing is waiting from Culling Bay.'
+        if missingRepairs and missingRepairs > 0 then
+            message = message .. string.format('\n\n%d caption(s) from the 29 Nov sync have no AI sentence.', missingRepairs)
+        end
+        emit('nothing', { catalog_path = catalogPath, message = message, missing_repairs = missingRepairs or 0,
+            skipped_inbox_files = skipped })
         if interactive then
-            local message = 'Nothing is waiting from Culling Bay.'
-            if missingRepairs and missingRepairs > 0 then
-                message = message .. string.format('\n\n%d caption(s) from the 29 Nov sync have no AI sentence.', missingRepairs)
-            end
             LrDialogs.message('AI Cull Sync', warning and (message .. '\n\n' .. warning) or message)
         end
     end
@@ -727,7 +778,10 @@ local function check(context, interactive)
         nothingWaiting(missingRepairs)
         return
     end
-    if LrDialogs.confirm(offerText(decCount, aiCount, peopleCount, repairCount), warning or '', 'Apply', 'Not now') ~= 'ok' then
+    if remote then
+        emit('ack', { catalog_path = catalogPath, total = #targets, phone_culls = decCount, ai_photos = aiCount,
+            people_photos = peopleCount, caption_repairs = repairCount, skipped_inbox_files = skipped })
+    elseif LrDialogs.confirm(offerText(decCount, aiCount, peopleCount, repairCount), warning or '', 'Apply', 'Not now') ~= 'ok' then
         return
     end
 
@@ -737,21 +791,31 @@ local function check(context, interactive)
     end
     apply(context, { catalog = catalog, photos = photos, targets = targets, aiRows = aiRows,
         pending = pending, waiting = waiting, waitingLines = waitingLines, decisions = decisions, people = people,
-        repair = repair, repairCount = repairCount, missingRepairs = missingRepairs })
+        repair = repair, repairCount = repairCount, missingRepairs = missingRepairs,
+        remote = remote, emit = emit, catalogPath = catalogPath })
 end
 
 local checking = false
 function M.checkAndOffer(context, opts)
     local interactive = not opts or opts.interactive ~= false
+    local remote = opts and opts.remote
     if checking then
-        if interactive then LrDialogs.message('AI Cull Sync', 'A sync check is already running.') end
+        if remote then
+            RemoteReport.send(remote, 'busy', { error = 'A sync check is already running.' })
+        elseif interactive then
+            LrDialogs.message('AI Cull Sync', 'A sync check is already running.')
+        end
         return
     end
     checking = true
-    local ok, err = LrTasks.pcall(check, context, interactive)
+    local ok, err = LrTasks.pcall(check, context, opts)
     checking = false
     if not ok then
-        LrDialogs.message('AI Cull Sync error', tostring(err), 'critical')
+        if remote then
+            RemoteReport.send(remote, 'failed', { error = tostring(err) })
+        else
+            LrDialogs.message('AI Cull Sync error', tostring(err), 'critical')
+        end
     end
 end
 
