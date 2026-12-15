@@ -1,9 +1,0 @@
-[Unit]
-Description=Refresh the Culling Bay Frame Auto album hourly
-
-[Timer]
-OnCalendar=hourly
-Persistent=true
-
-[Install]
-WantedBy=timers.target

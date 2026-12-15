@@ -9,10 +9,6 @@ from PIL import Image, ImageFilter
 from scipy.ndimage import uniform_filter
 
 
-# Bump when the rendered Auto look changes. The frame cache keys on this version.
-AUTO_LOOK_VERSION = 3
-
-
 @dataclass(frozen=True)
 class AutoSettings:
     exposure_floor: float = 0.353

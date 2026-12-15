@@ -282,29 +282,3 @@ for github.com on this PC. It is recorded, not retried, until the next night.
 `DEST_MOUNT`, `DEST_SOURCE`, `KEEP`, `CHECK_MOUNT` (0 only in tests), `PUSH` (0 turns the push off),
 `REMOTE`, `BRANCH`, `STATUS`, `LOG`, `UNIT_DIR`, `MOUNTS_FILE`, `MOUNT_WAIT`. The tests
 (`review/tests/test_backup.py`) run the script against temp directories and a temp bare repo.
-
-## Frame Auto
-
-The AI Cull Sync plug-in writes the Lightroom smart collection's originals to
-`/mnt/Passport_AICullInbox/frame-auto.tsv`. The PC uses the last 730 days of capture
-times to render the list with Culling Bay Auto and mirrors it to `Galleries/frame-auto`.
-
-From the repository root:
-
-```bash
-./venv/bin/python -m ops.frame_auto --dry-run --limit 5
-./venv/bin/python -m ops.frame_auto
-```
-
-Use `--input /path/to/frame-auto.tsv` for a different list and `--db /path/to/trial.db`
-for a different read-only face database. A dry run checks input paths and the local cache.
-A live `--limit N` processes the first N in-window rows and leaves existing files in place
-unless they are updated by those rows. Only a full run removes photos that left the album.
-A missing or malformed input file stops the run before NAS access. An empty list with a
-valid header clears the gallery on a full run.
-
-Renders and their manifest live in `~/.local/share/photo-culling/frame-auto/`. The
-manifest tracks the exported filename, source size and mtime, and the Auto look version.
-JPEGs in the local cache are stored by their content hash. If an upload fails, the next
-run can retry using the cached JPEG. A per-cache lock prevents overlapping live runs.
-The `frame-auto.service` and `frame-auto.timer` user units schedule hourly refreshes.

@@ -61,7 +61,6 @@ function F.photo(path, t)
     t = t or {}
     local photo = setmetatable({
         path = path, virtual = t.virtual or false,
-        dateTimeOriginal = t.dateTimeOriginal, dateTime = t.dateTime,
         caption = t.caption or '', pickStatus = t.pickStatus or 0, rating = t.rating,
         label = '', keywords = {}, kwObjs = {}, props = {},
     }, Photo)
@@ -77,7 +76,6 @@ function Photo:getRawMetadata(k)
     if k == 'pickStatus' then return self.pickStatus end
     if k == 'rating' then return self.rating end
     if k == 'isVirtualCopy' then return self.virtual end
-    if k == 'dateTimeOriginal' or k == 'dateTime' then return self[k] end
     if k == 'keywords' then       -- an array of LrKeyword, only those on the photo itself
         F.keywordReads = F.keywordReads + 1
         local list = {}
@@ -134,29 +132,8 @@ function Folder:getName() return self.name end
 function Folder:getChildren() return self.children end
 function Folder:getPhotos(includeChildren) assert(includeChildren == false, 'fake: only direct photos'); return self.photos end
 
--- collections ------------------------------------------------------------------------------
-local Collection = {}
-Collection.__index = Collection
-function F.collection(name, smart, photos)
-    return setmetatable({ name = name, smart = smart, photos = photos }, Collection)
-end
-function Collection:getName() return self.name end
-function Collection:isSmartCollection() return self.smart end
-function Collection:getPhotos()
-    return type(self.photos) == 'function' and self.photos() or self.photos
-end
-
-local CollectionSet = {}
-CollectionSet.__index = CollectionSet
-function F.collectionSet(collections, sets)
-    return setmetatable({ childCollections = collections, childSets = sets }, CollectionSet)
-end
-function CollectionSet:getChildCollections() return self.childCollections or {} end
-function CollectionSet:getChildCollectionSets() return self.childSets or {} end
-
 -- catalog ----------------------------------------------------------------------------------
-local catalog = setmetatable({ photos = {}, keywords = {}, collections = {} }, CollectionSet)
-function catalog:getPublishServices() error('Frame Auto should only search regular collections') end
+local catalog = { photos = {}, keywords = {}, collections = {} }
 function catalog:getAllPhotos() return self.photos end
 function catalog:getFolders()
     if self.folders then return self.folders end
@@ -257,11 +234,7 @@ local modules = {
     LrApplication = { activeCatalog = function() return catalog end },
     LrDate = {
         currentTime = function() return 0 end,
-        timeToUserFormat = function(time, format, isGMT)
-            if format == '%Y-%m-%dT%H:%M:%S' then
-                assert(not isGMT, 'fake: use local capture time')
-                return os.date('!' .. format, time + 978307200)
-            end
+        timeToUserFormat = function()
             F.stampN = (F.stampN or 0) + 1
             return string.format('20261010-12%02d%02d', math.floor(F.stampN / 60), F.stampN % 60)
         end,

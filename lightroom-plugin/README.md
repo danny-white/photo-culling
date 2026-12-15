@@ -1,4 +1,4 @@
-# AI Cull Sync 2.4.4 for Lightroom Classic
+# AI Cull Sync 2.4.5 for Lightroom Classic
 
 Syncs AI captions and keywords, phone culls, and named people from Culling Bay on demand via
 **Library → Plug-in Extras → Sync with Culling Bay…** (no startup hook, no background polling,
@@ -43,7 +43,7 @@ read-write inbox mount. Culling Bay writes `cull-decisions.tsv` and `people.tsv`
   When run by hand, it reports an unavailable inbox, an unreachable NAS, an empty queue, or
   skipped files.
 - The question counts the waiting phone culls, photos with AI data, and photos with People
-  changes. **Apply** syncs them together. **Not now** leaves the catalog and waiting inputs alone. Frame Auto still runs.
+  changes. **Apply** syncs them together. **Not now** leaves the catalog and inbox files alone.
 - After a complete sync, the plug-in writes the whole catalog's flags and ratings to
   `applied/<time>-catalog.tsv`. The receipt, when needed, records phone outcomes and any
   captions left as yours. When People keywords change, the receipt includes a People summary.
@@ -56,26 +56,6 @@ read-write inbox mount. Culling Bay writes `cull-decisions.tsv` and `people.tsv`
   still appear as `missing` in the receipt.
 - Files with the wrong header or malformed AI rows are skipped. Their names appear in the
   question or in the menu's status message.
-
-## Frame Auto
-
-Create a smart collection named exactly **Frame Auto**, in the Collections panel. For the frame's
-unedited picks, use **Collection starts with Picked**, **Capture Date in the last 2 years**, and
-**Has Adjustments is false**. The collection can live inside a collection set. The plug-in searches
-catalog collections only.
-
-Every reachable **Sync with Culling Bay…** exports the collection's current membership, including
-when you choose **Not now** or nothing is waiting. The export reads the catalog without changing it.
-The status reports a missing collection and leaves any prior list in place.
-
-`frame-auto.tsv` goes next to `pending.tsv`. Its first line is `#frame-auto v1`. Each following line
-has a path relative to `/Volumes/Passport/`, one tab, and local capture time as
-`YYYY-MM-DDTHH:MM:SS`. The file is UTF-8, sorted by relative path, and replaced only when the bytes
-change. An empty collection writes just the header. Virtual copies, photos outside Passport and
-photos without a capture or fallback date are skipped and counted.
-
-The PC renderer reads this list for the picture frame. See the [manual Mac check](TESTING.md#frame-auto-244)
-before pointing the frame at the resulting album.
 
 ## People keywords
 
