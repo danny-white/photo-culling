@@ -296,8 +296,11 @@ final class AppServices {
                 var root = dir
                 try? root.setResourceValues(values)
             })
-        let ledgerStore = HighlightsPhotosLedgerStore(
-            url: dir.appendingPathComponent("photos-sync.json"))
+        let ledgerStore = HighlightsPhotosLedgerStore(url: highlightsPhotosLedgerURL())
+        ledgerStore.migrateLegacyLedgerIfNeeded(
+            preferredLegacyURL: dir.appendingPathComponent("photos-sync.json"),
+            searchRoot: URL.applicationSupportDirectory.appending(
+                path: "Highlights", directoryHint: .isDirectory))
         let photosSync = HighlightsPhotosSyncModel(
             client: client,
             ledgerStore: ledgerStore,
@@ -330,6 +333,12 @@ final class AppServices {
     private static func highlightsStoreDirectory(for url: URL) -> URL {
         URL.applicationSupportDirectory.appending(
             path: "Highlights/\(serverFolderName(for: url))", directoryHint: .isDirectory)
+    }
+
+    /// Per-device ledger for Apple Photos album sync (`Dan Pics`), shared across `photo-gallery`
+    /// server URLs so moving the backend between hosts never duplicates photos.
+    private static func highlightsPhotosLedgerURL() -> URL {
+        URL.applicationSupportDirectory.appending(path: "Highlights/photos-sync.json")
     }
 
     private static func serverFolderName(for url: URL) -> String {

@@ -204,10 +204,85 @@ struct HighlightsTests {
         #expect(bridge.addedPayloads["three.jpg"] == Data("img:p3:full".utf8))
 
         // 4. If user deletes a photo from the Photos album manually, next sync restores it.
-        bridge.albums["Dan Pics"]?.removeAll()
+        bridge.clearAlbum("Dan Pics")
         await syncer.syncAndWait(photos: [p1, p3], interactive: false)
         #expect(syncer.state == .completed(added: 2, removed: 0))
         #expect(bridge.albums["Dan Pics"]?.count == 2)
+    }
+
+    @Test @MainActor func photosAlbumSyncAdoptsExistingAlbumItemsWithoutDuplicating() async {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let p1 = HighlightPhoto(id: "p1", url: "/img/tv/p1", name: "20250101-DSC0001.jpg", width: 4000, height: 3000, takenAt: "2025-01-01")
+        let p2 = HighlightPhoto(id: "p2", url: "/img/tv/p2", name: "20250102-DSC0002.jpg", width: 3000, height: 4000, takenAt: "2025-01-02")
+        let p3 = HighlightPhoto(id: "p3", url: "/img/tv/p3", name: "20250103-DSC0003.jpg", width: 4000, height: 3000, takenAt: "2025-01-03")
+        let p4 = HighlightPhoto(id: "p4", url: "/img/tv/p4", name: "20250104-DSC0004.jpg", width: 4000, height: 3000, takenAt: "2025-01-04")
+
+        let server = FakeHighlightsServer(album: HighlightsAlbum(album: "tv", generatedAt: "t1", photos: [p1, p2, p3, p4]), etag: "\"v1\"")
+        let client = HighlightsClient(baseURL: URL(string: "http://100.114.241.41:8797")!, transport: server)
+        let ledgerStore = HighlightsPhotosLedgerStore(url: dir.appendingPathComponent("photos-sync.json"))
+        let bridge = FakePhotosAlbumBridge(authorized: true)
+
+        // Pre-populate "Dan Pics" as if an earlier server/install already exported p1 (exact match),
+        // p2 (rotated EXIF dimensions), and a differently-cropped p3 (mismatched dimensions).
+        bridge.seedAlbum("Dan Pics", items: [
+            LocalPhotosAlbumItem(id: "existing-1", filename: "20250101-DSC0001.JPG", pixelWidth: 4000, pixelHeight: 3000),
+            LocalPhotosAlbumItem(id: "existing-2", filename: "20250102-DSC0002.jpg", pixelWidth: 4000, pixelHeight: 3000),
+            LocalPhotosAlbumItem(id: "existing-3", filename: "20250103-DSC0003.jpg", pixelWidth: 1200, pixelHeight: 800),
+        ])
+
+        let syncer = HighlightsPhotosSyncModel(client: client, ledgerStore: ledgerStore, bridge: bridge)
+        await syncer.syncAndWait(photos: [p1, p2, p3, p4], interactive: true)
+
+        // p1 and p2 are adopted without downloading; p3 (wrong dimensions) and p4 (missing) are downloaded.
+        #expect(syncer.state == .completed(added: 2, removed: 0))
+        #expect(server.imageRequests == 2)
+        #expect(bridge.addedPayloads["20250101-DSC0001.jpg"] == nil)
+        #expect(bridge.addedPayloads["20250102-DSC0002.jpg"] == nil)
+        #expect(bridge.addedPayloads["20250103-DSC0003.jpg"] == Data("img:p3:full".utf8))
+        #expect(bridge.addedPayloads["20250104-DSC0004.jpg"] == Data("img:p4:full".utf8))
+
+        let persisted = ledgerStore.read()
+        #expect(persisted.syncedAssets["p1"] == "existing-1")
+        #expect(persisted.syncedAssets["p2"] == "existing-2")
+        #expect(persisted.syncedAssets.count == 4)
+
+        // Subsequent sync is a complete no-op.
+        await syncer.syncAndWait(photos: [p1, p2, p3, p4], interactive: true)
+        #expect(syncer.state == .completed(added: 0, removed: 0))
+        #expect(server.imageRequests == 2)
+    }
+
+    @Test func ledgerStoreMigratesLegacyPerServerLedger() throws {
+        let root = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let oldServerDir = root.appendingPathComponent("old-pc-hash", isDirectory: true)
+        let newServerDir = root.appendingPathComponent("new-minipc-hash", isDirectory: true)
+        try FileManager.default.createDirectory(at: oldServerDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: newServerDir, withIntermediateDirectories: true)
+
+        let legacyLedger = HighlightsPhotosLedger(
+            albumName: "Dan Pics",
+            albumLocalIdentifier: "album-123",
+            syncedAssets: ["p1": "asset-1", "p2": "asset-2"],
+            lastSyncedAt: Date(timeIntervalSince1970: 1_700_000_000))
+        let legacyStore = HighlightsPhotosLedgerStore(url: oldServerDir.appendingPathComponent("photos-sync.json"))
+        try legacyStore.write(legacyLedger)
+
+        let globalStore = HighlightsPhotosLedgerStore(url: root.appendingPathComponent("photos-sync.json"))
+        let migrated = globalStore.migrateLegacyLedgerIfNeeded(
+            preferredLegacyURL: newServerDir.appendingPathComponent("photos-sync.json"),
+            searchRoot: root)
+        #expect(migrated)
+        #expect(globalStore.read() == legacyLedger)
+
+        // Calling again when the global ledger already exists is a no-op.
+        let migratedAgain = globalStore.migrateLegacyLedgerIfNeeded(
+            preferredLegacyURL: newServerDir.appendingPathComponent("photos-sync.json"),
+            searchRoot: root)
+        #expect(!migratedAgain)
     }
 
     @Test @MainActor func nonInteractiveAutoSyncDoesNotPromptWithoutPermission() async {
@@ -345,11 +420,22 @@ private final class FakePhotosAlbumBridge: PhotosAlbumBridge {
     var authorized: Bool
     var promptCount = 0
     var albums: [String: Set<String>] = [:]
+    var albumItems: [String: [LocalPhotosAlbumItem]] = [:]
     var addedPayloads: [String: Data] = [:]
     private var nextAssetNum = 1
 
     init(authorized: Bool) {
         self.authorized = authorized
+    }
+
+    func seedAlbum(_ name: String, items: [LocalPhotosAlbumItem]) {
+        albums[name] = Set(items.map(\.id))
+        albumItems[name] = items
+    }
+
+    func clearAlbum(_ name: String) {
+        albums[name]?.removeAll()
+        albumItems[name]?.removeAll()
     }
 
     func requestReadWritePermission() async -> Bool {
@@ -363,6 +449,7 @@ private final class FakePhotosAlbumBridge: PhotosAlbumBridge {
 
     func ensureAlbum(named name: String, existingIdentifier: String?) async throws -> String {
         if albums[name] == nil { albums[name] = [] }
+        if albumItems[name] == nil { albumItems[name] = [] }
         return name
     }
 
@@ -371,17 +458,24 @@ private final class FakePhotosAlbumBridge: PhotosAlbumBridge {
         return candidates.intersection(present)
     }
 
+    func existingAlbumItems(inAlbum albumIdentifier: String) async -> [LocalPhotosAlbumItem] {
+        albumItems[albumIdentifier] ?? []
+    }
+
     func addPhoto(data: Data, filename: String, toAlbum albumIdentifier: String) async throws -> String {
         let id = "asset-\(nextAssetNum)"
         nextAssetNum += 1
         albums[albumIdentifier, default: []].insert(id)
+        albumItems[albumIdentifier, default: []].append(LocalPhotosAlbumItem(id: id, filename: filename))
         addedPayloads[filename] = data
         return id
     }
 
     func removeAssets(_ assetIdentifiers: [String], fromAlbum albumIdentifier: String) async throws {
+        let removed = Set(assetIdentifiers)
         for id in assetIdentifiers {
             albums[albumIdentifier]?.remove(id)
         }
+        albumItems[albumIdentifier]?.removeAll { removed.contains($0.id) }
     }
 }

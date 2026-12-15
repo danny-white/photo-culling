@@ -87,7 +87,7 @@ struct HighlightsPhotosSyncSheet: View {
                             syncer.resetLedger()
                         }
                     } footer: {
-                        Text("Clears Culling Bay's record of which photos were already exported so the next sync re-exports all photos.")
+                        Text("Clears Culling Bay's sync record so the next sync re-scans \"\(syncer.albumName)\" and exports any missing photos.")
                     }
                 }
             }

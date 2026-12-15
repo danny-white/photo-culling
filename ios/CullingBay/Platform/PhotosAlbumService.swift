@@ -35,6 +35,10 @@ final class PhotosAlbumService: PhotosAlbumBridge {
         }.value
     }
 
+    func existingAlbumItems(inAlbum albumIdentifier: String) async -> [LocalPhotosAlbumItem] {
+        await fetchAlbumItems(albumIdentifier: albumIdentifier)
+    }
+
     func addPhoto(data: Data, filename: String, toAlbum albumIdentifier: String) async throws -> String {
         let fm = FileManager.default
         let folder = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)

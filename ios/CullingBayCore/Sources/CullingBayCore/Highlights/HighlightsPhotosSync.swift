@@ -60,6 +60,77 @@ public final class HighlightsPhotosLedgerStore: Sendable {
             try data.write(to: url, options: .atomic)
         }
     }
+
+    /// Migrates a legacy per-server `photos-sync.json` into this global ledger path when the
+    /// global file does not exist yet (e.g. upgrading from a build that hashed the ledger by
+    /// `photo-gallery` URL). Safe to call on every launch.
+    @discardableResult
+    public func migrateLegacyLedgerIfNeeded(
+        preferredLegacyURL: URL? = nil,
+        searchRoot: URL? = nil
+    ) -> Bool {
+        lock.withLock { _ in
+            let fm = FileManager.default
+            guard !fm.fileExists(atPath: url.path) else { return false }
+
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+
+            func decodeLedger(at candidate: URL) -> HighlightsPhotosLedger? {
+                guard candidate.standardizedFileURL != url.standardizedFileURL,
+                      let data = try? Data(contentsOf: candidate),
+                      let parsed = try? decoder.decode(HighlightsPhotosLedger.self, from: data)
+                else { return nil }
+                return parsed
+            }
+
+            var chosen: HighlightsPhotosLedger?
+            if let preferredLegacyURL,
+               let parsed = decodeLedger(at: preferredLegacyURL),
+               !parsed.syncedAssets.isEmpty || parsed.albumLocalIdentifier != nil {
+                chosen = parsed
+            }
+
+            if chosen == nil, let searchRoot,
+               let entries = try? fm.contentsOfDirectory(
+                   at: searchRoot,
+                   includingPropertiesForKeys: [.isDirectoryKey, .contentModificationDateKey],
+                   options: [.skipsHiddenFiles]) {
+                var best: (ledger: HighlightsPhotosLedger, count: Int, date: Date)?
+                for entry in entries {
+                    let candidate = entry.appendingPathComponent("photos-sync.json")
+                    guard let parsed = decodeLedger(at: candidate),
+                          !parsed.syncedAssets.isEmpty || parsed.albumLocalIdentifier != nil
+                    else { continue }
+                    let modDate = (try? candidate.resourceValues(forKeys: [.contentModificationDateKey]))?
+                        .contentModificationDate ?? .distantPast
+                    let date = parsed.lastSyncedAt ?? modDate
+                    let count = parsed.syncedAssets.count
+                    if let current = best {
+                        if count > current.count || (count == current.count && date > current.date) {
+                            best = (parsed, count, date)
+                        }
+                    } else {
+                        best = (parsed, count, date)
+                    }
+                }
+                chosen = best?.ledger
+            }
+
+            guard let chosen else { return false }
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            guard let data = try? encoder.encode(chosen) else { return false }
+            do {
+                try fm.createDirectory(
+                    at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try data.write(to: url, options: .atomic)
+                return true
+            } catch {
+                return false
+            }
+        }
+    }
 }
 
 /// Platform abstraction over PhotoKit album operations so `HighlightsPhotosSyncModel` is fully
@@ -79,6 +150,10 @@ public protocol PhotosAlbumBridge: AnyObject {
 
     /// Returns the subset of `assetIdentifiers` that still exist in the given album.
     func existingAssetIdentifiers(inAlbum albumIdentifier: String, candidates: Set<String>) async -> Set<String>
+
+    /// Returns metadata for all assets currently in the given album so sync can adopt
+    /// already-present photos instead of re-importing duplicates.
+    func existingAlbumItems(inAlbum albumIdentifier: String) async -> [LocalPhotosAlbumItem]
 
     /// Creates a new `PHAsset` from JPEG `data` with `filename`, adds it to the album, and returns
     /// the new `PHAsset.localIdentifier`.
@@ -279,10 +354,45 @@ public final class HighlightsPhotosSyncModel {
         }
         if Task.isCancelled { return }
 
-        // 5. Download and import any missing photos at full resolution (oldest-to-newest so
-        //    Photos recents/album order feels natural).
-        let missing = photos.filter { ledger.syncedAssets[$0.id] == nil }
-            .sorted { ($0.takenAt ?? "") < ($1.takenAt ?? "") }
+        // 5. Adopt untracked assets that are already present in the target album (e.g. after a
+        //    server URL change, reinstall, or ledger reset) so we never import duplicate copies.
+        var missing = photos.filter { ledger.syncedAssets[$0.id] == nil }
+        if !missing.isEmpty {
+            let albumItems = await bridge.existingAlbumItems(inAlbum: albumID)
+            if Task.isCancelled { return }
+            if !albumItems.isEmpty {
+                var claimedAssetIDs = Set(ledger.syncedAssets.values)
+                var untrackedByName: [String: [LocalPhotosAlbumItem]] = [:]
+                for item in albumItems where !claimedAssetIDs.contains(item.id) {
+                    let key = Self.normalizedFilename(item.filename)
+                    guard !key.isEmpty else { continue }
+                    untrackedByName[key, default: []].append(item)
+                }
+
+                var adoptedAny = false
+                for photo in missing {
+                    let key = Self.normalizedFilename(photo.name)
+                    guard let candidates = untrackedByName[key], !candidates.isEmpty else { continue }
+                    if let match = candidates.first(where: {
+                        !claimedAssetIDs.contains($0.id) && Self.dimensionsCompatible(photo: photo, item: $0)
+                    }) {
+                        claimedAssetIDs.insert(match.id)
+                        ledger.syncedAssets[photo.id] = match.id
+                        syncedPhotoIDs.insert(photo.id)
+                        adoptedAny = true
+                    }
+                }
+                if adoptedAny {
+                    try? ledgerStore.write(ledger)
+                    missing = photos.filter { ledger.syncedAssets[$0.id] == nil }
+                }
+            }
+        }
+        if Task.isCancelled { return }
+
+        // 6. Download and import any remaining missing photos at full resolution (oldest-to-newest
+        //    so Photos recents/album order feels natural).
+        missing.sort { ($0.takenAt ?? "") < ($1.takenAt ?? "") }
         if missing.isEmpty {
             ledger.lastSyncedAt = Date()
             lastSyncedAt = ledger.lastSyncedAt
@@ -336,5 +446,18 @@ public final class HighlightsPhotosSyncModel {
         } else {
             state = .completed(added: addedCount, removed: removedCount)
         }
+    }
+
+    private static func normalizedFilename(_ raw: String) -> String {
+        let last = raw.split(separator: "/").last.map(String.init) ?? raw
+        return last.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    private static func dimensionsCompatible(photo: HighlightPhoto, item: LocalPhotosAlbumItem) -> Bool {
+        guard let w = photo.width, let h = photo.height, w > 0, h > 0,
+              item.pixelWidth > 0, item.pixelHeight > 0
+        else { return true }
+        return (w == item.pixelWidth && h == item.pixelHeight)
+            || (w == item.pixelHeight && h == item.pixelWidth)
     }
 }
