@@ -1,5 +1,5 @@
 --[[
-  AI Cull Sync 2.4.3 checks the Passport inbox on demand from the Library menu.
+  AI Cull Sync 2.4.4 checks the Passport inbox on demand from the Library menu.
   One offer covers phone culls, AI captions and keywords, and People keywords.
   CullCore protects hand-set metadata. A complete sync writes a receipt when needed
   and a whole-catalog read-back. AI rows for absent photos stay in pending-waiting.tsv.
@@ -139,6 +139,62 @@ local function publishReport(path, ...)
         LrFileUtils.delete(temp)
         error(err)
     end
+end
+
+local function findFrameCollection(parent)
+    for _, collection in ipairs(parent:getChildCollections()) do
+        if collection:getName() == 'Frame Auto' and collection:isSmartCollection() then
+            return collection
+        end
+    end
+    for _, child in ipairs(parent:getChildCollectionSets()) do
+        local collection = findFrameCollection(child)
+        if collection then return collection end
+    end
+end
+
+local function exportFrameAuto(catalog)
+    local ok, status = LrTasks.pcall(function()
+        local collection = findFrameCollection(catalog)
+        if not collection then return 'Frame Auto: smart collection not found.' end
+
+        local photos = collection:getPhotos()
+        local raw = #photos > 0 and catalog:batchGetRawMetadata(photos,
+            { 'path', 'isVirtualCopy', 'dateTimeOriginal', 'dateTime' }) or {}
+        local lines, seen = {}, {}
+        local prefix = '/Volumes/Passport/'
+        local offDrive, virtual, noDate, invalid = 0, 0, 0, 0
+        for _, photo in ipairs(photos) do
+            local r = raw[photo] or {}
+            local path = r.path or ''
+            local capture = r.dateTimeOriginal or r.dateTime
+            if r.isVirtualCopy then
+                virtual = virtual + 1
+            elseif path:sub(1, #prefix) ~= prefix then
+                offDrive = offDrive + 1
+            elseif not capture then
+                noDate = noDate + 1
+            else
+                local relpath = path:sub(#prefix + 1)
+                if relpath == '' or relpath:find('%c') then
+                    invalid = invalid + 1
+                elseif not seen[relpath] then
+                    seen[relpath] = true
+                    lines[#lines + 1] = relpath .. '\t' .. LrDate.timeToUserFormat(capture, '%Y-%m-%dT%H:%M:%S')
+                end
+            end
+        end
+        table.sort(lines)
+        table.insert(lines, 1, '#frame-auto v1')
+        local data = table.concat(lines, '\n') .. '\n'
+        local path = LrPathUtils.child(M.INBOX, 'frame-auto.tsv')
+        local unchanged = readContents(path) == data
+        if not unchanged then publishReport(path, data) end
+        return string.format('Frame Auto: %d photo(s), list %s. Skipped: %d virtual, %d outside Passport, '
+            .. '%d without a capture time, %d with an invalid path.',
+            #lines - 1, unchanged and 'unchanged' or 'written', virtual, offDrive, noDate, invalid)
+    end)
+    return ok and status or ('Frame Auto: could not export the list. ' .. tostring(status))
 end
 
 local function writeReceipt(dir, stamp, lines)
@@ -549,7 +605,7 @@ local function apply(context, work)
     if progress:isCanceled() then
         LrDialogs.message('AI Cull Sync canceled',
             summary .. '\n\nStopped after ' .. (i - 1) .. ' photo(s). Already-applied changes were '
-                .. 'kept; the input files stay in place, so re-run to finish.')
+                .. 'kept; the input files stay in place, so re-run to finish.\n\n' .. work.frameStatus())
         return
     end
 
@@ -608,6 +664,7 @@ local function apply(context, work)
     local cok, cinfo = writeCatalog(catalog, work.photos, M.INBOX, stamp)
     notes[#notes + 1] = cok and string.format('Flags and ratings of %d photo(s) sent back to Culling Bay.', cinfo)
         or ('Could not write the catalog file for Culling Bay: ' .. tostring(cinfo))
+    notes[#notes + 1] = work.frameStatus()
     LrDialogs.message('AI Cull Sync complete', summary .. '\n\n' .. table.concat(notes, '\n'))
 end
 
@@ -630,17 +687,7 @@ local function offerText(phone, ai, people, repairs)
     return 'Culling Bay has ' .. text .. ' waiting. Apply now?'
 end
 
-local function check(context, interactive)
-    local ok, reachable, reason = LrTasks.pcall(reachInbox)
-    if not ok or not reachable then
-        if interactive then
-            local msg = (ok and reason)
-                or ("Could not check the Culling Bay inbox: " .. tostring(reachable))
-            LrDialogs.message('AI Cull Sync', msg)
-        end
-        return
-    end
-
+local function checkWaiting(context, interactive, catalog, frameStatus)
     local skipped = {}
     local decisions = readInbox(Core.DECISIONS_FILE, Core.parseDecisionLine, Core.isDecisionsHeader, skipped)
     local pending = readInbox(Core.AI_FILE, Core.parseAILine, aiHeaderOK, skipped, true)
@@ -649,12 +696,14 @@ local function check(context, interactive)
     local repair = readInbox(Core.REPAIR_FILE, Core.parseRepairLine, Core.isRepairHeader, skipped, true)
     local warning = #skipped > 0 and ('Skipped inbox files: ' .. table.concat(skipped, ', ') .. '.')
     local function nothingWaiting(missingRepairs)
+        local frame = frameStatus()
         if interactive then
             local message = 'Nothing is waiting from Culling Bay.'
             if missingRepairs and missingRepairs > 0 then
                 message = message .. string.format('\n\n%d caption(s) from the 29 Nov sync have no AI sentence.', missingRepairs)
             end
-            LrDialogs.message('AI Cull Sync', warning and (message .. '\n\n' .. warning) or message)
+            if warning then message = message .. '\n\n' .. warning end
+            LrDialogs.message('AI Cull Sync', message .. '\n\n' .. frame)
         end
     end
     if decisions.count + pending.count + waiting.count + people.count == 0 and not repair.path then
@@ -669,7 +718,6 @@ local function check(context, interactive)
     end
     for _ in pairs(aiByKey) do aiRows = aiRows + 1 end
 
-    local catalog = LrApplication.activeCatalog()
     local photos = catalog:getAllPhotos()
     if #photos == 0 then
         nothingWaiting()
@@ -728,6 +776,8 @@ local function check(context, interactive)
         return
     end
     if LrDialogs.confirm(offerText(decCount, aiCount, peopleCount, repairCount), warning or '', 'Apply', 'Not now') ~= 'ok' then
+        local frame = frameStatus()
+        if interactive then LrDialogs.message('AI Cull Sync', frame) end
         return
     end
 
@@ -737,7 +787,28 @@ local function check(context, interactive)
     end
     apply(context, { catalog = catalog, photos = photos, targets = targets, aiRows = aiRows,
         pending = pending, waiting = waiting, waitingLines = waitingLines, decisions = decisions, people = people,
-        repair = repair, repairCount = repairCount, missingRepairs = missingRepairs })
+        repair = repair, repairCount = repairCount, missingRepairs = missingRepairs, frameStatus = frameStatus })
+end
+
+local function check(context, interactive)
+    local ok, reachable, reason = LrTasks.pcall(reachInbox)
+    if not ok or not reachable then
+        if interactive then
+            local msg = (ok and reason)
+                or ("Could not check the Culling Bay inbox: " .. tostring(reachable))
+            LrDialogs.message('AI Cull Sync', msg)
+        end
+        return
+    end
+
+    local catalog = LrApplication.activeCatalog()
+    local frame
+    local function frameStatus()
+        frame = frame or exportFrameAuto(catalog)
+        return frame
+    end
+    local checked, err = LrTasks.pcall(checkWaiting, context, interactive, catalog, frameStatus)
+    if not checked then error(tostring(err) .. '\n\n' .. frameStatus(), 0) end
 end
 
 local checking = false
