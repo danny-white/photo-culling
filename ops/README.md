@@ -81,34 +81,6 @@ systemctl --user enable --now photo-review.service        # first install only
 After changing a unit in `ops/`, run `systemctl --user daemon-reload`. A changed `ExecStart`
 also needs `systemctl --user restart photo-review.service` (the server is down for a few seconds).
 
-### Batch-complete email (optional but recommended)
-
-The watcher emails `NOTIFY_EMAIL` (set at the top of `watch_ingest.sh`) once at the end of any
-poll that finished at least one folder (a `done:` line in this run) and left nothing pending in
-the DB. The body lists the folders done, how many photos were processed, how many are waiting
-for a retry and how many originals can't be read, in the folders that poll processed. Idle polls
-and polls that finished nothing send nothing; a poll that stopped early (Ollama down) leaves rows
-pending and stays silent, and the poll that finishes the batch sends the email.
-
-Needs `msmtp` + a one-time Gmail App Password (not your normal Google password):
-
-```bash
-sudo apt install -y msmtp msmtp-mta
-```
-1. https://myaccount.google.com/apppasswords -> generate an app password (requires 2-Step
-   Verification on the Google account).
-2. Edit `~/.msmtprc` (already created with everything else filled in) and add the password line
-   inside the `account aicull` block:
-   ```
-   password    <the 16-char app password, no spaces>
-   ```
-3. `chmod 600 ~/.msmtprc` -- msmtp refuses to run otherwise.
-4. Test it: `echo "test" | msmtp your@email.com` (or just wait for a real batch to drain).
-
-If `msmtp` isn't installed or isn't configured yet, the watcher still runs fine -- it just logs
-"batch complete... but msmtp isn't installed" instead of emailing. Failures show up in
-`~/.msmtp.log` and in `trial_out/ingest_watch.log`.
-
 ## Operating it
 
 - `journalctl --user -u photo-cull-ingest.service -f` — watch it fire.
@@ -174,7 +146,7 @@ If `msmtp` isn't installed or isn't configured yet, the watcher still runs fine 
   originals without changing them or re-running ingest.
 - **Trying it safely.** Every path is an environment variable with the live value as its default:
   `PROJ`, `DB`, `LIBRARY_ROOT`, `INBOX`, `INBOX_SOURCE`, `MARKERS`, `LOG`, `PY`, `STABLE_MINUTES`,
-  `NOTIFY_EMAIL`, and `CHECK_MOUNT=0` (skips the two mount checks; tests only). `DRY_RUN=1` logs
+  and `CHECK_MOUNT=0` (skips the two mount checks; tests only). `DRY_RUN=1` logs
   what it would do (to stdout and the log) and runs no step and writes no marker. Never run the
   script with the defaults to "see what happens": that is the live run. `review/tests/test_watch_ingest.py`
   runs the real script against a temp library with a stub Python.

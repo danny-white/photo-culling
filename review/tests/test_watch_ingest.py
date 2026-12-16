@@ -1,6 +1,7 @@
 """ops/watch_ingest.sh, run for real against a temp library, temp markers and log, a stub Python
-that records its calls and acts like photo_cull.py, and a stub msmtp on PATH. Nothing here touches
-the live checkout, the NAS or Ollama, and no email leaves the machine. Run from the repo root:
+that records its calls and acts like photo_cull.py, and a stub msmtp on PATH that records any
+attempt to send mail (the watcher sends none since DAN-413). Nothing here touches the live
+checkout, the NAS or Ollama. Run from the repo root:
     ./venv/bin/python -m unittest discover -s review/tests -t .
 """
 import json
@@ -993,10 +994,12 @@ class Heartbeat(WatcherCase):
         self.assertFalse(self.markers.exists())
 
 
-class BatchEmail(WatcherCase):
+class NoBatchEmail(WatcherCase):
+    """Batch-complete emails are retired (DAN-413): a poll that finishes a batch never calls msmtp."""
+
     def test_completed_poll_does_not_send_email(self):
         folder = self.folder("2026-10-01")
-        result = self.poll(NOTIFY_EMAIL="nobody@example.invalid")
+        result = self.poll()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(self.marker(folder).exists())
         self.assertEqual(self.log_lines("done: "), [f"done: {folder} -> {self.root / 'inbox' / 'pending.tsv'}"])

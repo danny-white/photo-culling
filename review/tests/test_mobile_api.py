@@ -1190,7 +1190,6 @@ if __name__ == "__main__":
             f"[{at(30)}] run FAILED for /mnt/passport/Pictures/2026/2026-09-29 -- leaving unmarked, will retry next poll",
             f"[{at(29)}] done: /mnt/passport/Pictures/2026/2026-09-29 -> /mnt/Passport_AICullInbox/pending.tsv",
             f"[{at(5)}] export FAILED for /mnt/passport/Pictures/2026/2026-10-01 -- leaving unmarked, will retry next poll",
-            f"[{at(4)}] msmtp send FAILED (check ~/.msmtprc) -- ignored",
             f"[{at(3)}] processing /mnt/passport/Pictures/2026/2026-10-01", ""]))
         d = self.client.get("/m/api/pipeline-health").get_json()
         self.assertIn(d["status"], ("warn", "bad"))
@@ -1200,7 +1199,7 @@ if __name__ == "__main__":
         self.assertNotIn("Ingest run failing", titles)           # 2026-09-29 was done afterwards
         self.assertTrue(all(a["level"] in ("warn", "bad") and a["fix"] for a in d["alerts"]))
         steps = [(r["step"], r["resolved"]) for r in d["recent"]]
-        self.assertEqual(steps, [("run", True), ("export", False)])   # the old one and msmtp are left out
+        self.assertEqual(steps, [("run", True), ("export", False)])   # the old one is left out
         self.assertEqual(d["last_ingest"]["shoot"], "2026-09-29")
         self.assertIsNone(d["model"]["installed"])
         self.assertGreater(d["index"]["ok"], 40000)

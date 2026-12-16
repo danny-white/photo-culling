@@ -2080,7 +2080,7 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
             if msg.startswith("done: "):
                 done_after[msg[6:].split(" -> ")[0]] = m.group(1)
                 last = {"at": at.isoformat(timespec="seconds"), "shoot": os.path.basename(msg[6:].split(" -> ")[0])}
-            if at < week or not ("FAILED" in msg or msg.startswith("ABORT")) or msg.startswith("msmtp"):
+            if at < week or not ("FAILED" in msg or msg.startswith("ABORT")):
                 continue
             step = "inbox" if msg.startswith("ABORT") else msg.split(" ", 1)[0]
             folder = (re.search(r" for (\S+)", msg) or [None, ""])[1]
