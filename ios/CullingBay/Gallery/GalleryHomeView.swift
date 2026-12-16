@@ -24,7 +24,12 @@ struct GalleryHomeView: View {
         .navigationTitle("Gallery")
         .searchable(
             text: $query, placement: .navigationBarDrawer(displayMode: .always),
-            prompt: "Search what, where, when")
+            prompt: "Search who, what, where, when")
+        .searchSuggestions {
+            ForEach(NameSuggestions.completions(for: query, names: services.people.people.map(\.name)), id: \.self) { s in
+                Text(s).searchCompletion(s)
+            }
+        }
         .onSubmit(of: .search) { submitSearch() }
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
@@ -34,6 +39,7 @@ struct GalleryHomeView: View {
             }
         }
         .task { await model.load() }
+        .task { await services.people.load() }
     }
 
     private func submitSearch() {

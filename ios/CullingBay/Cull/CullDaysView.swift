@@ -54,11 +54,17 @@ struct CullDaysView: View {
                 await scrollBack(proxy)
                 if LaunchOptions.openSendAll && sendAll == nil { openSendAll() }
             }
+            .task { await services.people.load() }
         }
         .navigationTitle("Days")
         .searchable(
             text: $days.searchText, placement: .navigationBarDrawer(displayMode: .always),
-            prompt: "Search what, where, when")
+            prompt: "Search who, what, where, when")
+        .searchSuggestions {
+            ForEach(NameSuggestions.completions(for: days.searchText, names: services.people.people.map(\.name)), id: \.self) { s in
+                Text(s).searchCompletion(s)
+            }
+        }
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
                 Button { services.showsSettings = true } label: {
