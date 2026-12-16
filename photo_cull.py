@@ -1842,6 +1842,19 @@ def cmd_run(args):
             conn.commit()
             print(f"Reprocess: reset {n} row(s) with verdict {args.reprocess} back to pending.")
 
+        if not args.reprocess_stale:
+            # Stale rows stay visible in the review app until the new prompt gets to them, so a plain
+            # run never picks them up; just say they're there. (Harness version is not part of this:
+            # it changes on every commit.)
+            under, uparams = under_folders_sql(folders)
+            n = conn.execute(
+                f"SELECT COUNT(*) c FROM images WHERE status='ok' "
+                f"AND (prompt_version IS NULL OR prompt_version != ?) AND {under}",
+                [VLM_PROMPT_VERSION] + uparams).fetchone()["c"]
+            if n:
+                print(f"{n} photo(s) here were analysed with an older prompt; "
+                      f"--reprocess-stale re-runs them.")
+
         statuses = ["pending"] + (["error"] if args.redrive else [])
         if args.force:
             statuses.append("ok")
@@ -1853,6 +1866,14 @@ def cmd_run(args):
             under, uparams = under_folders_sql(folders)
             where += f" OR ({RETRYABLE_SQL} AND {under})"
             params += uparams
+        if args.reprocess_stale:
+            # Stale ok rows are re-run in place: their old results stay readable until a new result
+            # succeeds, so no status flip up front. Harness version is deliberately not tested —
+            # it changes on every commit and says nothing about prompt drift. OR, not UNION: a row
+            # must not appear twice even when --force already includes status='ok'.
+            under, uparams = under_folders_sql(folders)
+            where += f" OR (status='ok' AND (prompt_version IS NULL OR prompt_version != ?) AND {under})"
+            params += [VLM_PROMPT_VERSION] + uparams
         todo = conn.execute(
             f"SELECT path FROM images WHERE {where} ORDER BY filename", params,
         ).fetchall()
@@ -1893,7 +1914,9 @@ def cmd_run(args):
             with gpu_queue.Workflow("photo-ingest", priority="background", total=len(todo)) as wf:
                 for i, path in enumerate(todo, 1):
                     wf.wait_if_paused()
-                    prev = conn.execute("SELECT attempts FROM images WHERE path=?", (str(path),)).fetchone()
+                    prev = conn.execute(
+                        "SELECT status, attempts FROM images WHERE path=?", (str(path),)).fetchone()
+                    was_ok = prev is not None and prev["status"] == "ok"
                     attempts = ((prev["attempts"] if prev else 0) or 0) + 1
                     t0 = time.time()
                     try:
@@ -1907,6 +1930,15 @@ def cmd_run(args):
                         left_pending = len(todo) - i + 1
                         wf.mark_failed()
                         break
+                    if was_ok and result["status"] != "ok":
+                        # A stale re-run (or --force) must never replace a good result with an error:
+                        # leave the old row untouched, attempts and prompt_version included, and move on.
+                        dt = time.time() - t0
+                        done += 1
+                        wf.advance(done)
+                        print(f"[{i}/{len(todo)}] {path.name:24s} -> "
+                              f"KEPT previous result: {result.get('error_class') or 'unknown'}  ({dt:.1f}s)")
+                        continue
                     result["attempts"] = attempts
                     result["last_attempt_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
                     result["prompt_version"] = VLM_PROMPT_VERSION
@@ -3435,6 +3467,10 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--reprocess", nargs="+", metavar="VERDICT", choices=["keep", "review", "reject"],
                    help="Reset already-done rows with these base verdicts back to pending and re-run them "
                         "(e.g. --reprocess reject after a prompt/threshold change).")
+    r.add_argument("--reprocess-stale", action="store_true",
+                   help="Re-run photos under the named folders whose stored prompt_version differs from "
+                        "the current prompt; old results stay in place until a new result succeeds. "
+                        "Harness version is deliberately not part of stale (it changes every commit).")
     r.add_argument("--no-recursive", action="store_true", help="Do not descend into subfolders.")
     r.add_argument("--pidfile", type=Path, default=None,
                    help="Write this process's PID here at start (default: <db>.pid) so you can stop it later.")
