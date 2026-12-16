@@ -6,7 +6,6 @@ the live checkout, the NAS or Ollama, and no email leaves the machine. Run from 
 import json
 import os
 import re
-import sqlite3
 import stat
 import subprocess
 import sys
@@ -71,10 +70,6 @@ case "$cmd" in
   run)
     folder=$(basename "$1")
     [ -f "$STUB_DIR/rc.run.$folder" ] && exit "$(cat "$STUB_DIR/rc.run.$folder")"
-    # photos "tagged" by this run: run.ok rows of status ok go into the DB
-    [ -f "$STUB_DIR/run.ok" ] && for _ in $(seq "$(cat "$STUB_DIR/run.ok")"); do
-      sqlite3 "$DB" "INSERT INTO images VALUES('ok')"
-    done
     # what the run did to the folder's rows: after-run.tsv becomes the folder-state answer
     [ -f "$STUB_DIR/after-run.tsv" ] && cp "$STUB_DIR/after-run.tsv" "$STUB_DIR/folder-state.tsv"
     ;;
@@ -90,9 +85,7 @@ exec /usr/bin/find "$@"
 """
 
 STUB_MSMTP = r"""#!/usr/bin/env bash
-{ echo "ARGS: $*"; cat; echo "-----"; } >> "$STUB_DIR/mail.log"
-[ -f "$STUB_DIR/rc.msmtp" ] && exit "$(cat "$STUB_DIR/rc.msmtp")"
-exit 0
+touch "$STUB_DIR/mail.log"
 """
 
 
@@ -116,10 +109,6 @@ class WatcherCase(unittest.TestCase):
         self.write_exec(self.bin / "find", STUB_FIND)
         # what `folder-state --print-extensions` says: photo_cull's own list
         (self.stub / "extensions.txt").write_text("".join(e + "\n" for e in sorted(pc.ALL_EXTENSIONS)))
-        con = sqlite3.connect(self.db)
-        con.execute("CREATE TABLE images(status TEXT)")
-        con.commit()
-        con.close()
         self.now = int(time.time())
         self.states = {}
 
@@ -200,7 +189,6 @@ class WatcherCase(unittest.TestCase):
             "PY": str(self.py),
             "TEST_PY": sys.executable,
             "CHECK_MOUNT": "0",
-            "NOTIFY_EMAIL": "nobody@example.invalid",
         }
         env.update({k: str(v) for k, v in env_over.items()})
         return subprocess.run(["bash", str(SCRIPT)], env=env, capture_output=True, text=True, timeout=120)
@@ -216,16 +204,6 @@ class WatcherCase(unittest.TestCase):
     def finds(self):
         f = self.stub / "find.log"
         return f.read_text().splitlines() if f.exists() else []
-
-    def mails(self):
-        f = self.stub / "mail.log"
-        return f.read_text().split("-----\n")[:-1] if f.exists() else []
-
-    def set_db(self, status, n=1):
-        con = sqlite3.connect(self.db)
-        con.executemany("INSERT INTO images VALUES(?)", [(status,)] * n)
-        con.commit()
-        con.close()
 
     def age_stamp(self, name, seconds):
         t = time.time() - seconds
@@ -395,6 +373,18 @@ class NewAndBusyFolders(WatcherCase):
         other = self.lib / "screenshots" / "2026-01-01"
         other.mkdir(parents=True)
         (other / "a.png").write_bytes(b"x")
+        self.poll()
+        self.assertEqual(self.runs(), [])
+
+    def test_nested_year_mismatched_year_and_non_date_folders_are_skipped(self):
+        for rel in ("2026/2026/2026-12-05", "2025/2026-12-05", "2026/PNGs"):
+            d = self.lib / rel
+            d.mkdir(parents=True)
+            p = d / "DSC00001.ARW"
+            p.write_bytes(b"x")
+            old = time.time() - 3600
+            os.utime(p, (old, old))
+            os.utime(d, (old, old))
         self.poll()
         self.assertEqual(self.runs(), [])
 
@@ -1004,89 +994,13 @@ class Heartbeat(WatcherCase):
 
 
 class BatchEmail(WatcherCase):
-    def test_one_email_when_a_poll_finishes_folders_and_nothing_is_pending(self):
-        a = self.folder("2026-10-01")
-        b = self.folder("2026-10-02")
-        (self.stub / "run.ok").write_text("5")           # each run tags 5 photos
-        self.set_state(a, 5, 5, unreadable=2)
-        self.set_state(b, 5, 5, unreadable=1)
-        self.poll()
-        (mail,) = self.mails()
-        self.assertIn("ARGS: nobody@example.invalid", mail)
-        self.assertIn("Subject: Photo cull: batch complete (10 processed)", mail)
-        self.assertIn("To: nobody@example.invalid", mail)
-        self.assertIn("2 folder(s) done, 10 photo(s) processed", mail)
-        self.assertIn("  2026-10-01", mail)
-        self.assertIn("  2026-10-02", mail)
-        self.assertIn("Photos waiting for a retry: 0", mail)
-        self.assertIn("Originals that can't be read: 3", mail)
-        self.assertIn("Sync AI Cull Data", mail)
-        self.assertEqual(self.log_lines("sent batch-complete email"), ["sent batch-complete email (10 processed)"])
-
-    def test_it_fires_once_not_on_the_next_idle_poll(self):
-        self.folder("2026-10-01")
-        self.poll()
-        self.poll()
-        self.poll()
-        self.assertEqual(len(self.mails()), 1)
-
-    def test_an_idle_poll_sends_nothing(self):
-        self.poll()
-        self.assertEqual(self.mails(), [])
-
-    def test_nothing_is_sent_while_photos_are_still_pending(self):
-        self.set_db("pending", 3)
-        self.folder("2026-10-01")
-        self.poll()
-        self.assertEqual(self.mails(), [])
-        # the queue drains; the poll that finishes the next folder sends the email, for that folder only
-        con = sqlite3.connect(self.db)
-        con.execute("DELETE FROM images WHERE status='pending'")
-        con.commit()
-        con.close()
-        self.folder("2026-10-02")
-        self.poll()
-        (mail,) = self.mails()
-        self.assertIn("1 folder(s) done", mail)
-        self.assertIn("  2026-10-02", mail)
-        self.assertNotIn("  2026-10-01", mail)
-
-    def test_a_folder_that_is_waiting_for_a_retry_is_not_finished_so_no_email(self):
-        d = self.folder("2026-10-01")
-        self.set_state(d, 3, 3, retryable=2)
-        self.poll()
-        self.assertEqual(self.mails(), [])
-        self.set_state(d, 3, 3, retryable=0, unreadable=2)
-        self.poll()
-        (mail,) = self.mails()
-        self.assertIn("Originals that can't be read: 2", mail)
-
-    def test_the_retry_count_is_in_the_body_when_another_folder_is_waiting(self):
-        a = self.folder("2026-10-01")
-        b = self.folder("2026-10-02")
-        self.set_state(a, 3, 3, retryable=4)
-        self.poll()
-        (mail,) = self.mails()
-        self.assertIn("1 folder(s) done", mail)
-        self.assertIn("Photos waiting for a retry: 4", mail)
-
-    def test_a_deferred_poll_with_ollama_down_sends_nothing(self):
-        self.folder("2026-10-01")
-        (self.stub / "rc.run").write_text("3")
-        self.poll()
-        self.assertEqual(self.mails(), [])
-
-    def test_a_failed_send_is_logged(self):
-        self.folder("2026-10-01")
-        (self.stub / "rc.msmtp").write_text("1")
-        self.poll()
-        self.assertEqual(len(self.log_lines("msmtp send FAILED")), 1)
-        self.assertEqual(len(self.mails()), 1)
-
-    def test_a_dry_run_sends_nothing(self):
-        self.folder("2026-10-01")
-        self.poll(DRY_RUN=1)
-        self.assertEqual(self.mails(), [])
+    def test_completed_poll_does_not_send_email(self):
+        folder = self.folder("2026-10-01")
+        result = self.poll(NOTIFY_EMAIL="nobody@example.invalid")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.marker(folder).exists())
+        self.assertEqual(self.log_lines("done: "), [f"done: {folder} -> {self.root / 'inbox' / 'pending.tsv'}"])
+        self.assertFalse((self.stub / "mail.log").exists())
 
 
 class ReplacedInPlace(WatcherCase):
@@ -1193,7 +1107,6 @@ class RetryOnly(WatcherCase):
                          [f"retry pending for {d}: 2 photos (none recovered this time)"])
         self.assertEqual(self.log_lines("done: ")[1:], [])               # no second done line
         self.assertEqual(self.marker_text(d), before)
-        self.assertEqual(len(self.mails()), 1)                           # only the first visit's
 
     def test_a_recovered_photo_runs_the_steps_and_the_export(self):
         d = self.finished_with_retries()
@@ -1357,7 +1270,6 @@ class DryRun(WatcherCase):
         self.assertNotIn(str(same), r.stdout)
         self.assertIn("DRY RUN: would process", self.log_text())       # also in the log
         self.assertEqual(self.log_lines("processing "), [])
-        self.assertFalse((self.root / "mail.log").exists())
         self.assertFalse((self.stub / "mail.log").exists())
 
     def test_dry_run_does_not_create_the_markers_folder(self):
