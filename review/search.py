@@ -24,6 +24,8 @@ The index (every photo's text and both vector matrices, about 220 MB) is rebuilt
 library changes: index() looks at a cheap content signature at most every REFRESH_S and builds a
 new index off to the side, so searches keep using the old one meanwhile.
 """
+import calendar
+import datetime
 import json
 import logging
 import math
@@ -75,19 +77,100 @@ MONTHS = {m: i + 1 for i, m in enumerate(
      "october", "november", "december"))}
 MONTHS.update({m[:3]: i for m, i in list(MONTHS.items())})
 MONTHS["sept"] = 9
+SEASONS = {"spring": (3, 5), "summer": (6, 8), "autumn": (9, 11), "fall": (9, 11),
+           "winter": (12, 2)}   # winter's year is the year it ends in
 
 
-def parse(q: str):
-    """Split a query into search words and date filters: years, months, ISO dates, and a day of
-    the month when a month is given ("29 sept"). "may" and "march" are months only next to a year."""
+def _iso(y, m, d):
+    return f"{y:04d}-{m:02d}-{d:02d}"
+
+
+def _season_range(season, year):
+    """Inclusive (start, end) ISO dates for a meteorological season; winter of `year` starts in
+    December of year - 1, so its February uses the real leap-day count."""
+    first, last = SEASONS[season]
+    if first <= last:
+        return _iso(year, first, 1), _iso(year, last, calendar.monthrange(year, last)[1])
+    return _iso(year - 1, first, 1), _iso(year, last, calendar.monthrange(year, last)[1])
+
+
+def _relative_season(word, season, today):
+    """The season containing today (this), or the latest one fully ended before it (last);
+    "this" outside the season means the latest occurrence that has started."""
+    spans = [_season_range(season, y) for y in range(today.year - 1, today.year + 2)]
+    day = today.isoformat()
+    if word == "this":
+        for start, end in spans:
+            if start <= day <= end:
+                return start, end
+        return max((s for s in spans if s[0] <= day), key=lambda s: s[0])
+    return max((s for s in spans if s[1] < day), key=lambda s: s[1])
+
+
+def _relative_range(word, unit, today):
+    """Inclusive (start, end) ISO dates for "this"/"last" with a week, month, year or season.
+    Weeks start Monday, and a "this" period stops today."""
+    if unit in SEASONS:
+        return _relative_season(word, unit, today)
+    if unit == "week":
+        monday = today - datetime.timedelta(days=today.weekday())
+        if word == "last":
+            monday -= datetime.timedelta(days=7)
+            return monday.isoformat(), (monday + datetime.timedelta(days=6)).isoformat()
+        return monday.isoformat(), today.isoformat()
+    if unit == "month":
+        first = today.replace(day=1)
+        if word == "last":
+            end = first - datetime.timedelta(days=1)
+            return end.replace(day=1).isoformat(), end.isoformat()
+        return first.isoformat(), today.isoformat()
+    if word == "last":
+        return _iso(today.year - 1, 1, 1), _iso(today.year - 1, 12, 31)
+    return _iso(today.year, 1, 1), today.isoformat()
+
+
+def parse(q: str, today: "datetime.date | None" = None):
+    """Split a query into search words and date filters: years, months, ISO dates, a day of
+    the month when a month is given ("29 sept"), and season or this/last ranges.
+    "may" and "march" are months only next to a year; a season is a date only next to a year
+    or directly after "this"/"last". Relative dates are read against `today` (default: today)."""
+    today = today or datetime.date.today()
     toks = [t for t in re.split(r"[\s,]+", q.lower().strip()) if t]
     is_year = lambda t: re.fullmatch(r"(19|20)\d\d", t)
     has_year = any(is_year(t) for t in toks)
+    ranges, consumed = [], set()
+    # relative phrases are two tokens that become a date range, never search words
+    i = 0
+    while i < len(toks):
+        t = toks[i]
+        unit = toks[i + 1].rstrip(".") if i + 1 < len(toks) else ""
+        if t in ("today", "yesterday"):
+            day = today - datetime.timedelta(days=t == "yesterday")
+            ranges.append((day.isoformat(), day.isoformat()))
+            consumed.add(i)
+        elif t in ("this", "last") and (unit in ("week", "month", "year") or unit in SEASONS):
+            ranges.append(_relative_range(t, unit, today))
+            consumed.update((i, i + 1))
+            i += 1
+        i += 1
+    # a season with a year anywhere is a date; those years belong to the seasons, not the year filter
+    season_at = [i for i, t in enumerate(toks)
+                 if i not in consumed and has_year and t.rstrip(".") in SEASONS]
+    season_years = sorted({int(t) for t in toks if is_year(t)}) if season_at else []
+    if season_at:
+        consumed.update(season_at)
+        for i in season_at:
+            for year in season_years:
+                ranges.append(_season_range(toks[i].rstrip("."), year))
     years, months, isos, nums, kind = set(), set(), [], [], []
-    for t in toks:
+    for i, t in enumerate(toks):
         m = t.rstrip(".")
-        if is_year(t):
-            years.add(int(t)); kind.append("date")
+        if i in consumed:
+            kind.append("date")
+        elif is_year(t):
+            if not season_at:
+                years.add(int(t))
+            kind.append("date")
         elif re.fullmatch(r"\d{4}-\d{2}(-\d{2})?", t):
             isos.append(t); kind.append("date")
         elif m in MONTHS and (m not in ("may", "march", "mar") or has_year):
@@ -99,17 +182,19 @@ def parse(q: str):
     mdays = {n for n in nums if 1 <= n <= 31} if months else set()
     # a lone number is just a word ("2 dogs"); next to a month it is the day of the month
     words = [t for t, k in zip(toks, kind) if k == "word" or (k == "num" and not months)]
-    return words, {"years": years, "months": months, "isos": isos, "mdays": mdays}
+    return words, {"years": years, "months": months, "isos": isos, "mdays": mdays, "ranges": ranges}
 
 
 def date_ok(iso: str | None, f: dict) -> bool:
-    if not (f["years"] or f["months"] or f["isos"] or f["mdays"]):
+    if not (f["years"] or f["months"] or f["isos"] or f["mdays"] or f["ranges"]):
         return True
     if not iso:
         return False
     y, m, d = int(iso[:4]), int(iso[5:7]), int(iso[8:10])
+    day = iso[:10]
     return ((not f["years"] or y in f["years"]) and (not f["months"] or m in f["months"])
-            and (not f["mdays"] or d in f["mdays"]) and all(iso.startswith(x) for x in f["isos"]))
+            and (not f["mdays"] or d in f["mdays"]) and all(iso.startswith(x) for x in f["isos"])
+            and (not f["ranges"] or any(start <= day <= end for start, end in f["ranges"])))
 
 
 def cutoff(s: np.ndarray, margin: float, floor: float = -1.0) -> tuple[float, float]:

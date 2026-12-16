@@ -1,5 +1,6 @@
 """review/search.py on a small fake library: query parsing, date filters, and the rules that keep
 meaning searches from returning noise."""
+import datetime
 import http.server
 import json
 import sqlite3
@@ -476,6 +477,110 @@ class CaptionQueryTest(unittest.TestCase):
         with self.assertLogs("search", "WARNING") as logs:
             broken.prime()
         self.assertIn("caption model failed: ZeroDivisionError", logs.output[0])
+
+
+class DateRangeParse(unittest.TestCase):
+    """Seasons and this/last phrases become inclusive date ranges; everything else stays put."""
+    today = "2026-07-15"
+
+    def parse(self, q, today=None):
+        return search.parse(q, datetime.date.fromisoformat(today or self.today))
+
+    def test_seasons_with_years_consume_the_year(self):
+        words, f = self.parse("summer 2025")
+        self.assertEqual(words, [])
+        self.assertEqual(f["ranges"], [("2025-06-01", "2025-08-31")])
+        self.assertEqual(f["years"], set())
+        self.assertEqual(self.parse("winter 2024")[1]["ranges"], [("2023-12-01", "2024-02-29")])
+        words, f = self.parse("spring 2024 2025")
+        self.assertEqual(words, [])
+        self.assertEqual(f["ranges"], [("2024-03-01", "2024-05-31"), ("2025-03-01", "2025-05-31")])
+        self.assertEqual(f["years"], set())
+
+    def test_a_season_without_a_year_or_this_last_stays_a_word(self):
+        for q in ("summer", "falls", "hot spring", "spring"):
+            words, f = self.parse(q)
+            self.assertEqual(words, q.split())
+            self.assertEqual(f["ranges"], [])
+        # a year elsewhere still makes it a date, like "may" next to a year
+        self.assertEqual(self.parse("spring 2024")[1]["ranges"], [("2024-03-01", "2024-05-31")])
+
+    def test_last_season_is_the_most_recent_one_fully_ended(self):
+        words, f = self.parse("beach last summer")
+        self.assertEqual(words, ["beach"])
+        self.assertEqual(f["ranges"], [("2025-06-01", "2025-08-31")])
+        words, f = self.parse("beach last summer", "2026-09-10")
+        self.assertEqual(words, ["beach"])
+        self.assertEqual(f["ranges"], [("2026-06-01", "2026-08-31")])
+        self.assertEqual(self.parse("last winter")[1]["ranges"], [("2025-12-01", "2026-02-28")])
+
+    def test_this_season_contains_today_or_is_the_latest_started(self):
+        words, f = self.parse("this winter", "2026-12-16")
+        self.assertEqual(words, [])
+        self.assertEqual(f["ranges"], [("2026-12-01", "2027-02-28")])
+        self.assertEqual(self.parse("this summer")[1]["ranges"], [("2026-06-01", "2026-08-31")])
+        self.assertEqual(self.parse("this spring")[1]["ranges"], [("2026-03-01", "2026-05-31")])
+        self.assertEqual(self.parse("this autumn")[1]["ranges"], [("2025-09-01", "2025-11-30")])
+
+    def test_this_and_last_weeks_start_monday(self):
+        words, f = self.parse("last week", "2026-12-16")   # Wednesday
+        self.assertEqual(words, [])
+        self.assertEqual(f["ranges"], [("2026-12-07", "2026-12-13")])
+        self.assertEqual(self.parse("this week")[1]["ranges"], [("2026-07-13", "2026-07-15")])
+        self.assertEqual(self.parse("last week", "2026-07-15")[1]["ranges"],
+                         [("2026-07-06", "2026-07-12")])
+
+    def test_this_and_last_month(self):
+        self.assertEqual(self.parse("last month", "2026-01-10")[1]["ranges"],
+                         [("2025-12-01", "2025-12-31")])
+        words, f = self.parse("this month")
+        self.assertEqual(words, [])
+        self.assertEqual(f["ranges"], [("2026-07-01", "2026-07-15")])
+        self.assertEqual(self.parse("last month", "2026-03-31")[1]["ranges"],
+                         [("2026-02-01", "2026-02-28")])
+        self.assertEqual(self.parse("last month", "2024-03-31")[1]["ranges"],
+                         [("2024-02-01", "2024-02-29")])
+
+    def test_this_and_last_year(self):
+        words, f = self.parse("this year")
+        self.assertEqual(words, [])
+        self.assertEqual(f["ranges"], [("2026-01-01", "2026-07-15")])
+        self.assertEqual(self.parse("last year")[1]["ranges"], [("2025-01-01", "2025-12-31")])
+
+    def test_today_and_yesterday_are_single_day_ranges(self):
+        for q, day in (("today", "2026-07-15"), ("yesterday", "2026-07-14")):
+            words, f = self.parse(q)
+            self.assertEqual(words, [])
+            self.assertEqual(f["ranges"], [(day, day)])
+        # but not every bare word is a date
+        self.assertEqual(self.parse("tomorrow")[0], ["tomorrow"])
+
+    def test_date_ok_honours_ranges_with_the_other_filters(self):
+        f = self.parse("summer 2025")[1]
+        self.assertTrue(search.date_ok("2025-08-31", f))
+        self.assertFalse(search.date_ok("2025-09-01", f))
+        self.assertFalse(search.date_ok(None, f))
+        f = self.parse("summer 2025 june")[1]
+        self.assertTrue(search.date_ok("2025-06-30", f))
+        self.assertFalse(search.date_ok("2025-07-01", f), "month narrows the range")
+        f = self.parse("2025-06-10 summer 2025")[1]
+        self.assertTrue(search.date_ok("2025-06-10", f))
+        self.assertFalse(search.date_ok("2025-06-11", f), "an ISO day narrows the range")
+        f = self.parse("29 june summer 2025 2024")[1]
+        self.assertEqual(f["mdays"], {29})
+        self.assertEqual(f["months"], {6})
+        self.assertTrue(search.date_ok("2025-06-29", f))
+        self.assertTrue(search.date_ok("2024-06-29", f), "either season range can match")
+        self.assertFalse(search.date_ok("2025-06-28", f), "the day-of-month still applies")
+        self.assertFalse(search.date_ok("2025-08-29", f), "the month still applies")
+        self.assertFalse(search.date_ok("2023-06-29", f), "outside both season ranges")
+
+    def test_no_filters_keeps_date_ok_open(self):
+        f = self.parse("hot spring")[1]
+        self.assertEqual(f, {"years": set(), "months": set(), "isos": [], "mdays": set(), "ranges": []})
+        self.assertTrue(any(f.values()) is False)
+        self.assertTrue(search.date_ok(None, f))
+        self.assertTrue(search.date_ok("2026-07-15", f))
 
 
 if __name__ == "__main__":
