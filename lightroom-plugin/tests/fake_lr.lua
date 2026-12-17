@@ -81,7 +81,7 @@ function Photo:getRawMetadata(k)
     if k == 'rating' then return self.rating end
     if k == 'isVirtualCopy' then return self.virtual end
     if k == 'captureTime' then return self.captureTime end
-    if k == 'copyName' then return self.copyName end
+    -- copyName is a formatted key only; Lightroom answers 'Unknown key: "copyName"' for raw reads
     if k == 'keywords' then       -- an array of LrKeyword, only those on the photo itself
         F.keywordReads = F.keywordReads + 1
         local list = {}
@@ -94,6 +94,7 @@ end
 function Photo:getFormattedMetadata(k)
     if k == 'caption' then return self.caption end
     if k == 'fileName' then return self.path:match('([^/]+)$') end
+    if k == 'copyName' then return self.copyName end
     error('fake: unknown formatted key ' .. k)
 end
 function Photo:setRawMetadata(k, v)

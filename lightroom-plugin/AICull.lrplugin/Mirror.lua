@@ -156,7 +156,9 @@ function M.indexLines(catalog, source, target, summary)
             if not seen[id] then seen[id] = true; photos[#photos + 1] = photo end
         end
     end
-    local raw = catalog:batchGetRawMetadata(photos, { 'path', 'isVirtualCopy', 'pickStatus', 'rating', 'captureTime', 'copyName' })
+    local raw = catalog:batchGetRawMetadata(photos, { 'path', 'isVirtualCopy', 'pickStatus', 'rating', 'captureTime' })
+    -- copyName is a formatted key: as a raw key Lightroom fails with 'Unknown key: "copyName"'.
+    local fmt = catalog:batchGetFormattedMetadata(photos, { 'copyName' })
     local lines = {
         M.INDEX_HEADER,
         '#generated\t' .. string.format('%d', LrDate.currentTime() + COCOA_TO_UNIX),
@@ -165,13 +167,14 @@ function M.indexLines(catalog, source, target, summary)
     local rows = {}
     for _, photo in ipairs(photos) do
         local r = raw[photo] or {}
+        local copyName = (fmt[photo] or {}).copyName
         local folder, file = (r.path or ''):match('([^/\\]+)[/\\]([^/\\]+)$')
         if folder then
             local id = photo.localIdentifier
             local capture = r.captureTime and LrDate.timeToUserFormat(r.captureTime, '%Y-%m-%dT%H:%M:%S', false) or ''
             rows[#rows + 1] = table.concat({
                 folder, file, capture, tostring(r.pickStatus or 0), tostring(r.rating or 0),
-                r.isVirtualCopy and '1' or '0', (r.copyName or ''):gsub('[\t\r\n]', ' '),
+                r.isVirtualCopy and '1' or '0', (tostring(copyName or '')):gsub('[\t\r\n]', ' '),
                 (smart[id] and '1' or '0') .. (picked[id] and '1' or '0'),
             }, '\t')
         end
