@@ -1,4 +1,6 @@
-# AI Cull Sync 2.5.0 for Lightroom Classic
+# AI Cull Sync 2.6.0 for Lightroom Classic
+
+2.6.0 adds the optional Smart Picked to Picked mirror (menu items **Mirror Picked now…** and **Automatic Picked mirror…**); see [MIRROR.md](MIRROR.md).
 
 Syncs AI captions and keywords, phone culls, and named people from Culling Bay on demand via
 **Library → Plug-in Extras → Sync with Culling Bay…** (no startup hook, no background polling,

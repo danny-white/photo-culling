@@ -15,6 +15,7 @@ struct HighlightsViewerView: View {
     @State private var saving = false
     @State private var toast: String?
     @State private var shareFile: ShareFile?
+    @State private var findPhoto: HighlightPhoto?
 
     private struct ShareFile: Identifiable {
         let id = UUID()
@@ -79,6 +80,10 @@ struct HighlightsViewerView: View {
             }
         }) { item in
             ActivityView(items: [item.url])
+        }
+        .sheet(item: $findPhoto) { photo in
+            FindInLightroomSheet(
+                subject: .published(name: photo.name, date: photo.takenAt), client: services.client)
         }
     }
 
@@ -147,6 +152,18 @@ struct HighlightsViewerView: View {
                     }
                 }
                 .disabled(saving)
+
+                Button {
+                    findPhoto = currentPhoto
+                } label: {
+                    VStack(spacing: 4) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.title3)
+                            .frame(height: 22)
+                        Text("Find in Lightroom").font(.caption2)
+                    }
+                }
+                .accessibilityLabel("Find in Lightroom")
             }
             .foregroundStyle(.white)
         }

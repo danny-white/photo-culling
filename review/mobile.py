@@ -35,6 +35,7 @@ from flask import (Blueprint, Response, abort, jsonify, render_template_string, 
                    send_file, send_from_directory, url_for)
 from PIL import Image, ImageOps
 
+import find_in_lightroom
 import people
 import perf
 import previews
@@ -2285,6 +2286,26 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
         for item in out:
             item["companions"] = [o["id"] for o in out if o["companion_of"] == item["id"]]
         return jsonify(challenges=out, missing=missing)
+
+    # --------------------------------------------------------------- find in Lightroom
+    @bp.get("/api/find-in-lightroom")
+    def api_find_in_lightroom():
+        """Which Lightroom Classic photo this is and whether it is on the phone. `id` (a library photo)
+        or `name` + `date` (a published Highlights file). Read only; never asks the Mac."""
+        raw_id, name, day = request.args.get("id"), request.args.get("name"), request.args.get("date")
+        rowid = None
+        if raw_id is not None:
+            if not raw_id.isdigit():
+                return jsonify(error="id must be a photo id"), 400
+            rowid = int(raw_id)
+        elif not name or len(name) > 300 or (day and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day)):
+            return jsonify(error="give id, or name and date"), 400
+        images, con = db_ro(), anno_db()
+        try:
+            return jsonify(find_in_lightroom.find(images, con, inbox, time.time(), rowid=rowid, name=name, date=day))
+        finally:
+            images.close()
+            con.close()
 
     @bp.post("/api/practice/<path:cid>")
     @guarded

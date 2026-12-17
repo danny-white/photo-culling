@@ -244,11 +244,15 @@ eq('cancel shows no dialog', #F.dialog.messages, 0)
 
 -- static: still no startup hook ---------------------------------------------------------------
 local info = dofile('lightroom-plugin/AICull.lrplugin/Info.lua')
-eq('Info has no LrInitPlugin', info.LrInitPlugin, nil)
+-- DAN-427: the one start-up file is the Picked mirror's loop starter (off unless turned on); it must
+-- never touch the inbox or the sync (test_mirror.lua runs it).
+eq('Info init is only the mirror starter', info.LrInitPlugin, 'Init.lua')
+local init = read('lightroom-plugin/AICull.lrplugin/Init.lua')
+eq('Init.lua never reads the inbox or syncs', init:find('checkAndOffer', 1, true) or init:find('INBOX', 1, true), nil)
 eq('Info has no LrShutdownPlugin', info.LrShutdownPlugin, nil)
 eq('Info URLHandler', info.URLHandler, 'URLHandler.lua')
 local src = read('lightroom-plugin/AICull.lrplugin/Info.lua')
-eq('Info.lua source has no startup hook', src:find('LrInitPlugin', 1, true), nil)
+eq('Info.lua names only Init.lua as a startup hook', select(2, src:gsub('LrInitPlugin', '')), 1)
 
 print(string.format('%d passed, %d failed', passed, failed))
 os.exit(failed == 0 and 0 or 1)

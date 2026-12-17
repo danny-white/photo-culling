@@ -16,6 +16,8 @@ struct PracticeDetailView: View {
     @State private var export: ExportLaunch?
     /// The "Download the RAW instead" row of the Lightroom card is open.
     @State private var showDownload = false
+    /// The Find in Lightroom sheet is open.
+    @State private var showFind = false
     /// The height of the screen, for capping a tall photo.
     @State private var screenHeight: CGFloat = 0
     @FocusState private var noteFocused: Bool
@@ -220,6 +222,7 @@ struct PracticeDetailView: View {
     /// checked, the buttons alone.
     @ViewBuilder
     private func gettingThePhoto(_ challenge: PracticeChallenge) -> some View {
+        findButton
         switch PracticeLightroomGuide.plan(for: challenge) {
         case .download:
             downloads(challenge)
@@ -234,6 +237,20 @@ struct PracticeDetailView: View {
             howTo(challenge)
         case .inLightroom(let guide):
             lightroomCard(guide, challenge)
+        }
+    }
+
+    /// The action that works out which Lightroom photo this is and why it may not be on the phone.
+    private var findButton: some View {
+        Button { showFind = true } label: {
+            Label("Find in Lightroom", systemImage: "magnifyingglass")
+                .frame(maxWidth: .infinity)
+        }
+        .buttonStyle(.bordered)
+        .sheet(isPresented: $showFind) {
+            if let challenge = model.challenge(id: id) {
+                FindInLightroomSheet(subject: .library(id: challenge.photo.id), client: services.client)
+            }
         }
     }
 

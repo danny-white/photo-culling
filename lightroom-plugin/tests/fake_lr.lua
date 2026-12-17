@@ -5,8 +5,11 @@
   It cannot prove Lightroom's own behaviour; the scratch-catalog checklist does that.
 ]]
 local F = {}
+local idCounter = 0
+function F.nextId() idCounter = idCounter + 1; return idCounter end
 
 local inWrite = false
+F.writeTimeouts, F.collectionAdds, F.collectionRemoves = {}, 0, 0
 F.writes = 0           -- catalog changes made so far, so a test can tell "wrote nothing" from "wrote the same"
 F.keywordReads = 0     -- photos whose keywords were read
 local function needWrite(what)
@@ -60,7 +63,8 @@ Photo.__index = Photo
 function F.photo(path, t)
     t = t or {}
     local photo = setmetatable({
-        path = path, virtual = t.virtual or false,
+        path = path, virtual = t.virtual or false, captureTime = t.captureTime, copyName = t.copyName,
+        localIdentifier = t.id or (F.nextId and F.nextId() or nil),
         caption = t.caption or '', pickStatus = t.pickStatus or 0, rating = t.rating,
         label = '', keywords = {}, kwObjs = {}, props = {},
     }, Photo)
@@ -76,6 +80,8 @@ function Photo:getRawMetadata(k)
     if k == 'pickStatus' then return self.pickStatus end
     if k == 'rating' then return self.rating end
     if k == 'isVirtualCopy' then return self.virtual end
+    if k == 'captureTime' then return self.captureTime end
+    if k == 'copyName' then return self.copyName end
     if k == 'keywords' then       -- an array of LrKeyword, only those on the photo itself
         F.keywordReads = F.keywordReads + 1
         local list = {}
@@ -178,8 +184,10 @@ function catalog:batchGetPropertyForPlugin(photos, plugin, fields)
     end
     return out
 end
-function catalog:withWriteAccessDo(name, fn)
+function catalog:withWriteAccessDo(name, fn, timeout)
     if inWrite then error('nested withWriteAccessDo') end
+    F.writeTimeouts[#F.writeTimeouts + 1] = timeout or false
+    if F.writeBusy and timeout then return 'queued' end
     inWrite = true
     local ok, err = pcall(fn)
     inWrite = false
@@ -197,6 +205,44 @@ function catalog:createSmartCollection(name, desc, parent, canReturnPrior)
     self.collections[name] = self.collections[name] or desc
     return self.collections[name]
 end
+-- Collections: F.collection(name, { smart = bool, photos = {...} }); put them in catalog.rootCollections,
+-- or inside a set made with F.collectionSet(name, { collections, sets }).
+local Collection = {}
+Collection.__index = Collection
+function F.collection(name, t)
+    t = t or {}
+    return setmetatable({ name = name, smart = t.smart or false, photos = t.photos or {} }, Collection)
+end
+function Collection:getName() return self.name end
+function Collection:isSmartCollection() return self.smart end
+function Collection:getPhotos() return { unpack(self.photos) } end
+function Collection:addPhotos(list)
+    needWrite('addPhotos')
+    assert(not self.smart, 'fake: addPhotos on a smart collection')
+    F.collectionAdds = F.collectionAdds + #list
+    for _, p in ipairs(list) do self.photos[#self.photos + 1] = p end
+end
+function Collection:removePhotos(list)
+    needWrite('removePhotos')
+    assert(not self.smart, 'fake: removePhotos on a smart collection')
+    F.collectionRemoves = F.collectionRemoves + #list
+    local drop = {}
+    for _, p in ipairs(list) do drop[p] = true end
+    local keep = {}
+    for _, p in ipairs(self.photos) do if not drop[p] then keep[#keep + 1] = p end end
+    self.photos = keep
+end
+local Set = {}
+Set.__index = Set
+function F.collectionSet(name, t)
+    t = t or {}
+    return setmetatable({ name = name, collections = t.collections or {}, sets = t.sets or {} }, Set)
+end
+function Set:getChildCollections() return self.collections end
+function Set:getChildCollectionSets() return self.sets end
+catalog.rootCollections, catalog.rootSets = {}, {}
+function catalog:getChildCollections() return self.rootCollections end
+function catalog:getChildCollectionSets() return self.rootSets end
 catalog.path = '/Users/test/Lightroom/Test.lrcat'
 function catalog:getPath() return self.path end
 F.catalog = catalog
@@ -206,6 +252,7 @@ F.dialog = { answers = {}, messages = {}, confirms = {}, details = {} }
 F.drive = { mounted = true, reachable = false, mountStatus = 1, mounts = '' }
 F.http = { posts = {}, status = 200, fail = false }   -- LrHttp.post calls: { url, body, headers, method, timeout }
 F.logs = {}                                           -- every LrLogger line
+F.asyncTasks = {}
 F.commands, F.sleeps, F.prefs, F.prefWrites, F.existsCalls = {}, {}, {}, {}, {}
 local prefs = setmetatable({}, {
     __index = F.prefs,
@@ -237,8 +284,9 @@ end
 local modules = {
     LrApplication = { activeCatalog = function() return catalog end },
     LrDate = {
-        currentTime = function() return 0 end,
-        timeToUserFormat = function()
+        currentTime = function() return F.now or 0 end,
+        timeToUserFormat = function(t, fmt)
+            if fmt == '%Y-%m-%dT%H:%M:%S' then return os.date('!%Y-%m-%dT%H:%M:%S', math.floor(t) + 978307200) end
             F.stampN = (F.stampN or 0) + 1
             return string.format('20261010-12%02d%02d', math.floor(F.stampN / 60), F.stampN % 60)
         end,
@@ -254,11 +302,13 @@ local modules = {
     },
     LrTasks = {
         pcall = pcall,
+        startAsyncTask = function(fn) F.asyncTasks[#F.asyncTasks + 1] = fn end,
         yield = function() if inWrite then error('yield inside write access') end end,
         execute = execute,
         sleep = function(seconds)
             assert(not inWrite, 'sleep inside write access')
             F.sleeps[#F.sleeps + 1] = seconds
+            if F.onSleep then F.onSleep(#F.sleeps) end
             if F.drive.mountRequested and F.drive.mountDelay then
                 F.drive.mountDelay = F.drive.mountDelay - seconds
                 if F.drive.mountDelay <= 0 then F.drive.mounted = true end

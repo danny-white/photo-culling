@@ -207,6 +207,26 @@ app shows), never ones already filed under someone else.
   - `ignore`: not a face, or a stranger: hidden everywhere. Answers `{ok: true}`.
 - `POST /m/api/people/group/<key>/hide` → `{ok: true}`: hides the group's unclaimed faces like `ignore`.
 
+### Find in Lightroom (DAN-427)
+
+`GET /m/api/find-in-lightroom?id=<photo id>` or `?name=<published file>&date=<YYYY-MM-DD>`. Read only; it
+never asks the Mac. `id` is exact; a published name (`20250118-DSC03308-Edit.jpg`) matches a library file
+by day and file stem.
+
+| Field | Meaning |
+|---|---|
+| `match` | `exact`, `base-stem`, `ambiguous` (see `candidates`, never guessed) or `unmatched` |
+| `photo` | `{id, folder, file, date, captured}`, null unless matched |
+| `status` | `in_picked`, `picked_not_mirrored`, `picked_mirror_unknown`, `unpicked_pending_removal`, `not_picked`, `rejected`, `not_imported`, `ambiguous`, `unmatched`, `unknown` |
+| `next_steps` | action codes in order: `use_cull`, `reconcile`, `import`, `check_sync`, `open_mac`, `identify_manually` |
+| `lightroom` | `{catalog: in/absent/unknown, pick, rating, capture, in_smart, in_picked, virtual_copies[], source, seen_at}` |
+| `freshness` | `{state: fresh/stale/unknown, generated_at, age_s}` of the plug-in's `lr-index.tsv` (stale after 20 min, kept as last known) |
+| `query` | `{text, file, date, time, syntax_verified}`: search Lightroom for `text` (file name, no extension) |
+| `hint` | a file with the same capture second when this one is not in Classic (a possible rename), never a match |
+| `cloud` | always `unconfirmed`: Classic cannot say whether the photo reached Lightroom on the phone |
+
+400 when neither `id` nor `name` is given. See `lightroom-plugin/MIRROR.md`.
+
 ### Lightroom: `people.tsv`
 
 Named people reach Lightroom Classic as `People > <name>` keywords through the AI Cull plugin (2.3.0 and later).

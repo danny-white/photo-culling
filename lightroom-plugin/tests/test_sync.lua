@@ -587,10 +587,10 @@ end
 -- Startup hook is removed and the plug-in never mounts Passport or writes mount preferences.
 do
     local info = assert(loadfile('lightroom-plugin/AICull.lrplugin/Info.lua'))()
-    eq('Info.lua has no LrInitPlugin startup hook', info.LrInitPlugin, nil)
+    eq('Info.lua startup hook is only the Picked mirror starter (DAN-427)', info.LrInitPlugin, 'Init.lua')
     eq('Info.lua has no LrForceInitPlugin flag', info.LrForceInitPlugin, nil)
-    eq('Info.lua version bumped to 2.5.0',
-        string.format('%d.%d.%d', info.VERSION.major, info.VERSION.minor, info.VERSION.revision), '2.5.0')
+    eq('Info.lua version bumped to 2.6.0',
+        string.format('%d.%d.%d', info.VERSION.major, info.VERSION.minor, info.VERSION.revision), '2.6.0')
     eq('Startup.lua is removed', exists('lightroom-plugin/AICull.lrplugin/Startup.lua'), false)
 end
 

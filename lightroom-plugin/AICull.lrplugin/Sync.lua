@@ -795,6 +795,10 @@ local function check(context, opts)
         remote = remote, emit = emit, catalogPath = catalogPath })
 end
 
+-- For Mirror.lua: the same atomic publish and the same no-mount reachability check.
+M.publishReport = publishReport
+M.reachInbox = reachInbox
+
 local checking = false
 function M.checkAndOffer(context, opts)
     local interactive = not opts or opts.interactive ~= false
