@@ -41,6 +41,12 @@ targets:
         NSPhotoLibraryAddUsageDescription: Save the photos you choose to your photo library.
         NSPhotoLibraryUsageDescription: Keep your Highlights album (such as Dan Pics) in sync with your TV photo export.
         NSLocalNetworkUsageDescription: Connect to your photo server to browse and download photos.
+        # DAN-427: "Open Lightroom" asks the phone whether these schemes open an app; iOS only answers
+        # canOpenURL for the schemes listed here. Keep in step with LightroomAppLink.candidateSchemes.
+        LSApplicationQueriesSchemes:
+          - lightroom
+          - adobelightroom
+          - lrmobile
         UIBackgroundModes:
           - fetch
           - processing

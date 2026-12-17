@@ -82,11 +82,24 @@ class FindInLightroom(unittest.TestCase):
         self.assertEqual((out["match"], out["status"]), ("exact", "in_picked"))
         self.assertEqual(out["next_steps"], ["check_sync"])
         self.assertEqual(out["cloud"], "unconfirmed")        # membership is not confirmed cloud availability
-        self.assertEqual(out["query"]["text"], "DSC03308")
+        self.assertEqual(out["query"]["text"], "DSC03308.ARW")
         self.assertEqual((out["query"]["date"], out["query"]["time"]), ("2025-01-18", "13:13:02"))
-        self.assertFalse(out["query"]["syntax_verified"])
+        self.assertTrue(out["query"]["syntax_verified"])
         self.assertEqual(out["freshness"]["state"], "fresh")
         self.assertTrue(out["lightroom"]["in_smart"] and out["lightroom"]["in_picked"])
+
+    def test_the_search_text_carries_the_extension_so_the_search_is_specific(self):
+        """Lightroom mobile's search is much more specific with the whole file name (DAN-427): a bare
+        stem found 32 photos."""
+        out = World(self).find(rowid=1)
+        self.assertEqual(out["query"]["text"], out["photo"]["file"])
+        self.assertTrue(out["query"]["text"].endswith(".ARW"))
+        self.assertNotEqual(out["query"]["text"], out["photo"]["file"].rsplit(".", 1)[0])
+        self.assertTrue(out["query"]["syntax_verified"])
+
+    def test_a_resolved_published_jpeg_searches_for_the_library_file_with_its_extension(self):
+        out = World(self).find(name="20250118-DSC03308-Edit-2.jpg", date="2025-01-18")
+        self.assertEqual(out["query"]["text"], "DSC03308.ARW")
 
     def test_published_jpeg_resolves_by_day_and_stem(self):
         out = World(self).find(name="20250118-DSC03308.jpg", date="2025-01-18")

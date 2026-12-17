@@ -87,7 +87,8 @@ public struct FindInLightroomResult: Codable, Sendable, Hashable {
     }
 
     public struct Query: Codable, Sendable, Hashable {
-        /// What to type in Lightroom's search: the file name without its extension.
+        /// What to type in Lightroom's search: the whole file name, extension included, because
+        /// Lightroom mobile's search is far more specific with it (`DSC06034` found 32 photos).
         public let text: String
         public let file: String
         /// `YYYY-MM-DD` and `HH:MM:SS`, Lightroom's own capture time when it reported one.

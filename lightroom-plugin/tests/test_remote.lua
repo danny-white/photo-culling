@@ -36,7 +36,7 @@ eq('parse other action', (URL.parse('lightroom://com.dannywhite.photocull.aicull
 local DIR = '/Volumes/Passport/Pictures/2026/2026-10-01/'
 local photos
 local function fresh()
-    local inbox = os.tmpname(); os.remove(inbox); os.execute('mkdir -p "' .. inbox .. '"')
+    local inbox = F.scratchName(); os.remove(inbox); os.execute('mkdir -p "' .. inbox .. '"')
     Sync.INBOX, F.drive.inbox = inbox, inbox
     for _, name in ipairs({ 'pending.tsv', 'cull-decisions.tsv' }) do
         local src = assert(io.open('lightroom-plugin/tests/kit/run1/' .. name, 'rb'))
@@ -124,6 +124,7 @@ eq('ack ai_photos', num(ack, 'ai_photos'), 8)
 local done = ev[#ev].body
 eq('completed total', num(done, 'total'), 8)
 eq('completed processed', num(done, 'processed'), 8)
+eq('completed changed', num(done, 'changed'), 8)   -- every photo this batch touched really changed
 eq('completed phone_applied', num(done, 'phone_applied'), 4)
 eq('completed ai_applied', num(done, 'ai_applied'), 8)
 eq('completed unmatched_phone_rows', num(done, 'unmatched_phone_rows'), 1)
@@ -134,6 +135,7 @@ eq('summary is the dialog text',
     and done:find((interactiveSummary:match('^AI Cull Sync complete: (.-)\n\n'):gsub('\n', '\\n')), 1, true) ~= nil, true)
 local pg = ev[3].body
 eq('progress counts', num(pg, 'processed') .. '/' .. num(pg, 'total'), '8/8')
+eq('progress changed', num(pg, 'changed'), 8)
 for _, e in ipairs(ev) do
     eq('token not in body', e.body:find(TOKEN, 1, true), nil)
 end

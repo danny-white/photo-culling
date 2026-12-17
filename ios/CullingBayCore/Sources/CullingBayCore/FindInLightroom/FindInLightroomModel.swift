@@ -57,8 +57,6 @@ public struct FindInLightroomModel: Sendable, Hashable {
         FindInLightroomModel(offlineFile: file, offlineDate: date)
     }
 
-    public static let lightroomURL = URL(string: "lightroom://")!
-
     public static let searchHelp =
         "In Lightroom on the phone, open the album or All Photos, tap the search icon and paste the name. "
         + "If it finds nothing, sort by capture date and look for the time shown here."
@@ -68,11 +66,22 @@ public struct FindInLightroomModel: Sendable, Hashable {
     /// The photo is known, so there is something to search for.
     public var canSearch: Bool { !queryText.isEmpty }
 
-    /// What to paste into Lightroom's search: the file name without extension (`DSC03308`).
+    /// What to paste into Lightroom's search: the whole file name, extension included (`DSC03308.ARW`),
+    /// because Lightroom mobile's search is far more specific with it: the bare stem `DSC06034` found 32
+    /// photos on 2026-12-16.
     public var queryText: String {
         if let query = result?.query { return query.text }
         guard let file = offlineFile else { return "" }
-        return Self.stem(of: file)
+        return Self.unprefixed(file)
+    }
+
+    /// Set only when the search text came from a published file name, which is all there is when the PC
+    /// did not answer. Culling Bay can see that copy's extension but not which extension Lightroom
+    /// Classic imported, so the sheet says so rather than guessing one.
+    public var extensionNote: String? {
+        guard result == nil, offlineFile?.isEmpty == false else { return nil }
+        return "That name is the published copy's. If Lightroom Classic imported the RAW, its file name has "
+            + "a different extension."
     }
 
     /// The file name, as Lightroom Classic holds it (`DSC03308.ARW`); a published JPEG's name when only
@@ -227,10 +236,6 @@ public struct FindInLightroomModel: Sendable, Hashable {
     }
 
     // MARK: Names
-
-    private static func stem(of file: String) -> String {
-        CullFormat.stem(unprefixed(file))
-    }
 
     /// Drops a published file's `YYYYMMDD-` prefix.
     static func unprefixed(_ file: String) -> String {

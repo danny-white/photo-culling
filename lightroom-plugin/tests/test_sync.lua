@@ -12,7 +12,7 @@ local function eq(name, got, want)
     else failed = failed + 1; print(string.format('FAIL %s\n  got:  %q\n  want: %q', name, tostring(got), tostring(want))) end
 end
 
-local inbox = os.tmpname(); os.remove(inbox); os.execute('mkdir -p "' .. inbox .. '"')
+local inbox = F.scratchName(); os.remove(inbox); os.execute('mkdir -p "' .. inbox .. '"')
 Sync.INBOX, F.drive.inbox = inbox, inbox
 local function copyRun(run)
     for _, name in ipairs({ 'pending.tsv', 'cull-decisions.tsv' }) do
@@ -584,13 +584,56 @@ do
     F.catalog.photos = { L, Twin, Later, MuchLater }
 end
 
+-- `changed` on the progress and completed events (DAN-427). A Culling Bay import brings the whole
+-- People state, so what it checks is mostly already right: the dashboard showed "Applying 0/15k"
+-- while about 40 photos changed. `total`/`processed` still count the photos checked; `changed`
+-- counts the photos actually written to.
+do
+    local D = '/Volumes/Passport/Pictures/2026/2026-10-07/'
+    local checked, rows = {}, {}
+    for i = 1, 40 do
+        local photo = F.photo(D .. string.format('IMG_%04d.ARW', i), { keywords = { 'People > Alex' } })
+        photo.props.peopleSet = 'Alex'                 -- exactly what Culling Bay is about to ask for
+        checked[#checked + 1] = photo
+        rows[#rows + 1] = string.format('2026-10-07\tIMG_%04d.ARW\tAlex', i)
+    end
+    local differs = F.photo(D .. 'IMG_0099.ARW')       -- the one photo this import really changes
+    checked[#checked + 1] = differs
+    rows[#rows + 1] = '2026-10-07\tIMG_0099.ARW\tSam'
+    F.catalog.folders = nil
+    F.catalog.photos = checked
+    putPeople(rows)
+
+    F.http.posts = {}
+    Sync.checkAndOffer({}, { remote = { job_id = 'job-changed', token = 'tok', port = 18801 } })
+    os.remove(inbox .. '/' .. Core.PEOPLE_FILE)
+
+    local function posted(event)
+        local out = {}
+        for _, post in ipairs(F.http.posts) do
+            if post.body:match('"event":"' .. event .. '"') then out[#out + 1] = post.body end
+        end
+        return out
+    end
+    local function number(body, key) return tonumber(body:match('"' .. key .. '":(%-?%d+)')) end
+    local progress = posted('progress')
+    local done = assert(posted('completed')[1], 'the remote run completed')
+    eq('changed: the batch is 40 photos that need nothing plus 1 that does', number(done, 'total'), 41)
+    eq('changed: only the photo that differed counts', number(done, 'changed'), 1)
+    eq('changed: processed still counts every photo checked', number(done, 'processed'), 41)
+    eq('changed: the first progress event has written nothing yet', number(progress[1], 'changed'), 0)
+    eq('changed: the last progress event agrees with completed', number(progress[#progress], 'changed'), 1)
+    eq('changed: the one photo really was written', differs.props.peopleSet, 'Sam')
+    eq('changed: ... and the 40 already-right ones were not', checked[1].props.peopleSet, 'Alex')
+end
+
 -- Startup hook is removed and the plug-in never mounts Passport or writes mount preferences.
 do
     local info = assert(loadfile('lightroom-plugin/AICull.lrplugin/Info.lua'))()
     eq('Info.lua startup hook is only the Picked mirror starter (DAN-427)', info.LrInitPlugin, 'Init.lua')
     eq('Info.lua has no LrForceInitPlugin flag', info.LrForceInitPlugin, nil)
-    eq('Info.lua version bumped to 2.6.1',
-        string.format('%d.%d.%d', info.VERSION.major, info.VERSION.minor, info.VERSION.revision), '2.6.1')
+    eq('Info.lua version bumped to 2.6.2',
+        string.format('%d.%d.%d', info.VERSION.major, info.VERSION.minor, info.VERSION.revision), '2.6.2')
     eq('Startup.lua is removed', exists('lightroom-plugin/AICull.lrplugin/Startup.lua'), false)
 end
 

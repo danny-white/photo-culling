@@ -8,6 +8,26 @@ local F = {}
 local idCounter = 0
 function F.nextId() idCounter = idCounter + 1; return idCounter end
 
+-- A fresh, unused path for a test's scratch directory or for a temporary file name. Lua 5.1's
+-- os.tmpname() has /tmp built in, and a sandbox can mount /tmp read-only, which would stop every
+-- script here before it ran; $TMPDIR is the fallback and is unique per process as well.
+local scratchCounter = 0
+function F.scratchName()
+    scratchCounter = scratchCounter + 1
+    local ok, name = pcall(os.tmpname)
+    if ok and name then return name end
+    local tag = tostring(os.time())
+    local random = io.open('/dev/urandom', 'rb')
+    if random then
+        local bytes = random:read(4)
+        random:close()
+        if bytes then
+            for i = 1, #bytes do tag = tag .. bytes:byte(i) end
+        end
+    end
+    return string.format('%s/lua_%s_%d', os.getenv('TMPDIR') or '.', tag, scratchCounter)
+end
+
 local inWrite = false
 F.writeTimeouts, F.collectionAdds, F.collectionRemoves = {}, 0, 0
 F.writes = 0           -- catalog changes made so far, so a test can tell "wrote nothing" from "wrote the same"
@@ -355,11 +375,14 @@ local modules = {
         parent = function(p) return (p:gsub('/[^/]*$', '')) end,
         child = function(p, c) return p .. '/' .. c end,
         leafName = function(p) return p:match('([^/]+)$') end,
-        getStandardFilePath = function(name) assert(name == 'temp'); return '/tmp' end,
+        getStandardFilePath = function(name)
+            assert(name == 'temp')
+            return os.getenv('TMPDIR') or '/tmp'
+        end,
     },
     LrPrefs = { prefsForPlugin = function() return prefs end },
     LrUUID = { generateUUID = function()
-        local temp = os.tmpname()
+        local temp = F.scratchName()
         os.remove(temp)
         return temp:match('([^/]+)$')
     end },

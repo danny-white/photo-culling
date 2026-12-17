@@ -271,10 +271,13 @@ def find(images, anno, inbox: Path | None, now: float, *, rowid=None, name=None,
     if fresh["state"] != "fresh" and status not in ("unknown",):
         steps = steps + ["open_mac"]            # a Mac that is off shows as an old index
     captured = lr["capture"] or photo["captured"]
+    # `text` is the whole file name, extension included: Lightroom mobile's search treats a full name as
+    # far more specific than the bare stem ("DSC06034" found 32 photos on 2026-12-16). Danny confirmed the
+    # full name (DSC06034.ARW) finds the photo in Lightroom mobile the same day, hence syntax_verified.
     out.update(photo={k: photo[k] for k in ("id", "folder", "file", "date", "captured")}, lightroom=lr,
                status=status, next_steps=steps,
-               query={"text": Path(photo["file"]).stem, "file": photo["file"],
+               query={"text": photo["file"], "file": photo["file"],
                       "date": (captured or photo["date"] or "")[:10] or None,
                       "time": captured[11:19] if captured and len(captured) >= 19 else None,
-                      "syntax_verified": False})
+                      "syntax_verified": True})
     return out

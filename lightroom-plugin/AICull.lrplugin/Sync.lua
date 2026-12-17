@@ -346,7 +346,7 @@ local function apply(context, work)
                 end
             end
         end
-        work.emit('progress', { processed = 0, total = total, ai_applied = 0, phone_applied = 0,
+        work.emit('progress', { processed = 0, total = total, changed = 0, ai_applied = 0, phone_applied = 0,
                                 people_photos_changed = 0 })
     end
 
@@ -379,16 +379,21 @@ local function apply(context, work)
     local seenDec = {}
     local counts = { ai = 0, dec = 0, flags = 0, flagKept = 0, starsKept = 0, captionLeft = 0,
                      captionRepaired = 0, captionRepairLeft = 0,
-                     peoplePhotos = 0, peopleAdded = 0, peopleRemoved = 0 }
+                     peoplePhotos = 0, peopleAdded = 0, peopleRemoved = 0, changed = 0 }
 
+    -- applyOne and applyPeople return whether they wrote anything to the photo at all. That is what
+    -- `changed` in the progress and completed events counts: a run over the whole catalog reports how
+    -- many photos it looked at (`total`/`processed`) and how many it actually altered (DAN-427).
     local function applyOne(photo, s)
         local ai, dec = s.ai, s.dec
+        local wrote = false
         local folder, fname = s.key:match('^([^/]*)/(.*)$')
         if ai then
             counts.ai = counts.ai + 1
             for _, kw in ipairs(ai.keywords) do
                 if kw ~= '' then
                     try(string.format('addKeyword(%q)', kw), s.key, function() photo:addKeyword(keywordFor(kw)) end)
+                    wrote = true
                 end
             end
         end
@@ -410,28 +415,34 @@ local function apply(context, work)
             if fa == 'set' then
                 try('setRawMetadata(pickStatus)', s.key, function() photo:setRawMetadata('pickStatus', dec.pick) end)
                 counts.flags = counts.flags + 1
+                wrote = true
             end
             if fm ~= mineFlag then
                 try('setPropertyForPlugin(cullFlag)', s.key, function()
                     photo:setPropertyForPlugin(_PLUGIN, 'cullFlag', fm and tostring(fm) or nil)
                 end)
+                wrote = true
             end
             sa, sm = Core.decideStars(starsNow, mineStars, dec.stars)
             if sa == 'set' then
                 local value = (dec.stars or 0) > 0 and dec.stars or nil
                 try('setRawMetadata(rating)', s.key, function() photo:setRawMetadata('rating', value) end)
+                wrote = true
             end
             if sm ~= mineStars then
                 try('setPropertyForPlugin(cullStars)', s.key, function()
                     photo:setPropertyForPlugin(_PLUGIN, 'cullStars', sm and tostring(sm) or nil)
                 end)
+                wrote = true
             end
             if burstKw and fa ~= 'kept' then
                 if dec.note ~= '' then
                     try('addKeyword(Burst reject)', s.key, function() photo:addKeyword(burstKw) end)
-                else
+                    wrote = true
+                elseif LrTasks.pcall(function() photo:removeKeyword(burstKw) end) then
                     -- Non-fatal: most photos never had it, and a no-op removal must not stop the sync.
-                    LrTasks.pcall(function() photo:removeKeyword(burstKw) end)
+                    -- A removal that fails is one that had nothing to take off, so it wrote nothing.
+                    wrote = true
                 end
             end
         end
@@ -468,9 +479,11 @@ local function apply(context, work)
         end
         if newCap ~= s.caption then
             try('setRawMetadata(caption)', s.key, function() photo:setRawMetadata('caption', newCap) end)
+            wrote = true
         end
         if store ~= s.aiCaption then
             try('setPropertyForPlugin(aiCaption)', s.key, function() photo:setPropertyForPlugin(_PLUGIN, 'aiCaption', store) end)
+            wrote = true
         end
 
         if status == 'kept_edited' or status == 'kept_unknown' then
@@ -478,7 +491,7 @@ local function apply(context, work)
             receipt[#receipt + 1] = Core.receiptLine(folder, fname, 'caption_left',
                 status == 'kept_edited' and 'you edited the AI sentence' or 'caption not written by this plugin')
         end
-        if not dec then return end
+        if not dec then return wrote end
         if fa == 'kept' then
             counts.flagKept = counts.flagKept + 1
             receipt[#receipt + 1] = Core.receiptLine(folder, fname, 'your_flag_kept',
@@ -491,29 +504,35 @@ local function apply(context, work)
             receipt[#receipt + 1] = Core.receiptLine(folder, fname, 'your_stars_kept',
                 tostring(starsNow) .. ' stars', dec.version)
         end
+        return wrote
     end
 
     -- Add the names the photo lacks, remove only the ones this plugin set before, and remember the
     -- names now wanted. The plan came from Core.peoplePlan, so nothing here decides what to remove.
     local function applyPeople(photo, s, plan)
+        local wrote = false
         for _, name in ipairs(plan.add) do
             try(string.format('addKeyword(People > %q)', name), s.key, function()
                 photo:addKeyword(personKeyword(name))
             end)
+            wrote = true
         end
         for _, name in ipairs(plan.remove) do
             try(string.format('removeKeyword(People > %q)', name), s.key, function()
                 photo:removeKeyword(plan.objs[name:lower()])
             end)
+            wrote = true
         end
         if plan.store ~= s.peopleSet then
             try('setPropertyForPlugin(peopleSet)', s.key, function()
                 photo:setPropertyForPlugin(_PLUGIN, 'peopleSet', plan.store)
             end)
+            wrote = true
         end
         counts.peoplePhotos = counts.peoplePhotos + 1
         counts.peopleAdded = counts.peopleAdded + #plan.add
         counts.peopleRemoved = counts.peopleRemoved + #plan.remove
+        return wrote
     end
 
     local i = 1
@@ -523,15 +542,18 @@ local function apply(context, work)
         catalog:withWriteAccessDo('Sync with Culling Bay', function()
             for idx = i, batchEnd do
                 local s = targets[idx]
-                if s.ai or s.dec or s.repair then applyOne(photos[idx], s) end
-                if peoplePlan[idx] then applyPeople(photos[idx], s, peoplePlan[idx]) end
+                local wrote = false
+                if s.ai or s.dec or s.repair then wrote = applyOne(photos[idx], s) end
+                if peoplePlan[idx] then wrote = applyPeople(photos[idx], s, peoplePlan[idx]) or wrote end
+                if wrote then counts.changed = counts.changed + 1 end
             end
         end, { timeout = 60 })
         progress:setPortionComplete(batchEnd, total)
         progress:setCaption(string.format('%d / %d photos (%d AI, %d phone, %d people)',
             batchEnd, total, counts.ai, counts.dec, counts.peoplePhotos))
-        work.emit('progress', { processed = batchEnd, total = total, ai_applied = counts.ai,
-                                phone_applied = counts.dec, people_photos_changed = counts.peoplePhotos })
+        work.emit('progress', { processed = batchEnd, total = total, changed = counts.changed,
+                                ai_applied = counts.ai, phone_applied = counts.dec,
+                                people_photos_changed = counts.peoplePhotos })
         LrTasks.yield()  -- only safe between batches, outside write access
         i = batchEnd + 1
     end
@@ -625,7 +647,7 @@ local function apply(context, work)
         or ('Could not write the catalog file for Culling Bay: ' .. tostring(cinfo))
     if work.remote then
         work.emit('completed', {
-            catalog_path = work.catalogPath, total = total, processed = i - 1,
+            catalog_path = work.catalogPath, total = total, processed = i - 1, changed = counts.changed,
             ai_rows = work.aiRows, ai_applied = counts.ai,
             phone_rows = decRows, phone_applied = counts.dec,
             flags_set = counts.flags, flags_kept = counts.flagKept, stars_kept = counts.starsKept,

@@ -6,13 +6,15 @@ import UIKit
 /// the photo, why it may not be on the phone, and what to do about it. It asks the PC (read only) and
 /// falls back to the file name alone when the PC does not answer. Nothing here changes a pick, imports a
 /// RAW or touches Lightroom; "Open Lightroom" only launches the app, because Lightroom has no link to a
-/// photo or a search.
+/// photo or a search — and it is only shown when the phone says one of the candidate schemes opens an
+/// app (DAN-427: `lightroom://` is not a documented scheme, so it is never promised).
 struct FindInLightroomSheet: View {
     @Environment(AppServices.self) private var services
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
     @State private var loader: FindInLightroomLoader
     @State private var copied = false
+    @State private var lightroomApp: URL?
 
     init(subject: FindInLightroomSubject, client: CullingBayClient) {
         _loader = State(initialValue: FindInLightroomLoader(subject: subject) { try await client.findInLightroom($0) })
@@ -42,6 +44,7 @@ struct FindInLightroomSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
             .task { await loader.load() }
+            .onAppear { lightroomApp = LightroomAppLink.firstOpenable { UIApplication.shared.canOpenURL($0) } }
         }
     }
 
@@ -51,6 +54,9 @@ struct FindInLightroomSheet: View {
             Text(model.queryText)
                 .font(.title2.monospaced().weight(.semibold))
                 .textSelection(.enabled)
+            if let note = model.extensionNote {
+                Text(note).font(.caption).foregroundStyle(.secondary)
+            }
             if let line = model.captureLine {
                 Text(line + (model.fileName.map { " · \($0)" } ?? ""))
                     .font(.subheadline).foregroundStyle(.secondary)
@@ -63,12 +69,14 @@ struct FindInLightroomSheet: View {
                     Label(copied ? "Copied" : "Copy name", systemImage: copied ? "checkmark" : "doc.on.doc")
                 }
                 .buttonStyle(.borderedProminent)
-                Button {
-                    openURL(FindInLightroomModel.lightroomURL)
-                } label: {
-                    Label("Open Lightroom", systemImage: "arrow.up.forward.app")
+                if let app = lightroomApp {      // only when the phone opens one of the schemes
+                    Button {
+                        openURL(app)
+                    } label: {
+                        Label("Open Lightroom", systemImage: "arrow.up.forward.app")
+                    }
+                    .buttonStyle(.bordered)
                 }
-                .buttonStyle(.bordered)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
