@@ -5,8 +5,9 @@ Prioritized backlog first, **shipped** at the bottom. Priorities weigh value × 
 for context is `bc0bda2`.
 
 **Order:** P2 `--reprocess-stale` · P3 prompt-wording pass · P4 semantic search ·
-P5 prompt→version changelog · P6 DB reconciliation.
-**Shipped:** prompt+harness versioning · star-tier remap · derive() fix + `rederive`.
+P6 DB reconciliation.
+**Shipped:** prompt+harness versioning · [P5 prompt→version changelog](#p5-prompt-version-changelog) ·
+star-tier remap · derive() fix + `rederive`.
 
 ---
 
@@ -60,14 +61,9 @@ separate pass; ship text-first. Complementary to `phash` (near-duplicates / burs
 
 ---
 
-## P5 — Prompt→version changelog
-
-Trivial, do-whenever: a human-readable note mapping each `prompt_version` hash → what changed and why.
-The `prompts` table already stores the exact text; this is just for readability / ordering.
-
----
-
 ## P6 — Reconcile to one DB
+
+**Shipped (2026-12-11, DAN-14):** `trial_out/trial.db` is the canonical path and the default everywhere; `photo_cull.py` `DB_DEFAULT`/`CSV_DEFAULT` and the README moved to it, and `review/server.py` derives `--annotations` as `annotations.db` beside `--db` (option a below). Guarded by `review/tests/test_default_paths.py`. The text below is the original spec.
 
 **Value: medium (clarity / less foot-gun). Cost: low.** Goal: **one** canonical cull DB — no
 `cull.db`-vs-`trial_out/trial.db` split. Today the code defaults (`DB_DEFAULT`/`CSV_DEFAULT` in
@@ -108,6 +104,20 @@ prompt text, so analysis-equivalent to `bc0bda2`):
 UPDATE images SET prompt_version='99ac55d6344e', harness_version='c5e2958'
 WHERE status='ok' AND prompt_version IS NULL;
 ```
+
+### P5 prompt version changelog
+
+The prompt hash is the first 12 hex characters of SHA-256 of the exact UTF-8 `VLM_PROMPT` string in
+`photo_cull.py`. The `prompts` table stores the exact text and first-seen time for registered
+versions. The first Git commit and first registry entry record different events.
+
+| Prompt hash | First Git commit | First seen in `prompts` (UTC) | What changed and why |
+| --- | --- | --- | --- |
+| `5d12ca2ad89c` | `d84c57b` (2026-07-07) | — | Initial first-pass prompt for visible photo content and composition. Technical quality was measured separately. This version predates database stamping, so its hash was reconstructed from Git. |
+| `99ac55d6344e` | `2818c84` (2026-07-11) | 2026-07-12 | A 25-frame review found invented place names, false blink flags, inflated aesthetic scores, and missed wires. Required visible evidence for specific names, limited blink flags to clear blinks by the main subject, anchored the aesthetic scale, excluded filler tags, prompted for easily missed distractions, and added sports and night scenes. |
+| `f2417791aa47` | `27a3c1a` (2026-10-10) | 2026-08-16 | Added activity, indoor/outdoor, time of day, animals, content type, and short legible text to enrich search and downstream metadata. The registry already held the exact text before the October commit. |
+
+The culler source at `f4018ba` uses `f2417791aa47`.
 
 ### derive() CV-gate fix + `keep_hint` + `rederive` (2026-07-14)
 

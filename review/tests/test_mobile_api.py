@@ -2353,6 +2353,29 @@ class PipelineHealthWatcher(HealthFixture):
         self.assertIn("Ingest export failing", [a["title"] for a in d["alerts"]])
 
 
+class PipelineHealthMisplaced(HealthFixture):
+    """Photos outside YYYY/YYYY-MM-DD/<file> (e.g. a nested 2026/2026/2026-12-05 import) raise
+    a pipeline-health alert; standard folders and the legacy 2022/PNGs folder do not."""
+
+    def test_standard_and_legacy_folders_are_clean(self):
+        self.add("2026/2026-10-01", n=2, status="ok")
+        self.add("2022/PNGs", n=2, status="ok")
+        d = self.health()
+        self.assertIsNone(self.alert(d, "in wrong folder"))
+
+    def test_nested_or_mismatched_folders_alert(self):
+        self.add("2026/2026/2026-12-05", n=3, status="ok")
+        self.add("2025/2026-12-05", n=1, status="ok")
+        d = self.health()
+        a = self.alert(d, "in wrong folder")
+        self.assertIsNotNone(a)
+        self.assertEqual(a["level"], "warn")
+        self.assertEqual(a["title"], "4 photos in wrong folder")
+        self.assertIn("3 in 2026/2026/2026-12-05", a["detail"])
+        self.assertIn("1 in 2025/2026-12-05", a["detail"])
+        self.assertTrue(a["fix"])
+
+
 class PanoramaConfirmation(unittest.TestCase):
     def setUp(self):
         self.world = World(days={})
