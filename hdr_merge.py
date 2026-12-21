@@ -672,10 +672,14 @@ def merge_bracket_to_dng(raw_paths: list[Path], out_path: Path, device: str = "c
     write_compressed_float16_dng(out_path, hdr_cam, ref)
     t_write = time.perf_counter() - t_w
 
-    from review.hdr_render import save_pair
+    from review.hdr_render import drop_assets, save_pair
     from review.hdr_evidence import summarize
     key = save_pair(ref.img, hdr_cam, ref.as_shot_neutral, ref.rgb_xyz_matrix)
-    stats["inspection"] = summarize(evidence, key, stats["excluded"])
+    try:
+        stats["inspection"] = summarize(evidence, key, stats["excluded"])
+    except BaseException:
+        drop_assets(key)
+        raise
     stats["decode_s"] = round(t_decode, 2)
     stats["write_dng_s"] = round(t_write, 2)
     stats["total_s"] = round(time.perf_counter() - t_total, 2)

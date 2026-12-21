@@ -1503,7 +1503,9 @@ def process_one(client, path: Path, fast: bool, parent_workflow: "str | None" = 
 def cluster_bursts(conn: sqlite3.Connection, burst_gap: float):
     rows = conn.execute(
         "SELECT path, capture_ts, sharpness, aesthetic, phash, base_verdict, camera "
-        "FROM images WHERE status='ok' ORDER BY capture_ts, filename"
+        # A staged merge is ok but was never judged. It has no verdict to label, and must not
+        # join or split the burst its own source frames form.
+        "FROM images WHERE status='ok' AND base_verdict IS NOT NULL ORDER BY capture_ts, filename"
     ).fetchall()
 
     burst_id = 0
@@ -2246,7 +2248,8 @@ def cmd_rederive(args):
     before = base_dist()
     rows = conn.execute(
         "SELECT path, base_verdict, sharpness, exposure_flag, blown_pct, aesthetic, scene, "
-        "people_count, eyes_closed, keep_hint, issues, subject FROM images WHERE status='ok'"
+        "people_count, eyes_closed, keep_hint, issues, subject FROM images "
+        "WHERE status='ok' AND base_verdict IS NOT NULL"     # staged merges were never judged
     ).fetchall()
     for r in rows:
         # keep_hint wasn't persisted before P1. If unknown, INFER it from the existing verdict:

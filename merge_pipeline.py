@@ -16,6 +16,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from review import previews, stacks, panorama
+from review.hdr_render import drop_assets, inspection_key
 
 ROOT = Path(__file__).resolve().parent
 VERSIONS = {"hdr": "hdr-v2", "pano": "pano-v4"}
@@ -151,28 +152,33 @@ def _folder_candidates(conn, folder, measure, redo=()):
 
 @contextmanager
 def _gpu_lease(enabled):
+    """Yield the device to merge on. Without a grant (busy, down, or not allowed) that is the CPU:
+    slower, but it neither fails the merge nor takes the card from whoever holds it."""
     # Only acquisition can fall back. Never run a failed merge twice.
     with ExitStack() as stack:
-        lease = None
+        lease, device = None, "cuda"
         if enabled:
             try:
                 import gpu_queue
                 lease = stack.enter_context(gpu_queue.lease(
-                    "photo-review", "photo-export.v1", priority="standard",
-                    timeout=gpu_queue.INGEST_ACQUIRE_TIMEOUT, on_unavailable="bypass",
+                    "photo-ingest", "photo-merge.v1", priority="background",
+                    timeout=gpu_queue.INGEST_ACQUIRE_TIMEOUT, on_unavailable="skip",
                 ))
-            except (ImportError, OSError) as exc:
-                log.warning("GPU scheduler unavailable, running directly (%s)", exc)
+            except Exception as exc:  # noqa: BLE001 - every scheduler refusal has its own type
+                log.warning("No GPU grant, merging on the CPU (%s: %s)", type(exc).__name__, exc)
+                device = "cpu"
         if lease is not None:
+            if lease.skipped:
+                device = "cpu"
             lease.check_active()
-        yield
+        yield device
         if lease is not None:
             lease.finish("ok", "unknown", 1)
 
 
-def _hdr(paths, output):
+def _hdr(paths, output, device="cuda"):
     from hdr_merge import merge_bracket_to_dng
-    return merge_bracket_to_dng(paths, output)
+    return merge_bracket_to_dng(paths, output, device=device)
 
 
 def _pano(paths, output):
@@ -186,7 +192,8 @@ def _pano(paths, output):
         log.warning("Hugin panorama failed for %s, using the OpenCV stitcher (%s)", output, reason)
         Path(output).unlink(missing_ok=True)
     from pano_merge import stitch_panorama_16bit_dng
-    stats = stitch_panorama_16bit_dng(paths, output, half_size=True) or {}
+    # No GPU lease is held for a panorama, so the fallback stays off the card too.
+    stats = stitch_panorama_16bit_dng(paths, output, half_size=True, device="cpu") or {}
     return dict(stats, pipeline="opencv-fallback", hugin_error=reason)
 
 
@@ -236,9 +243,12 @@ def publish_staged(conn, tmp, staged, update):
 def _stage(conn, candidate, staged, merge_fn, use_gpu_lease):
     staged.parent.mkdir(parents=True, exist_ok=True)
     tmp = staged.with_name(staged.name + ".tmp.dng")
+    stats = {}
     try:
-        with _gpu_lease(use_gpu_lease):
-            stats = merge_fn(candidate["source_paths"], tmp) or {}
+        # Panoramas are stitched on the CPU, so they never queue for the card.
+        with _gpu_lease(use_gpu_lease and candidate["kind"] == "hdr") as device:
+            on = {"device": device} if device != "cuda" else {}
+            stats = merge_fn(candidate["source_paths"], tmp, **on) or {}
             if stats.get("ok") is False:
                 raise RuntimeError(stats.get("error") or "Merge failed")
             if stats.get("dng_path") == str(tmp):
@@ -251,6 +261,7 @@ def _stage(conn, candidate, staged, merge_fn, use_gpu_lease):
             conn, candidate, staged, stats_json=stats_json, info=info))
     except BaseException:
         tmp.unlink(missing_ok=True)
+        drop_assets((stats.get("inspection") or {}).get("key"))
         raise
     return stats_json, info
 
@@ -316,6 +327,9 @@ def run_merge_for_folder(conn, folder, inbox_dir, *, measure=None, dry_run=False
     preview_fn = preview_fn or _preview
     for candidate in candidates:
         staged = stage_output_path(Path(inbox_dir), folder, candidate["output_file"])
+        replaced = conn.execute(
+            "SELECT stats_json FROM merges WHERE kind=? AND folder=? AND source_key=?",
+            (candidate["kind"], candidate["folder"], candidate["source_key"])).fetchone()
         try:
             stats_json, info = _stage(conn, candidate, staged, merge_fns[candidate["kind"]], use_gpu_lease)
         except Exception as exc:
@@ -326,11 +340,13 @@ def run_merge_for_folder(conn, folder, inbox_dir, *, measure=None, dry_run=False
             summary["errors"] += 1
             continue
         summary["ok"] += 1
+        if replaced:
+            drop_assets(inspection_key(replaced[0]))
         # Previews are keyed by path, and a redo writes the same path: drop the old merge's.
         for edge in previews.SIZES.values():
             previews.preview_path(cache_dir, str(staged), edge).unlink(missing_ok=True)
         try:
-            key = json.loads(stats_json).get("inspection", {}).get("key")
+            key = inspection_key(stats_json)
             if candidate["kind"] == "hdr" and key and preview_fn is _preview:
                 from PIL import Image
                 from review.hdr_render import asset_dir
@@ -346,27 +362,41 @@ def run_merge_for_folder(conn, folder, inbox_dir, *, measure=None, dry_run=False
 
 
 def reconcile_moved_merges(conn, folder) -> int:
-    """Keep the final image row if indexed, otherwise move the staged row in place."""
+    """Keep the final image row if indexed, otherwise move the staged row in place.
+
+    The full-size HDR comparison pictures are for deciding before the import, so they go once the
+    merge is in the library. The measurements in stats_json stay; only their key is removed."""
     ensure_merges_schema(conn)
     folder = str(Path(folder))
     pending = conn.execute("""
-        SELECT id, output_file, staged_path FROM merges
+        SELECT id, output_file, staged_path, stats_json FROM merges
         WHERE folder=? AND final_path IS NULL AND status='ok'
     """, (folder,)).fetchall()
     moved = 0
+    finished = []
     with conn:
-        for merge_id, filename, staged in pending:
+        for merge_id, filename, staged, stats_json in pending:
             final = str(Path(folder) / filename)
-            indexed = conn.execute("SELECT 1 FROM images WHERE path=?", (final,)).fetchone()
+            indexed = conn.execute("SELECT status FROM images WHERE path=?", (final,)).fetchone()
             if not indexed and not Path(final).is_file():
                 continue
+            if indexed and indexed[0] != "ok":
+                continue    # not readable yet: the staged row is the only one the app can show
             if staged and staged != final:
                 if indexed:
                     conn.execute("DELETE FROM images WHERE path=?", (staged,))
                 else:
                     conn.execute("UPDATE images SET path=? WHERE path=?", (final, staged))
             conn.execute("UPDATE merges SET final_path=? WHERE id=?", (final, merge_id))
+            key = inspection_key(stats_json)
+            if key:
+                stats = json.loads(stats_json)
+                del stats["inspection"]["key"]
+                conn.execute("UPDATE merges SET stats_json=? WHERE id=?", (json.dumps(stats), merge_id))
+                finished.append(key)
             moved += 1
+    for key in finished:    # after the commit, so no row ever names pictures that are gone
+        drop_assets(key)
     return moved
 
 

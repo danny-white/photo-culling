@@ -1003,10 +1003,11 @@ def write_linear_dng_16bit(
 # ---------------------------------------------------------------------------
 # 7. Full End-to-End 16-Bit GPU Linear DNG Panorama Pipeline
 # ---------------------------------------------------------------------------
-def stitch_panorama_16bit_dng(arw_paths: list[Path], out_dng: Path, half_size: bool = True) -> dict:
+def stitch_panorama_16bit_dng(arw_paths: list[Path], out_dng: Path, half_size: bool = True,
+                              device: str = "cuda") -> dict:
     """Stitch frames in shot order and return JSON-serializable merge statistics."""
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    return _stitch(arw_paths, out_dng, half_size, device)
+    return _stitch(arw_paths, out_dng, half_size,
+                   torch.device(device if torch.cuda.is_available() else "cpu"))
 
 
 def _stitch(arw_paths: list[Path], out_dng: Path, half_size: bool, device: torch.device) -> dict:

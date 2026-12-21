@@ -1,4 +1,5 @@
 """Exercise stack selection and DNG bookkeeping without a GPU or a live photo library."""
+import contextlib
 import json
 import os
 import sqlite3
@@ -282,8 +283,9 @@ class PipelineTests(unittest.TestCase):
             tmp.write_bytes(b"full-size")
             return {"ok": True, "weak_frames": [1], "frames_used": 3}
 
-        with patch.object(pipeline, "_gpu_lease", return_value=pipeline._gpu_lease(False)):
+        with patch.object(pipeline, "_gpu_lease") as lease:
             panorama.render(self.conn, self.inbox, job, render, self.cache)
+        lease.assert_not_called()
         self.assertEqual(path.read_bytes(), b"full-size")
         updated = panorama.lookup(self.conn, rowid)
         self.assertEqual(updated["source_key"], record["source_key"])
@@ -301,7 +303,7 @@ class PipelineTests(unittest.TestCase):
         legacy = types.SimpleNamespace(stitch_panorama_16bit_dng=Mock(return_value={"ok": True, "frames_used": 3}))
         with patch.dict(sys.modules, pano_hugin=hugin, pano_merge=legacy):
             stats = pipeline._pano(["a", "b", "c"], out)
-        legacy.stitch_panorama_16bit_dng.assert_called_once_with(["a", "b", "c"], out, half_size=True)
+        legacy.stitch_panorama_16bit_dng.assert_called_once_with(["a", "b", "c"], out, half_size=True, device="cpu")
         self.assertEqual(stats, {"ok": True, "frames_used": 3, "pipeline": "opencv-fallback",
                                  "hugin_error": "alignment diverged"})
         good = types.SimpleNamespace(stitch_panorama_dng=Mock(return_value={"ok": True, "pipeline": "hugin"}))
@@ -364,14 +366,60 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual((pano["status"], pano["error_msg"]), ("error", "no matches"))
         self.assertEqual(self.preview.call_count, 1)
 
-    def test_unavailable_scheduler_and_default_preview(self):
-        with patch("gpu_queue.lease", side_effect=ImportError("scheduler missing")) as lease, \
-                patch.object(pipeline.previews, "ensure_previews", create=True) as preview, \
-                self.assertLogs(pipeline.log, "WARNING"):
-            result = self.run_folder(use_gpu_lease=True, preview_fn=None)
-        self.assertEqual(result["ok"], 2)
-        self.assertEqual(lease.call_count, 2)
-        self.assertEqual(preview.call_count, 2)
+    def test_refused_or_missing_scheduler_merges_on_the_cpu(self):
+        import gpu_queue
+        import types
+
+        class ForbiddenError(Exception):
+            pass
+
+        def refused(*args, **kwargs):
+            raise ForbiddenError("priority_or_profile_forbidden")
+
+        for cause in (dict(side_effect=refused), dict(side_effect=ImportError("scheduler missing")),
+                      dict(side_effect=lambda *a, **k: contextlib.nullcontext(gpu_queue._NullLease(skipped=True)))):
+            devices = []
+
+            def hdr(paths, tmp, device="cuda"):
+                devices.append(device)
+                return write_dng(paths, tmp)
+            with self.subTest(cause=cause), patch("gpu_queue.lease", **cause), \
+                    patch.object(pipeline.previews, "ensure_previews", create=True) as preview:
+                result = self.run_folder(use_gpu_lease=True, preview_fn=None, hdr_fn=hdr, redo=("hdr", "pano"))
+                self.assertEqual((result["ok"], result["errors"]), (2, 0))
+                self.assertEqual(devices, ["cpu"])
+                self.assertEqual(preview.call_count, 2)
+
+    def test_only_hdr_asks_for_the_gpu_and_as_ingest(self):
+        granted = Mock(skipped=False)
+        with patch("gpu_queue.lease", side_effect=lambda *a, **k: contextlib.nullcontext(granted)) as lease:
+            self.assertEqual(self.run_folder(use_gpu_lease=True)["ok"], 2)
+        lease.assert_called_once()
+        self.assertEqual(lease.call_args.args, ("photo-ingest", "photo-merge.v1"))
+        self.assertEqual(lease.call_args.kwargs["priority"], "background")
+        granted.finish.assert_called_once_with("ok", "unknown", 1)
+
+    def test_comparison_pictures_of_failed_and_replaced_merges_are_deleted(self):
+        from review import hdr_render
+        assets = self.inbox.parent / "assets"
+        keys = iter(c * 32 for c in "abcdef")
+
+        def hdr(paths, tmp):
+            key = next(keys)
+            (assets / key).mkdir(parents=True)
+            return dict(write_dng(paths, tmp), inspection={"key": key})
+
+        def left():
+            return sorted(p.name[0] for p in assets.iterdir())
+        with patch.object(hdr_render, "ASSETS", assets):
+            with patch.object(pipeline.os, "replace", side_effect=OSError("inbox gone")), \
+                    self.assertLogs(pipeline.log, "ERROR"):
+                self.assertEqual(self.run_folder(hdr_fn=hdr)["errors"], 2)
+            self.assertEqual(left(), [])
+            self.assertEqual(self.run_folder(hdr_fn=hdr)["ok"], 2)
+            self.assertEqual(left(), ["b"])
+            self.assertEqual(self.run_folder(hdr_fn=hdr, redo=("hdr",))["ok"], 1)
+            self.assertEqual(left(), ["c"])
 
     def test_reconcile_disk_and_already_indexed_file(self):
         self.run_folder()

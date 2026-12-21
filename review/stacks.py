@@ -604,7 +604,7 @@ def _hdr_value_of(source_frames: list[dict], stats_json: str | None) -> dict:
     info = stats.get("inspection")
     result = dict(base_id=base["id"], base_blown_pct=base.get("blown_pct"),
                   base_crushed_pct=base.get("crushed_pct"), hdr_max=stats.get("hdr_max"))
-    if not isinstance(info, dict) or not info.get("key"):
+    if not isinstance(info, dict) or "recovered_pct" not in info:
         # A camera JPEG and a single peak cannot establish recovered detail.
         return dict(result, verdict="optional", summary="Preview only · recovery unknown")
     highlight = info["recovered_pct"] >= .1
@@ -624,7 +624,10 @@ def _hdr_value_of(source_frames: list[dict], stats_json: str | None) -> dict:
         summary.append("Little gain over base")
     if warning:
         summary.insert(0, "Check alignment" if info["excluded_count"] else "Check merge")
-    return dict(result, verdict=verdict, summary=" · ".join(summary), warning=warning, inspection=info)
+    result.update(verdict=verdict, summary=" · ".join(summary), warning=warning)
+    # The key goes when the merge is imported and its comparison pictures are deleted. The apps
+    # read `inspection` as "those pictures exist", and use the ordinary previews without it.
+    return dict(result, inspection=info) if info.get("key") else result
 
 
 def attach_merges(day_stacks: list[dict], merges_by_key: dict[tuple[str, str], dict] | None = None) -> list[dict]:

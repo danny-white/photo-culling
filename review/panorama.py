@@ -141,7 +141,7 @@ def enqueue(directory, rowid, revision, included, full):
 
 
 def render(db, inbox, job, stitch, cache_dir):
-    from merge_pipeline import _gpu_lease, publish_staged
+    from merge_pipeline import publish_staged
     record = lookup(db, job["id"])
     ids = validate(record, job, inbox)
     folder = Path(record["folder"])
@@ -152,8 +152,8 @@ def render(db, inbox, job, stitch, cache_dir):
     staged = Path(record["staged_path"])
     tmp = staged.with_name(f".{uuid.uuid4().hex}.tmp.dng")
     try:
-        with _gpu_lease(True):
-            stats = stitch(paths, tmp, half_size=not job["full"])
+        # On the CPU, like every panorama, so it never queues for the card.
+        stats = stitch(paths, tmp, half_size=not job["full"])
         if not stats.get("ok") or not tmp.stat().st_size:
             raise ValueError("Incomplete stitch")
         stats.update(included_ids=ids, full=job["full"], dng_path=str(staged))

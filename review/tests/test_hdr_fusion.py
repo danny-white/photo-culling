@@ -92,9 +92,9 @@ class InspectionTests(unittest.TestCase):
         db.executescript("""
             CREATE TABLE images(filename,path);
             INSERT INTO images VALUES ('a','/a'),('b','/b'),('out','/out');
-            CREATE TABLE merges(kind,status,staged_path,final_path,source_ids,stats_json);
+            CREATE TABLE merges(kind,status,staged_path,final_path,source_ids,stats_json,folder,output_file);
             INSERT INTO merges VALUES ('hdr','ok','/out',NULL,'[1,2]',
-              '{"ref_frame":"b","inspection":{"key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}');
+              '{"ref_frame":"b","inspection":{"key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}','/lib','out');
         """)
         key = 'a'*32
         self.assertEqual(lookup(db, 2, key)[1], 'base')

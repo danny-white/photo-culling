@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import uuid
 
 import numpy as np
@@ -16,12 +17,29 @@ from PIL import Image
 
 ASSETS = Path(os.environ.get("CULL_HDR_ASSETS", Path(__file__).resolve().parents[1] / "trial_out/hdr-assets"))
 SHIFTS = {-2.0: "high", 0.0: "normal", 2.5: "low"}
+# Six full-resolution pictures per merge. Quality 97 without chroma subsampling took about 175 MB
+# a merge; this takes about a quarter of that.
+FULL_SIZE = dict(quality=90, subsampling=2)
 
 
 def asset_dir(key):
     if not isinstance(key, str) or not re.fullmatch("[0-9a-f]{32}", key):
         raise ValueError("Invalid HDR revision")
     return ASSETS / key
+
+
+def inspection_key(stats_json):
+    """The revision a merge's stats name, or None."""
+    try:
+        return json.loads(stats_json)["inspection"]["key"]
+    except (TypeError, ValueError, KeyError):
+        return None
+
+
+def drop_assets(key):
+    """Delete one revision's pictures. Only ever a key the caller read from a merge."""
+    if key:
+        shutil.rmtree(asset_dir(key), ignore_errors=True)
 
 
 def transform(base, neutral, matrix):
@@ -72,13 +90,17 @@ def save_pair(base, hdr, neutral, matrix):
     key = uuid.uuid4().hex
     directory = asset_dir(key)
     directory.mkdir(parents=True)
-    for role, linear in (("base", base), ("hdr", hdr)):
-        for ev, suffix in SHIFTS.items():
-            image = render(linear, color, ev)
-            image.save(directory / f"{role}-{suffix}.jpg", quality=97, subsampling=0)
-            if not ev:
-                image.thumbnail((1616, 1616), Image.Resampling.LANCZOS)
-                image.save(directory / f"{role}-view.jpg", quality=93)
+    try:
+        for role, linear in (("base", base), ("hdr", hdr)):
+            for ev, suffix in SHIFTS.items():
+                image = render(linear, color, ev)
+                image.save(directory / f"{role}-{suffix}.jpg", **FULL_SIZE)
+                if not ev:
+                    image.thumbnail((1616, 1616), Image.Resampling.LANCZOS)
+                    image.save(directory / f"{role}-view.jpg", quality=93)
+    except BaseException:
+        drop_assets(key)
+        raise
     return key
 
 
@@ -86,14 +108,15 @@ def lookup(db, rowid, key):
     """Bind an immutable inspection revision to the indexed DNG or its exact base."""
     directory = asset_dir(key)
     row = db.execute("""
-        SELECT i.filename, i.path, m.staged_path, m.final_path, m.stats_json
+        SELECT i.filename, i.path, m.staged_path, m.final_path, m.stats_json,
+               m.folder || '/' || m.output_file
         FROM images i JOIN merges m ON m.kind='hdr' AND m.status='ok'
-        AND (i.path=m.staged_path OR i.path=m.final_path OR
+        AND (i.path=m.staged_path OR i.path=m.final_path OR i.path=m.folder || '/' || m.output_file OR
              EXISTS (SELECT 1 FROM json_each(m.source_ids) WHERE value=i.rowid))
         WHERE i.rowid=? AND json_extract(m.stats_json, '$.inspection.key')=?
     """, (rowid, key)).fetchone()
     if row:
-        if row[1] in (row[2], row[3]):
+        if row[1] in (row[2], row[3], row[5]):
             return directory, "hdr"
         if row[0] == json.loads(row[4])["ref_frame"]:
             return directory, "base"

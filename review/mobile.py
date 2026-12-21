@@ -683,6 +683,60 @@ def make_blueprint(*, db_ro, anno, pc, cache_dir: Path, static_dir: Path, state_
             practice_cache.update(stamp=stamp, items=items, error=error)
             return items, error
 
+    # ---------------------------------------------------------------- merges moved into the library
+    # A merged DNG is culled while it is staged in the inbox. Lightroom then moves the file into
+    # the shoot folder, where it is indexed as a new row. Decisions are kept by path, so they
+    # have to follow it. LIBRARY_COPY is that new path.
+    LIBRARY_COPY = "COALESCE(NULLIF(m.final_path, ''), m.folder || '/' || m.output_file)"
+    IMPORTED = (f"EXISTS (SELECT 1 FROM images i WHERE i.path={LIBRARY_COPY} AND i.status='ok' "
+                "AND i.path IS NOT m.staged_path)")
+    carried_actions: set[str] = set()       # staged paths whose undo history has been moved
+
+    def imported_merges() -> dict[str, str]:
+        """{staged path: library path} for merges whose library copy is indexed."""
+        with contextlib.closing(db_ro()) as con:
+            try:
+                return {r["staged_path"]: r["library"] for r in con.execute(
+                    f"SELECT m.staged_path, {LIBRARY_COPY} library FROM merges m "
+                    f"WHERE m.status='ok' AND m.staged_path IS NOT NULL AND {IMPORTED}")}
+            except sqlite3.OperationalError:       # no merges table yet
+                return {}
+
+    def carry_decisions() -> None:
+        """Move decisions, Lightroom state, the cursor and undo history from a merge's staged path
+        to its library path. Safe to repeat: with nothing left at a staged path it writes nothing."""
+        moves = imported_merges()
+        if not moves:
+            return
+        staged = json.dumps(list(moves))
+        inside = "IN (SELECT value FROM json_each(?))"
+        with lock, contextlib.closing(anno_db()) as con:
+            old = [(table, column, newest, r[0])
+                   for table, column, newest in (("cull_decisions", "path", "decided_at"),
+                                                 ("lr_state", "path", "COALESCE(report_at, seen_at)"),
+                                                 ("cull_days", "cursor_path", None))
+                   for r in con.execute(f"SELECT {column} FROM {table} WHERE {column} {inside}", (staged,))]
+            uncarried = moves.keys() - carried_actions
+            if not old and not uncarried:
+                return
+            with con:
+                con.execute("BEGIN IMMEDIATE")
+                for table, column, newest, path in old:
+                    if newest:      # both paths have a row: the newer one is what was meant last
+                        both = con.execute(f"SELECT path FROM {table} WHERE path IN (?, ?) "
+                                           f"ORDER BY {newest} DESC, path=? DESC",
+                                           (path, moves[path], moves[path])).fetchall()
+                        for r in both[1:]:
+                            con.execute(f"DELETE FROM {table} WHERE path=?", (r["path"],))
+                    con.execute(f"UPDATE {table} SET {column}=? WHERE {column}=?", (moves[path], path))
+                for a in con.execute("SELECT action_id, before FROM cull_actions WHERE undone=0 AND EXISTS "
+                                     f"(SELECT 1 FROM json_each(before) WHERE key {inside})", (staged,)).fetchall():
+                    before = {moves.get(p, p): dict(row, path=moves.get(p, p)) if row else row
+                              for p, row in json.loads(a["before"]).items()}
+                    con.execute("UPDATE cull_actions SET before=? WHERE action_id=?",
+                                (json.dumps(before), a["action_id"]))
+            carried_actions.update(moves)
+
     # ---------------------------------------------------------------- stacks
     def library_rows():
         con = db_ro()
@@ -713,7 +767,8 @@ def make_blueprint(*, db_ro, anno, pc, cache_dir: Path, static_dir: Path, state_
         try:
             folder = f"{LIBRARY_ROOT}/{day}"
             rows = con.execute(
-                "SELECT * FROM merges WHERE folder=? AND status='ok' ORDER BY created_at DESC, id DESC",
+                f"SELECT m.*, CASE WHEN {IMPORTED} THEN {LIBRARY_COPY} END library FROM merges m "
+                "WHERE folder=? AND status='ok' ORDER BY created_at DESC, id DESC",
                 (folder,),
             ).fetchall()
             current = {}
@@ -724,7 +779,7 @@ def make_blueprint(*, db_ro, anno, pc, cache_dir: Path, static_dir: Path, state_
                     if r["output_file"] in seen:
                         continue
                     seen.add(r["output_file"])
-                current[r["kind"], r["source_key"]] = dict(r)
+                current[r["kind"], r["source_key"]] = dict(r, final_path=r["library"] or r["final_path"])
             return current
         except sqlite3.OperationalError:
             return {}
@@ -752,11 +807,12 @@ def make_blueprint(*, db_ro, anno, pc, cache_dir: Path, static_dir: Path, state_
             rows = [dict(r) for r in con.execute(
                 f"SELECT {ROW_COLS} FROM images WHERE status='ok' AND path >= ? AND path < ?",
                 (prefix, prefix[:-1] + "0"))]   # '0' sorts right after '/': exactly this folder's subtree
-            # Also include inbox-staged merged DNGs belonging to this folder (not yet moved to Pictures)
+            # Also include inbox-staged merged DNGs belonging to this folder (not yet moved to Pictures).
+            # Between the move and the end of ingest both rows exist: show the library one.
             try:
                 staged = [r["staged_path"] for r in con.execute(
-                    "SELECT staged_path FROM merges WHERE folder=? AND status='ok' "
-                    "AND staged_path IS NOT NULL AND (final_path IS NULL OR final_path='')",
+                    "SELECT staged_path FROM merges m WHERE folder=? AND status='ok' "
+                    f"AND staged_path IS NOT NULL AND (final_path IS NULL OR final_path='') AND NOT {IMPORTED}",
                     (f"{LIBRARY_ROOT}/{day}",),
                 )]
             except sqlite3.OperationalError:
@@ -1077,8 +1133,10 @@ def make_blueprint(*, db_ro, anno, pc, cache_dir: Path, static_dir: Path, state_
         """(shoot folder, file name) -> library path: how the plugin's rows map back to files."""
         con = db_ro()
         try:
+            # A merge can be indexed both staged and in the library: the library path wins.
             return {(Path(r["path"]).parent.name, r["filename"]): r["path"]
-                    for r in con.execute("SELECT path, filename FROM images")}
+                    for r in con.execute("SELECT path, filename FROM images ORDER BY path LIKE ? || '/%'",
+                                         (LIBRARY_ROOT,))}
         finally:
             con.close()
 
@@ -1263,6 +1321,7 @@ def make_blueprint(*, db_ro, anno, pc, cache_dir: Path, static_dir: Path, state_
         problem = None
         while True:
             try:
+                carry_decisions()       # first: it needs no NAS, so a missing inbox can't hold it up
                 ingest_receipts()
             except Exception as exc:
                 if str(exc) != problem:
@@ -1273,6 +1332,7 @@ def make_blueprint(*, db_ro, anno, pc, cache_dir: Path, static_dir: Path, state_
             time.sleep(receipt_poll_s)
 
     bp.ingest_lightroom_reports = ingest_receipts
+    bp.carry_decisions = carry_decisions
     if receipt_poll_s is not None:
         threading.Thread(target=receipt_worker, daemon=True, name="lightroom-receipts").start()
 
@@ -1510,6 +1570,7 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
             rows = day_rows(day)
         if not rows:
             return jsonify({"error": "no such day"}), 404
+        carry_decisions()
         with perf.stage("stacks"):
             day_stacks = opened_day_stacks(day, rows)
             confirm_panos(day_stacks)
@@ -1590,10 +1651,15 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
         con = db_ro()
         try:
             q = ",".join("?" * len(ids))
-            return {r["rowid"]: r["path"] for r in con.execute(
+            paths = {r["rowid"]: r["path"] for r in con.execute(
                 f"SELECT rowid, path FROM images WHERE rowid IN ({q})", ids)}
         finally:
             con.close()
+        if any(not p.startswith(LIBRARY_ROOT + "/") for p in paths.values()):
+            # A phone that opened the day before the import still sends the staged photo's id.
+            moves = imported_merges()
+            paths = {i: moves.get(p, p) for i, p in paths.items()}
+        return paths
 
     @bp.route("/api/decide", methods=["POST"])
     @guarded
