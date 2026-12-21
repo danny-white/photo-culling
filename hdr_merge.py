@@ -5,7 +5,7 @@ Hardened pipeline:
   1. Parallel camera-native linear RAW decode via LibRaw (rawpy)
   2. Coarse-to-fine 8-DOF Homography alignment on GPU (handles handheld translation, rotation & perspective tilt)
   3. Multi-cue v1_region deghosting (log-luma + chroma + Sobel gradient) with GPU morphology + hole-filling
-  4. Clipped-highlight motion fallback (prefers dark frame where base frame is clipped)
+  4. Reject clipped, occluded and out-of-bounds donors before noise-weighted fusion
   5. Strip-tiled low-VRAM (< 350 MB) linear float32 irradiance merge on GPU
   6. DNG 1.4 tiled 16-bit IEEE float Linear Raw writer with Adobe Deflate (Compression=8) +
      Floating-Point Predictor (Predictor=3, stride=3) + EXIF/lens metadata copy.
@@ -208,15 +208,19 @@ def warp_strip_homography_gpu(mov_np: np.ndarray, H_np: np.ndarray, y0: int, y1:
     sy = grid[0, :, :, 1]
     r0 = max(0, int(np.floor((float(sy.min().item()) + 1.0) * 0.5 * H)) - 4)
     r1 = min(H, int(np.ceil((float(sy.max().item()) + 1.0) * 0.5 * H)) + 4)
-    src_h = max(2, r1 - r0)
+    if r1 - r0 < 2:
+        return (torch.zeros((1, 3, sh, W), device=dev),
+                torch.zeros((1, 1, sh, W), device=dev, dtype=torch.bool))
+    src_h = r1 - r0
     sy_pix = (sy + 1.0) * 0.5 * H - 0.5
     sy_local = (sy_pix - r0 + 0.5) * (2.0 / src_h) - 1.0
     local_grid = torch.stack([grid[0, :, :, 0], sy_local], dim=-1).unsqueeze(0)
 
     sub = torch.from_numpy(np.ascontiguousarray(mov_np[r0:r1])).permute(2, 0, 1).unsqueeze(0).to(dev)
     warped = F.grid_sample(sub, local_grid, mode="bilinear", padding_mode="border", align_corners=False)
-    del sub, grid, local_grid, sy, sy_pix, sy_local
-    return warped
+    del sub, local_grid, sy, sy_pix, sy_local
+    valid = (grid.abs() <= grid.new_tensor([1 - 1 / W, 1 - 1 / H]) + 1e-6).all(dim=-1)
+    return warped, valid.unsqueeze(1)
 
 
 def gpu_disk_dilate(mask: torch.Tensor, radius: int) -> torch.Tensor:
@@ -297,7 +301,34 @@ def compute_v1_region_mask_gpu(
         return mask.squeeze().cpu().numpy()
 
 
-def merge_n_frames_gpu(frames: list[FrameInfo], dev: torch.device) -> tuple[np.ndarray, dict]:
+def alignment_check(H, ref, aligned, original, valid, gain):
+    """Reject unsupported warps and large photometric disagreements on static detail."""
+    corners = np.array([[-1,-1,1],[-1,1,1],[1,-1,1],[1,1,1]]) @ H.T
+    if not np.isfinite(corners).all() or np.min(corners[:,2]) < .75 or np.linalg.det(H) <= 0:
+        return "invalid transform"
+    if np.max(np.abs(corners[:,:2] / corners[:,2:] - np.array([[-1,-1],[-1,1],[1,-1],[1,1]]))) > .22:
+        return "insufficient overlap"
+    if valid.sum() < max(64, .001 * ref.numel()):
+        return "insufficient common tones"
+    r = torch.log1p(ref * 32)
+    residual = (r - torch.log1p(aligned * gain * 32)).abs()
+    baseline = (r - torch.log1p(original * gain * 32)).abs()
+    detail = valid & (grad_mag(r) > .035)
+    if detail.sum() < 64:
+        return "insufficient texture"
+    after = residual[detail].median().item()
+    before = baseline[detail].median().item()
+    if after > .23 or after > before * 1.2 + .035:
+        return "poor registration"
+    return None
+
+
+def light_ratio(frame, ref):
+    # Effective brightness includes ISO. Shot noise depends on captured light.
+    return 2 ** (frame.ev_log2 - ref.ev_log2) * ref.iso / max(frame.iso, 1)
+
+
+def merge_n_frames_gpu(frames: list[FrameInfo], dev: torch.device, *, evidence=None) -> tuple[np.ndarray, dict]:
     """Align, deghost, and merge N exposure-bracketed frames into a linear float32 HDR image."""
     # Sort darkest -> brightest; choose middle frame as motion reference
     frames = sorted(frames, key=lambda f: f.ev_log2)
@@ -310,6 +341,7 @@ def merge_n_frames_gpu(frames: list[FrameInfo], dev: torch.device) -> tuple[np.n
     ds = 4
     ref_4 = torch.from_numpy(np.ascontiguousarray(base_np[::ds, ::ds])).permute(2, 0, 1).unsqueeze(0).to(dev)
 
+    skipped = {}
     aligned_meta = []  # per non-ref frame: (frame_idx, H_np, gain, ev_rel, mask_q, shift_info)
     for idx, fr in enumerate(frames):
         if idx == ref_idx:
@@ -333,6 +365,12 @@ def merge_n_frames_gpu(frames: list[FrameInfo], dev: torch.device) -> tuple[np.n
         else:
             gain = nom_gain
 
+        overlap = (grid4.abs() < .999).all(dim=-1).unsqueeze(1)
+        usable = overlap & (r_y > .006) & (r_y < .85) & (m_y > .002) & (m_y < .85)
+        issue = alignment_check(H_np, r_y, m_y, luma(m4), usable, gain)
+        if issue:
+            skipped[fr.path.name] = issue
+            continue
         m4_max = m4_al.max(dim=1, keepdim=True).values
         mask_q = compute_v1_region_mask_gpu(ref_4, m4_al * gain, m4_max, is_brighter=(ev_rel > 0))
         del m4, m4_al, grid4
@@ -340,62 +378,69 @@ def merge_n_frames_gpu(frames: list[FrameInfo], dev: torch.device) -> tuple[np.n
 
     del ref_4
     torch.cuda.empty_cache()
-    torch.cuda.synchronize()
+    if dev.type == "cuda": torch.cuda.synchronize()
     t_align_mask = time.perf_counter() - t0
 
     # Strip-tiled full-res GPU merge (< 350 MB VRAM)
     t1 = time.perf_counter()
     hdr_np = np.empty_like(base_np)
-    n_strips = 8
-    strip_h = (H + n_strips - 1) // n_strips
+    strip_h = 384
     pad = 8
     mask_tensors = {idx: torch.from_numpy(mq).unsqueeze(0).unsqueeze(0).to(dev) for idx, _, _, _, mq, _ in aligned_meta}
 
     with torch.no_grad():
-        for i in range(n_strips):
-            y0 = i * strip_h
-            y1 = min(H, (i + 1) * strip_h)
+        for y0 in range(0, H, strip_h):
+            y1 = min(H, y0 + strip_h)
             py0, py1 = max(0, y0 - pad), min(H, y1 + pad)
             sh = py1 - py0
 
             base = torch.from_numpy(np.ascontiguousarray(base_np[py0:py1])).permute(2, 0, 1).unsqueeze(0).to(dev)
             base_max = base.max(dim=1, keepdim=True).values
-            w_base = F.avg_pool2d(torch.clamp((0.95 - base_max) / 0.18, 0.02, 1.0), 3, stride=1, padding=1)
-
+            # Exclude saturation per sample, even when the moving frame is darker.
+            # If nobody can supply a reliable pixel retain the reference unchanged.
+            w_base = ((.995 - base_max) / .18).clamp(0, 1)
             num = base * w_base
             den = w_base.clone()
-            del w_base
-
+            variance = w_base.square()
+            dark = torch.zeros_like(den)
+            bright = torch.zeros_like(den)
+            protected = torch.zeros_like(den)
             for idx, H_np, gain, ev_rel, _, _ in aligned_meta:
-                fr_al = warp_strip_homography_gpu(frames[idx].img, H_np, py0, py1, dev)
-                fr_max = fr_al.max(dim=1, keepdim=True).values
-                fr_al.mul_(gain)
-
-                mt = mask_tensors[idx]
-                qy0, qy1 = py0 // ds, min(mt.shape[2], (py1 + ds - 1) // ds)
-                mp = F.interpolate(mt[:, :, qy0:qy1, :], size=(sh, W), mode="bilinear", align_corners=False)
-
-                if ev_rel > 0:
-                    # Brighter frame: SNR advantage proportional to exposure lift, zero where clipped or moving
-                    snr_boost = min(8.0, float(2.0 ** (ev_rel * 0.85)))
-                    ghost = 1.0 - mp
-                    w = F.avg_pool2d(torch.clamp((0.92 - fr_max) / 0.15, 0.0, 1.0) * snr_boost * ghost, 3, stride=1, padding=1)
-                else:
-                    # Darker frame: recovers highlights where base is bright/clipped.
-                    # Clipped-highlight motion fallback: if base is clipped (> 0.88), override motion mask so we never leave a clipped hole!
-                    base_clipped = torch.clamp((base_max - 0.86) / 0.08, 0.0, 1.0)
-                    ghost = torch.maximum(1.0 - mp, base_clipped)
-                    w = F.avg_pool2d(torch.clamp((base_max - 0.50) / 0.30, 0.0, 1.0) * 4.0 * ghost, 3, stride=1, padding=1)
-
-                num.addcmul_(fr_al, w)
+                donor, inside = warp_strip_homography_gpu(frames[idx].img, H_np, py0, py1, dev)
+                peak = donor.amax(dim=1, keepdim=True)
+                # Use a fixed upsampling scale so feathering is continuous across strips.
+                mask = F.interpolate(mask_tensors[idx][:, :, py0//ds:(py1+ds-1)//ds],
+                                     scale_factor=ds, mode="bilinear", align_corners=False)[:, :, :sh, :W]
+                light = max(.001, light_ratio(frames[idx], ref))
+                eligible = inside * ((.995 - peak) / .12).clamp(0, 1)
+                if ev_rel <= 0:
+                    eligible *= ((base_max - .60) / .25).clamp(0, 1)
+                protected = torch.maximum(protected, eligible * mask)
+                # Inverse shot variance approximation, with a dark read-noise floor.
+                reliability = peak / (peak + .002)
+                w = eligible * (1 - mask) * reliability * min(16., light)
+                donor.mul_(gain)
+                num.addcmul_(donor, w)
                 den.add_(w)
-                del fr_al, fr_max, mp, ghost, w
+                variance.add_(w.square() / light)
+                (bright if ev_rel > 0 else dark).add_(w)
+                del donor, peak, mask, w, eligible, inside
 
-            out = num / (den + 1e-8)
+            out = torch.where(den > 1e-6, num / den.clamp_min(1e-6), base)
             iy0, iy1 = y0 - py0, y1 - py0
+            if evidence is not None:
+                shadow = luma(base) < .03
+                clipped = base_max >= .995
+                valid = den > 1e-6
+                effective = den.square() / variance.clamp_min(1e-10)
+                stops = torch.log2(effective.clamp_min(1)) * shadow * valid
+                maps = torch.cat((clipped & valid, shadow * bright / den.clamp_min(1e-6),
+                                  protected, clipped, luma(base) < .002, clipped & ~valid,
+                                  stops, dark / den.clamp_min(1e-6)), dim=1)
+                evidence.append(F.avg_pool2d(maps[:, :, iy0:iy1], ds, ceil_mode=True)[0].cpu().numpy())
             hdr_np[y0:y1] = out[:, :, iy0:iy1, :].squeeze(0).permute(1, 2, 0).cpu().numpy()
             del base, base_max, num, den, out
-        torch.cuda.synchronize()
+        if dev.type == "cuda": torch.cuda.synchronize()
 
     del mask_tensors
     torch.cuda.empty_cache()
@@ -404,6 +449,7 @@ def merge_n_frames_gpu(frames: list[FrameInfo], dev: torch.device) -> tuple[np.n
     stats = {
         "n_frames": len(frames),
         "ref_frame": ref.path.name,
+        "excluded": skipped,
         "align_mask_s": round(t_align_mask, 2),
         "merge_s": round(t_merge, 2),
         "motion_pct": {frames[idx].path.name: round(float(mq.mean() * 100.0), 1) for idx, _, _, _, mq, _ in aligned_meta},
@@ -574,7 +620,7 @@ def write_compressed_float16_dng(
         "-TagsFromFile", str(ref.path),
         "-EXIF:all", "-GPS:all",
         "-Orientation#=1",
-        "-Software=CullingBay GPU HDR v1",
+        "-Software=CullingBay GPU HDR v2",
         str(out_path),
     ], check=True, stdout=subprocess.DEVNULL)
 
