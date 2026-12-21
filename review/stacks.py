@@ -276,6 +276,54 @@ def pano_confirmed(greys: list[np.ndarray]) -> bool:
     return all(d is not None for d in dirs) and len({d[:2] for d in dirs}) == 1
 
 
+def _ncc_at(aa: np.ndarray, bb: np.ndarray, dy: int, dx: int) -> float:
+    ah, aw = aa.shape
+    ay0, ay1 = max(0, -dy), min(ah, ah - dy)
+    ax0, ax1 = max(0, -dx), min(aw, aw - dx)
+    by0, by1 = max(0, dy), min(ah, ah + dy)
+    bx0, bx1 = max(0, dx), min(aw, aw + dx)
+    if ay1 - ay0 < 8 or ax1 - ax0 < 8:
+        return 0.0
+    pa = aa[ay0:ay1, ax0:ax1]
+    pb = bb[by0:by1, bx0:bx1]
+    pa = pa - pa.mean()
+    pb = pb - pb.mean()
+    den = float(np.sqrt((pa * pa).sum() * (pb * pb).sum()))
+    return float((pa * pb).sum()) / den if den > 1e-6 else 0.0
+
+
+def _ncc_sweep_fallback(a: np.ndarray, b: np.ndarray) -> tuple[float, float, float] | None:
+    """Coarse normalized cross-correlation fallback for low-contrast / moving-water panoramas
+    where FFT phase whitening locks onto a near-zero horizontal horizon stripe instead of the
+    real pan shift. Only returns a step when a large shift beats zero-shift NCC cleanly."""
+    h, w = a.shape
+    step = max(1, min(h, w) // 56)
+    aa = a[::step, ::step].astype(np.float32)
+    bb = b[::step, ::step].astype(np.float32)
+    ah, aw = aa.shape
+    if ah < 24 or aw < 24:
+        return None
+    r0 = _ncc_at(aa, bb, 0, 0)
+    best_r, best_dy, best_dx = r0, 0, 0
+    # Search horizontal pans (small vertical drift) and vertical pans (small horizontal drift)
+    for dy in range(-ah // 6, ah // 6 + 1, 2):
+        for dx in range(-aw // 2, aw // 2 + 1, 2):
+            c = _ncc_at(aa, bb, dy, dx)
+            if c > best_r:
+                best_r, best_dy, best_dx = c, dy, dx
+    for dx in range(-aw // 6, aw // 6 + 1, 2):
+        for dy in range(-ah // 2, ah // 2 + 1, 2):
+            c = _ncc_at(aa, bb, dy, dx)
+            if c > best_r:
+                best_r, best_dy, best_dx = c, dy, dx
+    dy_f, dx_f = best_dy / ah, best_dx / aw
+    if best_r >= 0.80 and (best_r - r0) >= 0.05 and max(abs(dy_f), abs(dx_f)) >= 0.12:
+        # Map high NCC confidence (0.80..1.0) into a clean phase-equivalent peak (0.05..0.15)
+        synth_peak = 0.05 + 0.5 * (best_r - 0.80)
+        return float(dy_f), float(dx_f), float(synth_peak)
+    return None
+
+
 def phase_step(a: np.ndarray, b: np.ndarray) -> tuple[float, float, float]:
     """(dy, dx, peak): how far b's content moved from a's, as fractions of the frame's height and
     width, and how strongly the two overlap (the phase-correlation peak: about 0.02 for unrelated
@@ -289,7 +337,12 @@ def phase_step(a: np.ndarray, b: np.ndarray) -> tuple[float, float, float]:
     py, px = np.unravel_index(int(np.argmax(corr)), corr.shape)
     dy = py if py <= h // 2 else py - h
     dx = px if px <= w // 2 else px - w
-    return -dy / h, -dx / w, float(corr[py, px])
+    dy_f, dx_f, peak = -dy / h, -dx / w, float(corr[py, px])
+    if peak < 0.06 and max(abs(dy_f), abs(dx_f)) < PANO_MIN_SHIFT:
+        fb_step = _ncc_sweep_fallback(a, b)
+        if fb_step is not None:
+            return fb_step
+    return dy_f, dx_f, peak
 
 
 def _sweep_direction(step) -> tuple[str, bool, float] | None:
