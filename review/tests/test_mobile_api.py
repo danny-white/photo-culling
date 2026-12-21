@@ -2506,7 +2506,12 @@ class PressPanos(unittest.TestCase):
         files = lambda s: [f["file"] for f in s["frames"]]
         pano = next(s for s in body["stacks"] if "DSC04906.ARW" in files(s))
         self.assertEqual(pano["kind"], "pano")
-        self.assertEqual(files(pano), [f"DSC049{n:02d}.ARW" for n in range(6, 13)])
+        expected = [f"DSC049{n:02d}.ARW" for n in range(6, 13)]
+        if pano.get("merged"):
+            self.assertEqual(pano["merged"]["source_count"], 7)
+            self.assertEqual(pano["lead"], pano["merged"]["id"])
+            expected.insert(0, "DSC04912-Pano.dng")
+        self.assertEqual(files(pano), expected)
         before = next(s for s in body["stacks"] if "DSC04905.ARW" in files(s))
         self.assertNotEqual(before["kind"], "pano")                     # a different shot, kept apart
         steps = json.loads((self.state / "pano_steps.json").read_text())
