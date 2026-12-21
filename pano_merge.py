@@ -365,10 +365,143 @@ def decode_arw_camera_native(path: Path, vig_knots: np.ndarray | None, dist_knot
 
 
 # ---------------------------------------------------------------------------
-# 3. Robust EXIF-Anchored Calibration (#5: CLAHE fallback + Focal Guardrail)
+# 3. Robust EXIF-Anchored Calibration (3-DOF Rotation RANSAC + OpenCV Fallback)
 # ---------------------------------------------------------------------------
+def _kabsch_rotation(u1: np.ndarray, u2: np.ndarray) -> np.ndarray:
+    H = u2.T @ u1
+    U, _, Vt = np.linalg.svd(H)
+    d = float(np.linalg.det(U @ Vt))
+    return (U @ np.diag([1.0, 1.0, d]) @ Vt).astype(np.float64)
+
+
+def _rot_ransac_pair(
+    kp1, kp2, matches, f: float, cx: float, cy: float, thresh_deg: float = 0.18, iters: int = 1000
+) -> tuple[np.ndarray | None, int, float]:
+    """3-DOF rigid camera rotation RANSAC on unit 3D rays (known EXIF K).
+    Rejects moving water/clouds/parallax geometrically instead of fitting a sheared 8-DOF homography."""
+    if len(matches) < 8:
+        return None, 0, 99.0
+    p1 = np.array([kp1[m.queryIdx].pt for m in matches], dtype=np.float64)
+    p2 = np.array([kp2[m.trainIdx].pt for m in matches], dtype=np.float64)
+    u1 = np.column_stack([(p1[:, 0] - cx) / f, (p1[:, 1] - cy) / f, np.ones(len(p1))])
+    u1 /= np.linalg.norm(u1, axis=1, keepdims=True)
+    u2 = np.column_stack([(p2[:, 0] - cx) / f, (p2[:, 1] - cy) / f, np.ones(len(p2))])
+    u2 /= np.linalg.norm(u2, axis=1, keepdims=True)
+    cos_thr = math.cos(math.radians(thresh_deg))
+    rng = np.random.default_rng(42)
+    best_in = None
+    best_cnt = 0
+    n = len(matches)
+    for _ in range(iters):
+        i, j = int(rng.integers(0, n)), int(rng.integers(0, n))
+        if i == j:
+            continue
+        d1 = float(np.dot(u1[i], u1[j]))
+        d2 = float(np.dot(u2[i], u2[j]))
+        if d1 > 0.998 or abs(d1 - d2) > 0.006:
+            continue
+        c1 = np.cross(u1[i], u1[j])
+        n1 = float(np.linalg.norm(c1))
+        c2 = np.cross(u2[i], u2[j])
+        n2 = float(np.linalg.norm(c2))
+        if n1 < 1e-4 or n2 < 1e-4:
+            continue
+        c1 /= n1
+        c2 /= n2
+        A = np.column_stack([u1[i], c1, np.cross(u1[i], c1)])
+        B = np.column_stack([u2[i], c2, np.cross(u2[i], c2)])
+        R = B @ A.T
+        dots = np.sum((u1 @ R.T) * u2, axis=1)
+        inliers = dots >= cos_thr
+        cnt = int(inliers.sum())
+        if cnt > best_cnt:
+            best_cnt = cnt
+            best_in = inliers
+    if best_in is None or best_cnt < 8:
+        return None, 0, 99.0
+    for _ in range(2):
+        R = _kabsch_rotation(u1[best_in], u2[best_in])
+        dots = np.sum((u1 @ R.T) * u2, axis=1)
+        best_in = dots >= cos_thr
+        if int(best_in.sum()) < 8:
+            return None, 0, 99.0
+    errs = np.degrees(np.arccos(np.clip(dots[best_in], -1.0, 1.0)))
+    return R, int(best_in.sum()), float(np.median(errs))
+
+
+def _calibrate_rotation_ransac(bgrs: list[np.ndarray], f_exif: float, work_scale: float):
+    """Sequential 3-DOF rotation RANSAC anchored to EXIF K. Ideal for handheld sweeps (including
+    low-texture ocean/sky panoramas where 8-DOF homography + BA drifts or bends horizons)."""
+    import cv2
+
+    t0 = time.perf_counter()
+    h0, w0 = bgrs[0].shape[:2]
+    w_w, h_w = w0 * work_scale, h0 * work_scale
+    cx, cy = w_w * 0.5, h_w * 0.5
+    sift = cv2.SIFT_create(nfeatures=4000, contrastThreshold=0.02)
+    clahe = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8))
+    bf = cv2.BFMatcher(cv2.NORM_L2)
+    kps, descs = [], []
+    for img in bgrs:
+        sm = cv2.resize(img, None, fx=work_scale, fy=work_scale, interpolation=cv2.INTER_LINEAR_EXACT)
+        g = clahe.apply(cv2.cvtColor(sm, cv2.COLOR_BGR2GRAY))
+        kp, d = sift.detectAndCompute(g, None)
+        if d is None or len(kp) < 12:
+            return None
+        kps.append(kp)
+        descs.append(d)
+
+    # Chain consecutive pairs (i -> i+1); require high-precision geometric inliers on every step
+    n = len(bgrs)
+    R_world = [np.eye(3, dtype=np.float64)]
+    indices = [0]
+    for i in range(n - 1):
+        raw_m = bf.knnMatch(descs[i], descs[i + 1], k=2)
+        good = [a for pair in raw_m if len(pair) == 2 for a, b in [pair] if a.distance < 0.80 * b.distance]
+        R_ij, nin, med_e = _rot_ransac_pair(kps[i], kps[i + 1], good, f_exif, cx, cy)
+        if R_ij is None or nin < 12 or med_e > 0.12:
+            return None
+        R_world.append(R_world[-1] @ R_ij.T)
+        indices.append(i + 1)
+
+    rmats = cv2.detail.waveCorrect([r.astype(np.float32) for r in R_world], cv2.detail.WAVE_CORRECT_HORIZ)
+    cameras = []
+    for R in rmats:
+        c = cv2.detail.CameraParams()
+        c.focal = float(f_exif)
+        c.aspect = 1.0
+        c.ppx = float(cx)
+        c.ppy = float(cy)
+        c.R = R.astype(np.float32)
+        c.t = np.zeros((3, 1), dtype=np.float32)
+        cameras.append(c)
+
+    # Sanity check: roll & pitch should be smooth and bounded
+    pitches = [
+        math.degrees(math.asin(max(-1.0, min(1.0, float(-(c.R @ np.array([0.0, 0.0, 1.0]))[1])))))
+        for c in cameras
+    ]
+    rolls = [
+        math.degrees(math.atan2(float((c.R @ np.array([1.0, 0.0, 0.0]))[1]), float((c.R @ np.array([1.0, 0.0, 0.0]))[0])))
+        for c in cameras
+    ]
+    if max(abs(p) for p in pitches) > 35.0 or (max(rolls) - min(rolls)) > 15.0:
+        return None
+
+    return {
+        "indices": indices,
+        "cameras": cameras,
+        "work_scale": work_scale,
+        "warped_scale": float(f_exif),
+        "f_exif": round(f_exif, 1),
+        "ba_used": "rot3dof_exif",
+        "used_clahe": True,
+        "calib_s": round(time.perf_counter() - t0, 2),
+    }
+
+
 def calibrate_cameras_robust(bgrs: list[np.ndarray], focal_35mm: float, work_megapix: float = 0.85):
-    """SIFT + EXIF-anchored focal guardrail + CLAHE low-texture fallback + WaveCorrect."""
+    """3-DOF EXIF-K rotation RANSAC (primary for sweeps) + OpenCV SIFT/BA fallback for 2D grids."""
     import cv2
 
     t0 = time.perf_counter()
@@ -377,6 +510,10 @@ def calibrate_cameras_robust(bgrs: list[np.ndarray], focal_35mm: float, work_meg
     # Expected focal length in work-scale pixels (full-frame long edge = 36 mm)
     long_edge_work = max(w0, h0) * work_scale
     f_exif = (focal_35mm / 36.0) * long_edge_work
+
+    rot_calib = _calibrate_rotation_ransac(bgrs, f_exif, work_scale)
+    if rot_calib is not None:
+        return rot_calib, None
 
     def extract_and_match(use_clahe: bool, conf_thresh: float):
         finder = cv2.SIFT_create(nfeatures=3000)
