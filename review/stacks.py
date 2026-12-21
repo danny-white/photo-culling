@@ -478,11 +478,24 @@ def build_stacks(rows: list[dict], measure=None) -> list[dict]:
     burst candidates come back as kind 'burst' with pano_candidate=True for the caller to confirm.
     With measure(a, b) (phase_step for two frames, or None), runs of separate presses that sweep
     are joined into one stack of kind 'pano' (merge_press_sweeps)."""
+    # Keep derived files (-HDR, -Pano, -Edit) out of burst/sweep grouping so a merged DNG's
+    # timestamp never lands in the middle of a multi-press panorama sweep and splits it.
+    raw_rows = [r for r in rows if not is_derived(r["filename"])]
+    derived_rows = [r for r in rows if is_derived(r["filename"])]
+
     stacks = []
-    groups = group_bursts(pair_frames(rows))
+    groups = group_bursts(pair_frames(raw_rows))
     panos: set[int] = set()
     if measure is not None:
         groups, panos = merge_press_sweeps(groups, measure)
+    if derived_rows:
+        tagged = [(g, gi in panos) for gi, g in enumerate(groups)]
+        for dr in derived_rows:
+            ts = dr.get("capture_ts") or 0
+            pos = next((k for k, (g, _) in enumerate(tagged) if (g[0].get("capture_ts") or 0) > ts), len(tagged))
+            tagged.insert(pos, ([dict(dr, partners=[])], False))
+        groups = [g for g, _ in tagged]
+        panos = {k for k, (_, is_p) in enumerate(tagged) if is_p}
     for gi, group in enumerate(groups):
         swept = gi in panos
         bracket = not swept and is_bracket(group)

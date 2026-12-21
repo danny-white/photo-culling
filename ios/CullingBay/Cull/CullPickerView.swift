@@ -101,12 +101,13 @@ private struct CullStripPicker: View {
         let isCurrent = item.index == picker.viewIndex
         let ticked = picker.isTicked(item.id)
         let mergeLabel = item.index == 0 ? picker.stack.merged?.label : nil
-        let evLabel = item.frame.evLabel ?? (mergeLabel == nil ? item.frame.ev.map { val in
+        let showEV = picker.stack.kind == .bracket || picker.stack.merged?.kind == "hdr"
+        let evLabel = !showEV ? nil : (item.frame.evLabel ?? (mergeLabel == nil ? item.frame.ev.map { val in
             let r = (val * 10).rounded() / 10
             if abs(r) < 0.05 { return "0 EV" }
             let s = r == r.rounded() ? String(format: "%+.0f", r) : String(format: "%+.1f", r)
             return "\(s) EV"
-        } : nil)
+        } : nil))
         // A decision on this frame that the PC does not have yet.
         let onlyOnPhone = session.queue.isPending(frameID: item.id)
         return Button { picker.show(item.index) } label: {
