@@ -42,7 +42,7 @@ import previews
 import region_decode
 import search
 import stacks
-from review import gpu_export, raw_render
+from review import gpu_export, raw_render, hdr_render
 
 log = logging.getLogger(__name__)
 
@@ -1805,6 +1805,13 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
                 con.close()
         return jsonify({"ok": True, "cleared": len(rows), "withdrawn": withdrawn})
 
+    def inspection(rowid):
+        with contextlib.closing(db_ro()) as db:
+            try:
+                return hdr_render.lookup(db, rowid, request.args.get("hdr"))
+            except ValueError:
+                abort(404, description="HDR comparison unavailable")
+
     @bp.route("/api/crop/<int:rowid>")
     def api_crop(rowid):
         """A 1:1 crop from the full RAW: centre (x, y) as fractions of the upright frame, size
@@ -1826,6 +1833,16 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
             con.close()
         if not r:
             return jsonify({"error": "not found"}), 404
+        if "hdr" in request.args:
+            directory, role = inspection(rowid)
+            suffix = hdr_render.SHIFTS.get(ev)
+            if not suffix:
+                return jsonify(error="Unknown HDR shift"), 400
+            path = str(directory / f"{role}-{suffix}.jpg")
+            if not Path(path).is_file():
+                return jsonify(error="Comparison unavailable"), 404
+            r = {"path": path}
+            ev = 0.0  # already rendered in linear light
         if ev == 0.0 and request.args.get("keep") == "0":
             # The phone saving a day for offline: a RAW not already in memory is decoded for the
             # crop's area only (region_decode, ~0.35 s against ~1.4 s for the whole frame).
@@ -1854,7 +1871,8 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
         with perf.stage("encode"):
             # Quality 80: a third smaller than 88 (317 KB to 215 KB for a 1200 px tile), with no
             # difference you can see at 1:1; the transfer to the phone is most of a zoom's wait.
-            crop.save(buf, "JPEG", quality=80)
+            crop.save(buf, "JPEG", quality=97 if "hdr" in request.args else 80,
+                      subsampling=0 if "hdr" in request.args else -1)
         resp = Response(buf.getvalue(), mimetype="image/jpeg")
         resp.headers["Cache-Control"] = "max-age=3600"
         resp.headers["X-Crop-Box"] = f"{left},{top},{w},{h} of {W}x{H}"
@@ -2963,6 +2981,9 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
 
     @bp.route("/api/img/<int:rowid>")
     def api_img(rowid):
+        if "hdr" in request.args:
+            directory, role = inspection(rowid)
+            return send_from_directory(directory, f"{role}-view.jpg", max_age=86400)
         edge = IMG_EDGE.get(request.args.get("s", "view"), IMG_EDGE["view"])
         con = db_ro()
         try:
