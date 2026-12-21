@@ -260,6 +260,46 @@ public struct Progress: Codable, Sendable, Hashable {
     }
 }
 
+/// Measurement coordinates are upright fractions in the reference frame.
+public struct HDRInspection: Hashable, Codable, Sendable {
+    public let key: String
+    public let recoveredPct, shadowPct, shadowStops, protectedPct, remainingPct: Double
+    public let excludedCount: Int
+    public let highlights, shadows, motion, remaining: [Double]?
+
+    enum CodingKeys: String, CodingKey {
+        case key, highlights, shadows, motion, remaining
+        case recoveredPct = "recovered_pct"
+        case shadowPct = "shadow_pct"
+        case shadowStops = "shadow_stops"
+        case protectedPct = "protected_pct"
+        case remainingPct = "remaining_pct"
+        case excludedCount = "excluded_count"
+    }
+
+    public enum Region: String, Sendable {
+        case highlights, shadows, motion, remaining
+        public var shift: Double {
+            switch self {
+            case .highlights, .remaining: -2
+            case .shadows: 2.5
+            case .motion: 0
+            }
+        }
+    }
+
+    public func point(for region: Region) -> Point? {
+        let xy = switch region {
+        case .highlights: highlights
+        case .shadows: shadows
+        case .motion: motion
+        case .remaining: remaining
+        }
+        guard let xy, xy.count == 2, xy.allSatisfy({ (0...1).contains($0) }) else { return nil }
+        return Point(x: xy[0], y: xy[1])
+    }
+}
+
 /// Summary of whether an HDR merge meaningfully recovers highlights/shadows vs. the 0 EV RAW.
 public struct CullHDRValue: Codable, Sendable, Hashable {
     public let verdict: String
@@ -269,11 +309,14 @@ public struct CullHDRValue: Codable, Sendable, Hashable {
     public let baseCrushedPct: Double?
     public let hdrMax: Double?
     public let maxMotionPct: Double?
+    public let inspection: HDRInspection?
+    public let warning: Bool?
 
     public init(
         verdict: String, summary: String, baseID: Int? = nil,
         baseBlownPct: Double? = nil, baseCrushedPct: Double? = nil,
-        hdrMax: Double? = nil, maxMotionPct: Double? = nil
+        hdrMax: Double? = nil, maxMotionPct: Double? = nil,
+        inspection: HDRInspection? = nil, warning: Bool? = nil
     ) {
         self.verdict = verdict
         self.summary = summary
@@ -282,10 +325,12 @@ public struct CullHDRValue: Codable, Sendable, Hashable {
         self.baseCrushedPct = baseCrushedPct
         self.hdrMax = hdrMax
         self.maxMotionPct = maxMotionPct
+        self.inspection = inspection
+        self.warning = warning
     }
 
     enum CodingKeys: String, CodingKey {
-        case verdict, summary
+        case verdict, summary, inspection, warning
         case baseID = "base_id"
         case baseBlownPct = "base_blown_pct"
         case baseCrushedPct = "base_crushed_pct"

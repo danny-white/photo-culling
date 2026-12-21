@@ -168,3 +168,42 @@ struct CullMergedTests {
         #expect(session.decisions[99] == draft(.pick) && session.decisions[1] == draft(.pick))
     }
 }
+
+extension CullMergedTests {
+    @Test func measuredBaseOverridesShootingOrderAndFocusUsesEvidence() async throws {
+        let json = """
+        {"verdict":"worth","summary":"Check merge","warning":true,"base_id":2,
+         "inspection":{"key":"revision","recovered_pct":3.6,"shadow_pct":48.1,
+          "shadow_stops":2.6,"protected_pct":6.2,"remaining_pct":0,"excluded_count":1,
+          "highlights":[0.2,0.3],"shadows":[0.6,0.5],"motion":[0.1,0.9]}}
+        """
+        let hv = try JSONDecoder().decode(CullHDRValue.self, from: Data(json.utf8))
+        #expect(hv.warning == true)
+        let merged = CullMerged(id: 99, file: "A-HDR.dng", kind: "hdr", staged: true,
+                                status: "ok", sourceCount: 3, hdrValue: hv)
+        let stack = Stack(id: 0, kind: .bracket, lead: 99, frames: [
+            Frame(id: 99, file: merged.file, af: [0.8,0.9], isMerged: true),
+            cullFrame(1), cullFrame(2), cullFrame(3)], merged: merged)
+        let rig = CullRig(day: cullDay([stack,cullStack(1,.single,[cullFrame(4)])]))
+        let session = rig.session()
+        await session.load()
+        session.openFocus(region: .highlights)
+        #expect(session.focus?.entry == .point(Point(x: 0.2, y: 0.3)))
+        #expect(session.focus?.initialShift == -2)
+        #expect(session.focus?.compareBaseID == 2)
+        session.closeFocus()
+        session.openFocus(region: .shadows)
+        #expect(session.focus?.initialShift == 2.5)
+        session.closeFocus()
+        session.openPicker()
+        let picker = try #require(session.picker)
+        picker.selectBaseOnly()
+        #expect(picker.selected == [2] && picker.viewed.id == 2)
+        session.keepPicked()
+        let changes = try await singleDecision(rig)
+        #expect(changes.filter { $0.flag == .pick }.map(\.id) == [2])
+        #expect(changes.count == 4)
+        session.undo()
+        #expect(session.decisions.isEmpty)
+    }
+}

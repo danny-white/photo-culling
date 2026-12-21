@@ -30,6 +30,7 @@ struct CullCardPage: View {
     let canGoPrevious: Bool
     /// A double tap, as fractions of the photo.
     let onFocus: (Point) -> Void
+    let inspect: (HDRInspection.Region) -> Void
 
     private let viewURL: URL
     private let thumbURL: URL
@@ -40,6 +41,8 @@ struct CullCardPage: View {
         case none, map, clipped
     }
 
+    @State private var overlayFailed = false
+    @State private var baseFailed = false
     @State private var baseImage: UIImage?
     @State private var hdrMapImage: UIImage?
     @State private var hdrClipImage: UIImage?
@@ -59,7 +62,8 @@ struct CullCardPage: View {
     init(
         card: CullCard, viewURL: URL, thumbURL: URL, chrome: Bool,
         onToggleChrome: @escaping () -> Void, onDecide: @escaping (CullAction) -> Void,
-        onBrowse: @escaping (Int) -> Void, canGoPrevious: Bool = true, onFocus: @escaping (Point) -> Void
+        onBrowse: @escaping (Int) -> Void, canGoPrevious: Bool = true, onFocus: @escaping (Point) -> Void,
+        inspect: @escaping (HDRInspection.Region) -> Void
     ) {
         self.card = card
         self.viewURL = viewURL
@@ -70,6 +74,7 @@ struct CullCardPage: View {
         self.onBrowse = onBrowse
         self.canGoPrevious = canGoPrevious
         self.onFocus = onFocus
+        self.inspect = inspect
         // What swiping to a card prefetched is on screen in the first frame.
         let full = DecodedImageCache.shared.image(for: viewURL, maxPixel: ImagePixels.view)
         _hasFullSize = State(initialValue: full != nil)
@@ -102,10 +107,15 @@ struct CullCardPage: View {
         .task(id: thumbURL) { await loadThumb() }
         .task(id: compareBaseID) { await loadCompareBase() }
         .task(id: hdrOverlay) {
+            overlayFailed = false
             switch hdrOverlay {
             case .map: await loadHDRMap()
             case .clipped: await loadHDRClipped()
             case .none: break
+            }
+            if !Task.isCancelled {
+                overlayFailed = (hdrOverlay == .map && hdrMapImage == nil) ||
+                    (hdrOverlay == .clipped && hdrClipImage == nil)
             }
         }
         .accessibilityElement(children: .ignore)
@@ -141,7 +151,7 @@ struct CullCardPage: View {
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 7)
                                 .background(.black.opacity(0.75), in: Capsule())
-                                .frame(minHeight: 36)
+                                .frame(minHeight: 44)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -238,7 +248,7 @@ struct CullCardPage: View {
                     .padding(8)
             }
             if isHoldingCompare {
-                Text("0 EV (original)")
+                Text(baseImage == nil ? (baseFailed ? "Base unavailable" : "Loading base…") : "Base · 0 EV")
                     .font(.caption.weight(.bold))
                     .foregroundStyle(.black)
                     .padding(.horizontal, 10)
@@ -467,19 +477,19 @@ struct CullCardPage: View {
 
     private func loadCompareBase() async {
         guard let baseID = compareBaseID else { baseImage = nil; return }
-        let url = services.client.imageURL(id: baseID, size: .view)
+        let url = services.client.imageURL(id: baseID, size: .view, hdr: card.stack.merged?.hdrValue?.inspection?.key)
         if let cached = DecodedImageCache.shared.image(for: url, maxPixel: ImagePixels.view) {
             baseImage = cached
             return
         }
         if let loaded = await ImagePipeline.load(url, maxPixel: ImagePixels.view, loader: services.loader) {
             baseImage = loaded.image
-        }
+        } else if !Task.isCancelled { baseFailed = true }
     }
 
     private func loadHDRMap() async {
         guard let merged = card.stack.merged, merged.kind == "hdr", hdrMapImage == nil else { return }
-        let url = services.client.hdrMapURL(id: merged.id)
+        let url = services.client.hdrMapURL(id: merged.id, hdr: merged.hdrValue?.inspection?.key)
         if let cached = DecodedImageCache.shared.image(for: url, maxPixel: ImagePixels.view) {
             hdrMapImage = cached
             return
@@ -491,7 +501,7 @@ struct CullCardPage: View {
 
     private func loadHDRClipped() async {
         guard let merged = card.stack.merged, merged.kind == "hdr", hdrClipImage == nil else { return }
-        let url = services.client.hdrMapURL(id: merged.id, clipped: true)
+        let url = services.client.hdrMapURL(id: merged.id, clipped: true, hdr: merged.hdrValue?.inspection?.key)
         if let cached = DecodedImageCache.shared.image(for: url, maxPixel: ImagePixels.view) {
             hdrClipImage = cached
             return
@@ -524,6 +534,9 @@ struct CullCardPage: View {
                             .fill(tint)
                             .frame(width: 7, height: 7)
                         Text("HDR")
+                        if merged.hdrValue?.warning == true {
+                            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.yellow)
+                        }
                         if merged.hdrValue != nil {
                             Image(systemName: "chevron.down")
                                 .font(.system(size: 9, weight: .bold))
@@ -534,7 +547,7 @@ struct CullCardPage: View {
                     .font(.caption.weight(.bold))
                     .foregroundStyle(tint)
                     .padding(.horizontal, 11)
-                    .frame(minHeight: 36)
+                    .frame(minHeight: 44)
                     .background(hdrPillFill(verdict), in: Capsule())
                     .overlay(Capsule().strokeBorder(hdrPillBorder(verdict), lineWidth: 1))
                     .contentShape(Capsule())
@@ -546,19 +559,17 @@ struct CullCardPage: View {
                 .transition(pillTransition)
 
                 if hdrDetailExpanded, let hv = merged.hdrValue {
-                    Text(hv.summary)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(tint)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(Color.black.opacity(0.78), in: Capsule())
-                        .overlay(Capsule().strokeBorder(tint.opacity(0.4), lineWidth: 1))
-                        .allowsHitTesting(false)
-                        .transition(.opacity.combined(with: .move(edge: .top)).combined(with: .scale(scale: 0.94, anchor: .topLeading)))
+                    if let data = hv.inspection {
+                        HDRDetailPanel(data: data, inspect: inspect)
+                    } else {
+                        Text(hv.summary)
+                            .font(.caption.bold()).padding(9)
+                            .background(.black.opacity(0.85), in: Capsule())
+                    }
                 }
             }
 
-            if hdrOverlay == .none || isMap {
+            if !hdrDetailExpanded && (hdrOverlay == .none || isMap) {
                 Button { hdrOverlay = isMap ? .none : .map } label: {
                     HStack(spacing: isMap ? 6 : 0) {
                         Image(systemName: isMap ? "eye.fill" : "eye")
@@ -571,7 +582,7 @@ struct CullCardPage: View {
                     }
                     .foregroundStyle(isMap ? Color.black : Color.white)
                     .padding(.horizontal, isMap ? 12 : 0)
-                    .frame(minWidth: 36, minHeight: 36)
+                    .frame(minWidth: 44, minHeight: 44)
                     .background(isMap ? Color.cyan : Color.black.opacity(0.75), in: Capsule())
                     .overlay {
                         if !isMap {
@@ -585,7 +596,7 @@ struct CullCardPage: View {
                 .transition(pillTransition)
             }
 
-            if hdrOverlay == .none || isClipped {
+            if !hdrDetailExpanded && (hdrOverlay == .none || isClipped) {
                 Button { hdrOverlay = isClipped ? .none : .clipped } label: {
                     HStack(spacing: isClipped ? 6 : 0) {
                         Image(systemName: isClipped ? "exclamationmark.triangle.fill" : "exclamationmark.triangle")
@@ -598,7 +609,7 @@ struct CullCardPage: View {
                     }
                     .foregroundStyle(Color.white)
                     .padding(.horizontal, isClipped ? 12 : 0)
-                    .frame(minWidth: 36, minHeight: 36)
+                    .frame(minWidth: 44, minHeight: 44)
                     .background(isClipped ? Color.red : Color.black.opacity(0.75), in: Capsule())
                     .overlay {
                         if !isClipped {
@@ -614,15 +625,24 @@ struct CullCardPage: View {
 
             if !isHoldingCompare && hdrOverlay != .none {
                 HStack(spacing: 8) {
-                    if isMap {
-                        Label("-EV hi", systemImage: "circle.fill").foregroundStyle(.orange)
-                        Label("+EV sh", systemImage: "circle.fill").foregroundStyle(.cyan)
+                    if overlayFailed {
+                        Text("Overlay unavailable")
+                    } else if (isMap && hdrMapImage == nil) || (isClipped && hdrClipImage == nil) {
+                        Text("Loading overlay…")
+                    } else if merged.hdrValue?.inspection == nil {
+                        Text("Preview estimate")
+                    } else if isMap {
+                        Text("● Darker").foregroundStyle(.orange)
+                        Text("● Brighter").foregroundStyle(.cyan)
+                        Text("● Protected").foregroundStyle(Color(red: 0.86, green: 0.66, blue: 1))
                     } else {
-                        Label("Blown", systemImage: "circle.fill").foregroundStyle(.red)
-                        Label("Crushed", systemImage: "circle.fill").foregroundStyle(.blue)
+                        Text("Base white").foregroundStyle(.red)
+                        Text("Deep shadows").foregroundStyle(Color(red: 0.56, green: 0.7, blue: 1))
+                        Text("Unresolved").foregroundStyle(.pink)
                     }
                 }
                 .font(.caption2.weight(.bold))
+                .lineLimit(1).minimumScaleFactor(0.7)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
                 .background(Color.black.opacity(0.8), in: Capsule())
@@ -657,5 +677,59 @@ struct CullCardPage: View {
         case "caution": return Color.orange.opacity(0.55)
         default: return Color.gray.opacity(0.42)
         }
+    }
+}
+
+private struct HDRDetailPanel: View {
+    let data: HDRInspection
+    let inspect: (HDRInspection.Region) -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            row(.highlights, "Highlights", percent(data.recoveredPct) + " recovered", .orange)
+            Divider()
+            row(.shadows, "Shadows", data.shadowPct < 0.1 ? "Little gain" :
+                String(format: "~%.1f stops", data.shadowStops), .cyan)
+            Divider()
+            row(.motion, "Protected", percent(data.protectedPct), Color(red: 0.86, green: 0.66, blue: 1))
+            if data.remainingPct > 0 {
+                Divider()
+                row(.remaining, "Unresolved", percent(data.remainingPct), .pink)
+            }
+            if data.excludedCount > 0 {
+                Divider()
+                Text("\(data.excludedCount) \(data.excludedCount == 1 ? "frame" : "frames") skipped · alignment")
+                    .foregroundStyle(.yellow)
+                    .frame(maxWidth: .infinity, minHeight: 34, alignment: .leading)
+            }
+        }
+        .font(.caption.weight(.semibold))
+        .monospacedDigit()
+        .lineLimit(1).minimumScaleFactor(0.75)
+        .padding(.horizontal, 12)
+        .frame(maxWidth: 248)
+        .background(Color.black.opacity(0.88), in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private func percent(_ x: Double) -> String {
+        x > 0 && x < 0.1 ? "<0.1%" : String(format: "%.1f%%", x)
+    }
+
+    private func row(_ region: HDRInspection.Region, _ name: String, _ value: String, _ color: Color) -> some View {
+        let available = data.point(for: region) != nil
+        return Button { inspect(region) } label: {
+            HStack(spacing: 5) {
+                Text(name)
+                Spacer(minLength: 2)
+                Text(value)
+                if available { Image(systemName: "chevron.right").font(.caption2) }
+            }
+            .foregroundStyle(color)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!available)
+        .accessibilityHint(available ? "Inspect at 1:1" : "")
     }
 }

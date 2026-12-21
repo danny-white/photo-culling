@@ -52,6 +52,8 @@ public final class CullFocusModel {
     public static let afBoxAspect = 1.5
 
     /// The frames that can be focused: the one frame of a card, or the whole burst from its picker.
+    public let inspection: HDRInspection?
+    public let initialShift: Double
     public let frames: [Frame]
     /// Where Close returns to: the cards or the picker.
     public let returnScreen: CullSessionModel.Screen
@@ -66,8 +68,11 @@ public final class CullFocusModel {
 
     init(
         frames: [Frame], index: Int, point: Point, returnScreen: CullSessionModel.Screen, linked: Bool,
-        marks: [Int: FrameMark], compareBaseIDs: [Int: Int] = [:]
+        marks: [Int: FrameMark], compareBaseIDs: [Int: Int] = [:],
+        inspection: HDRInspection? = nil, initialShift: Double = 0
     ) {
+        self.inspection = inspection
+        self.initialShift = initialShift
         self.frames = frames
         self.index = min(max(index, 0), max(frames.count - 1, 0))
         self.entry = .point(point)

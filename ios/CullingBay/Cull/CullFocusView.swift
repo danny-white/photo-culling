@@ -19,7 +19,13 @@ struct CullFocusView: View {
     /// Frames to step on by itself once the first page is in place: `-CBFocusStep`.
     @State private var launchSteps = LaunchOptions.focusSteps
     /// Exposure shift in stops for 1:1 RAW highlight/shadow inspection (`-2`, `0`, `+2.5`).
-    @State private var evShift: Double = 0
+    @State private var evShift: Double
+
+    init(session: CullSessionModel, focus: CullFocusModel) {
+        self.session = session
+        self.focus = focus
+        _evShift = State(initialValue: focus.initialShift)
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -35,13 +41,13 @@ struct CullFocusView: View {
             CullFocusPage(
                 focus: focus, frame: focus.frame, zoom: zoom, placed: $placed,
                 evShift: evShift, compareBaseID: focus.compareBaseID,
-                viewURL: services.client.imageURL(id: focus.frame.id, size: .view),
+                viewURL: services.client.imageURL(id: focus.frame.id, size: .view, hdr: focus.isMergedHDR ? focus.inspection?.key : nil),
                 thumbURL: services.client.imageURL(id: focus.frame.id, size: .thumb),
                 onStep: step, onClose: { session.closeFocus() }
             )
             .id(focus.frame.id)
             Text(focus.isMergedHDR
-                ? "Hold photo for 0 EV · Double-tap to go back."
+                ? "Hold photo for base · Double-tap to go back."
                 : "Double-tap the photo to go back.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -207,6 +213,10 @@ private struct CullFocusPage: View {
     private let thumbURL: URL
     @State private var thumb: UIImage?
     @State private var sharp: UIImage?
+    @State private var comparisonFailed = false
+    @State private var hdrFit: UIImage?
+    @State private var baseFit: UIImage?
+    @State private var fitShift: Double?
     @State private var tiles: [String: UIImage] = [:]
     @State private var compareTiles: [String: UIImage] = [:]
     @State private var haveImage = false
@@ -242,12 +252,20 @@ private struct CullFocusPage: View {
         return "\(rounded):\(tileID)"
     }
 
+    private var inspectionKey: String? { compareBaseID == nil ? nil : focus.inspection?.key }
+
     private var hasVisibleTiles: Bool {
-        plan.tiles.contains { tiles[tileKey($0.id, ev: evShift)] != nil }
+        if compareBaseID == nil {
+            return plan.tiles.contains { tiles[tileKey($0.id, ev: evShift)] != nil }
+        }
+        if plan.tiles.isEmpty { return fitShift == evShift && hdrFit != nil }
+        return plan.tiles.allSatisfy { tiles[tileKey($0.id, ev: evShift)] != nil }
     }
 
     private var hasVisibleCompareTiles: Bool {
-        plan.tiles.contains { compareTiles[tileKey($0.id, ev: evShift)] != nil }
+        guard hasVisibleTiles else { return false }
+        if plan.tiles.isEmpty { return fitShift == evShift && baseFit != nil }
+        return plan.tiles.allSatisfy { compareTiles[tileKey($0.id, ev: evShift)] != nil }
     }
 
     var body: some View {
@@ -294,16 +312,17 @@ private struct CullFocusPage: View {
     /// The picture at its fit size, with any full-resolution tiles laid over it.
     private var pictureStack: some View {
         let fit = zoom.fitSize
-        let showingCompare = isHoldingCompare && compareBaseID != nil
+        let showingCompare = isHoldingCompare && compareBaseID != nil && hasVisibleCompareTiles
+        let fitImage = fitShift == evShift ? (showingCompare ? baseFit : hdrFit) : nil
         return ZStack(alignment: .topLeading) {
-            if let base = sharp ?? thumb {
+            if let base = fitImage ?? sharp ?? thumb {
                 Image(uiImage: base)
                     .resizable()
                     .frame(width: fit.width, height: fit.height)
             }
-            ForEach(plan.tiles) { tile in
+            ForEach(hasVisibleTiles ? plan.tiles : []) { tile in
                 let key = tileKey(tile.id, ev: evShift)
-                let image = showingCompare ? (compareTiles[key] ?? tiles[key]) : tiles[key]
+                let image = showingCompare ? compareTiles[key] : tiles[key]
                 if let image {
                     Image(uiImage: image)
                         .resizable()
@@ -325,10 +344,10 @@ private struct CullFocusPage: View {
                     Spacer()
                     if isHoldingCompare {
                         HStack(spacing: 6) {
-                            if !hasVisibleCompareTiles {
+                            if !hasVisibleCompareTiles && !comparisonFailed {
                                 ProgressView().controlSize(.mini).tint(.black)
                             }
-                            Text(evShiftLabel(prefix: "0 EV"))
+                            Text(hasVisibleCompareTiles ? evShiftLabel(prefix: "Base") : (comparisonFailed ? "Base unavailable" : "Loading base…"))
                                 .font(.caption.weight(.bold))
                                 .monospacedDigit()
                                 .foregroundStyle(.black)
@@ -337,7 +356,7 @@ private struct CullFocusPage: View {
                         .padding(.vertical, 5)
                         .background(Color.yellow.opacity(0.95), in: Capsule())
                     } else {
-                        Text(evShiftLabel(prefix: "HDR"))
+                        Text(hasVisibleTiles ? evShiftLabel(prefix: "HDR") : "Loading HDR…")
                             .font(.caption.weight(.bold))
                             .monospacedDigit()
                             .foregroundStyle(.black)
@@ -359,7 +378,7 @@ private struct CullFocusPage: View {
 
     private func evShiftLabel(prefix: String) -> String {
         if abs(evShift) < 0.05 {
-            return prefix == "0 EV" ? "0 EV (original)" : prefix
+            return prefix == "Base" ? "Base · 0 EV" : prefix
         }
         let evText = evShift < 0
             ? String(format: "−%.0f EV", abs(evShift))
@@ -519,7 +538,8 @@ private struct CullFocusPage: View {
             await useSavedCropOrFail()
             return
         }
-        let url = services.client.probeCropURL(id: frame.id, center: Point(x: 0.5, y: 0.5))
+        let url = services.client.cropURL(id: frame.id, centerX: 0.5, centerY: 0.5,
+                                          width: 64, height: 64, hdr: inspectionKey)
         let timeout: TimeInterval = hasSaved ? 8 : 60
         let network = services.network
         do {
@@ -564,7 +584,28 @@ private struct CullFocusPage: View {
     /// Full-resolution tiles, nearest the middle first. Tiles that have left the screen are
     /// dropped, and a task for tiles no longer wanted is cancelled, which stops their requests.
     private func loadTiles(for level: TilePlan.Level, ev: Double) async {
-        guard case .tiles(let wanted) = level, placed else { return }
+        comparisonFailed = false
+        if compareBaseID != nil { failure = nil }
+        guard case .tiles(let wanted) = level else {
+            guard let baseID = compareBaseID else { return }
+            let key = inspectionKey
+            let client = services.client, loader = services.loader
+            func url(_ id: Int) -> URL {
+                let url = client.imageURL(id: id, size: .view, hdr: key)
+                return key != nil && ev != 0 ? url.appending(queryItems: [URLQueryItem(name: "ev", value: String(ev))]) : url
+            }
+            let hdr = await ImagePipeline.load(url(frame.id), maxPixel: ImagePixels.view, loader: loader)
+            guard !Task.isCancelled else { return }
+            let base = await ImagePipeline.load(url(baseID), maxPixel: ImagePixels.view, loader: loader)
+            guard !Task.isCancelled else { return }
+            hdrFit = hdr?.image
+            baseFit = base?.image
+            fitShift = ev
+            comparisonFailed = base == nil || hdr == nil
+            if hdr == nil { failure = "Comparison unavailable." }
+            return
+        }
+        guard placed else { return }
         let keepWantedIDs = Set(wanted.map(\.id))
         tiles = tiles.filter { entry in
             guard let colon = entry.key.firstIndex(of: ":") else { return false }
@@ -581,7 +622,7 @@ private struct CullFocusPage: View {
             for tile in missing {
                 let url = client.cropURL(
                     id: id, centerX: tile.centerX, centerY: tile.centerY,
-                    width: Double(tile.width), height: Double(tile.height), ev: ev)
+                    width: Double(tile.width), height: Double(tile.height), ev: ev, hdr: inspectionKey)
                 let key = tileKey(tile.id, ev: ev)
                 group.addTask {
                     // Not kept decoded: a crop is large, and the compressed data is cached by the loader.
@@ -604,7 +645,7 @@ private struct CullFocusPage: View {
                 for tile in missingCompare {
                     let url = client.cropURL(
                         id: baseID, centerX: tile.centerX, centerY: tile.centerY,
-                        width: Double(tile.width), height: Double(tile.height), ev: ev)
+                        width: Double(tile.width), height: Double(tile.height), ev: ev, hdr: inspectionKey)
                     let key = tileKey(tile.id, ev: ev)
                     group.addTask {
                         let loaded = try? await gate.run {
@@ -618,6 +659,8 @@ private struct CullFocusPage: View {
                 }
             }
             guard !Task.isCancelled else { return }
+            comparisonFailed = !hasVisibleCompareTiles
+            if !hasVisibleTiles && savedCrop == nil { failure = "HDR crop unavailable. Zoom or pan to retry." }
         }
         await warmNeighbours()
     }

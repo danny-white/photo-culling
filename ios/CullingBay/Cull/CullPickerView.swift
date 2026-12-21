@@ -30,7 +30,17 @@ struct CullPickerView: View {
             if let merged = picker.stack.merged {
                 HStack(spacing: 8) {
                     Button("Merged only") { picker.selectMergedOnly() }
-                    Button("Keep all \(merged.sourceCount) RAWs") { picker.selectKeepAllSources() }
+                    if let base = picker.baseIndex {
+                        Button("Base only") { picker.selectBaseOnly() }
+                            .overlay {
+                                if picker.selected == [picker.frames[base].id] {
+                                    RoundedRectangle(cornerRadius: 14).stroke(.green, lineWidth: 2)
+                                }
+                            }
+                        Button("All RAWs") { picker.selectKeepAllSources() }
+                    } else {
+                        Button("Keep all \(merged.sourceCount) RAWs") { picker.selectKeepAllSources() }
+                    }
                 }
                 .buttonStyle(CullFooterStyle(isPrimary: false))
                 Button(picker.keepLabel) { session.keepPicked() }

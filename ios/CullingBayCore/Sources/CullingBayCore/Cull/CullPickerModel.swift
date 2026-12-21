@@ -123,6 +123,18 @@ public final class CullPickerModel {
         selected = [first.id]
     }
 
+    public var baseIndex: Int? {
+        guard let merged = stack.merged, merged.kind == "hdr",
+              let base = merged.hdrValue?.baseID else { return nil }
+        return stack.frames.indices.first { $0 > 0 && stack.frames[$0].id == base }
+    }
+
+    public func selectBaseOnly() {
+        guard let index = baseIndex else { return }
+        selected = [stack.frames[index].id]
+        show(index)
+    }
+
     public func selectKeepAllSources() {
         guard stack.merged != nil else { return }
         selected = Set(stack.frames.dropFirst().map(\.id))
@@ -150,6 +162,9 @@ public final class CullPickerModel {
         let n = selected.count
         if let merged = stack.merged {
             if n == 0 { return rejectAllLabel }
+            if let baseIndex, selected == [stack.frames[baseIndex].id] {
+                return "Keep base · reject other \(merged.sourceCount)"
+            }
             if selected.contains(frames[0].id) {
                 if n == 1 { return "Keep merged (reject \(merged.sourceCount) RAWs)" }
                 return "Keep merged + \(n - 1) \(n == 2 ? "RAW" : "RAWs")"

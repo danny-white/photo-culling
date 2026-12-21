@@ -90,14 +90,15 @@ struct CullCardsView: View {
             if let card = session.card {
                 CullCardPage(
                     card: card,
-                    viewURL: services.client.imageURL(id: card.frame.id, size: .view),
+                    viewURL: services.client.imageURL(id: card.frame.id, size: .view, hdr: card.stack.merged?.hdrValue?.inspection?.key),
                     thumbURL: services.client.imageURL(id: card.frame.id, size: .thumb),
                     chrome: chrome,
                     onToggleChrome: toggleChrome,
                     onDecide: { decide(card.stack.id, $0) },
                     onBrowse: browse,
                     canGoPrevious: session.cursor > 0,
-                    onFocus: { session.openFocus(tapped: $0) })
+                    onFocus: { session.openFocus(tapped: $0) },
+                    inspect: { session.openFocus(region: $0) })
                     .id(card.frame.id)
                     .transition(transition)
             }
@@ -169,7 +170,7 @@ struct CullCardsView: View {
         var wanted: [(url: URL, pixels: Int)] = []
         for stack in session.stacks.dropFirst(session.cursor + 1).prefix(2) {
             let frame = Self.shownFrame(of: stack, decisions: session.decisions)
-            wanted.append((client.imageURL(id: frame.id, size: .view), ImagePixels.view))
+            wanted.append((client.imageURL(id: frame.id, size: .view, hdr: stack.merged?.hdrValue?.inspection?.key), ImagePixels.view))
             if stack.frames.count > 1 {
                 for member in stack.frames.prefix(6) {
                     wanted.append((client.imageURL(id: member.id, size: .thumb), ImagePixels.thumb))

@@ -2988,6 +2988,18 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
     def api_img(rowid):
         if "hdr" in request.args:
             directory, role = inspection(rowid)
+            ev = request.args.get("ev", 0.0, type=float)
+            if ev not in hdr_render.SHIFTS:
+                abort(400)
+            if ev:
+                suffix = hdr_render.SHIFTS[ev]
+                preview = directory / f"{role}-{suffix}-view.jpg"
+                if not preview.exists():
+                    with Image.open(directory / f"{role}-{suffix}.jpg") as image:
+                        image.draft("RGB", (1200,1200))
+                        image.thumbnail((1616,1616))
+                        previews.write_atomic(image, preview, quality=93)
+                return send_from_directory(directory, preview.name, max_age=86400)
             return send_from_directory(directory, f"{role}-view.jpg", max_age=86400)
         edge = IMG_EDGE.get(request.args.get("s", "view"), IMG_EDGE["view"])
         con = db_ro()

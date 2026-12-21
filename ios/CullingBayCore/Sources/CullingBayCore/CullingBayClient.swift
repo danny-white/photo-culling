@@ -367,22 +367,22 @@ public actor CullingBayClient {
 
     // MARK: URL builders
 
-    public nonisolated func imageURL(id: Int, size: ImageSize) -> URL {
+    public nonisolated func imageURL(id: Int, size: ImageSize, hdr: String? = nil) -> URL {
         switch size {
         case .thumb, .view:
             return URLBuilding.url(
-                base: baseURL, path: "/m/api/img/\(id)", query: [("s", size.rawValue)])
+                base: baseURL, path: "/m/api/img/\(id)", query: [("s", size.rawValue)] + (hdr.map { [("hdr", $0)] } ?? []))
         case .large:
             return URLBuilding.url(
                 base: baseURL, path: "/m/api/export/\(id)", query: [("s", "large")])
         }
     }
 
-    public nonisolated func hdrMapURL(id: Int, clipped: Bool = false) -> URL {
+    public nonisolated func hdrMapURL(id: Int, clipped: Bool = false, hdr: String? = nil) -> URL {
         URLBuilding.url(
             base: baseURL,
             path: "/m/api/hdr-map/\(id)",
-            query: clipped ? [("mode", "clipped")] : []
+            query: (clipped ? [("mode", "clipped")] : []) + (hdr.map { [("hdr", $0)] } ?? [])
         )
     }
 
@@ -390,7 +390,7 @@ public actor CullingBayClient {
     /// 0...1); `width`/`height` are source pixels (clamped to 64...2400 and rounded). Optional `ev`
     /// shifts RAW decode exposure in stops (-2...3) for highlight/shadow inspection.
     public nonisolated func cropURL(
-        id: Int, centerX: Double, centerY: Double, width: Double, height: Double, ev: Double = 0
+        id: Int, centerX: Double, centerY: Double, width: Double, height: Double, ev: Double = 0, hdr: String? = nil
     ) -> URL {
         let x = URLBuilding.clamp(centerX, 0...1)
         let y = URLBuilding.clamp(centerY, 0...1)
@@ -400,6 +400,7 @@ public actor CullingBayClient {
             ("x", URLBuilding.fraction(x)), ("y", URLBuilding.fraction(y)),
             ("w", String(w)), ("h", String(h)),
         ]
+        if let hdr { query.append(("hdr", hdr)) }
         let clampedEV = URLBuilding.clamp(ev, -2.0...3.0)
         if abs(clampedEV) >= 0.05 {
             query.append(("ev", String(format: "%.1f", clampedEV)))

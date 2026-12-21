@@ -674,7 +674,7 @@ public final class CullSessionModel {
     /// `frameIndex` (the one on the big picture by default) and the burst's other frames can be
     /// stepped to. It starts at the camera's AF point, or at `tapped` (fractions of the frame,
     /// from `CullFocusModel.imagePoint`) when the frame has none, else the middle.
-    public func openFocus(frameIndex: Int? = nil, tapped: Point? = nil) {
+    public func openFocus(frameIndex: Int? = nil, tapped: Point? = nil, region: HDRInspection.Region? = nil) {
         guard let stack = currentStack else { return }
         let frames: [Frame]
         let index: Int
@@ -698,11 +698,13 @@ public final class CullSessionModel {
                 compareBaseIDs[dng.id] = baseID
             }
         }
+        let inspection = stack.merged?.hdrValue?.inspection
+        let target = region.flatMap { inspection?.point(for: $0) }
         focus = CullFocusModel(
-            frames: frames, index: index, point: frames[index].afPoint ?? tapped ?? frames[index].focusSpot,
+            frames: frames, index: index, point: target ?? frames[index].afPoint ?? tapped ?? frames[index].focusSpot,
             returnScreen: screen, linked: linked,
             marks: Dictionary(uniqueKeysWithValues: frames.compactMap { f in board.frameMark(f).map { (f.id, $0) } }),
-            compareBaseIDs: compareBaseIDs)
+            compareBaseIDs: compareBaseIDs, inspection: inspection, initialShift: target == nil ? 0 : (region?.shift ?? 0))
         screen = .focus
     }
 

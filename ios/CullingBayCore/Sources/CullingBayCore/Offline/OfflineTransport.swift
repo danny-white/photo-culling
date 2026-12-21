@@ -105,6 +105,8 @@ public struct OfflineTransport: HTTPTransport {
             if rest == "days" {
                 self = .days
             } else if rest.hasPrefix("img/") {
+                // Saved previews are ordinary camera renders, never a revision-matched pair.
+                if URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.contains(where: { $0.name == "hdr" }) == true { return nil }
                 guard let id = Int(rest.dropFirst("img/".count)),
                       let size = URLComponents(url: url, resolvingAgainstBaseURL: false)?
                           .queryItems?.first(where: { $0.name == "s" })?.value,
