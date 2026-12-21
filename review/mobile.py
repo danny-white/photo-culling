@@ -210,11 +210,17 @@ def guarded(fn):
 
 
 def day_of(path: str) -> str | None:
-    """'/mnt/passport/Pictures/2026/2026-10-01/DSC05036.ARW' -> '2026/2026-10-01'."""
-    if not path.startswith(LIBRARY_ROOT + "/"):
-        return None
-    rel = path[len(LIBRARY_ROOT) + 1:]
-    return rel.rsplit("/", 1)[0] if "/" in rel else None
+    """'/mnt/passport/Pictures/2026/2026-10-01/DSC05036.ARW' -> '2026/2026-10-01'.
+    Also maps inbox-staged merges ('.../merges/2026/2026-10-01/DSC05040-HDR.dng' -> '2026/2026-10-01')."""
+    if path.startswith(LIBRARY_ROOT + "/"):
+        rel = path[len(LIBRARY_ROOT) + 1:]
+        return rel.rsplit("/", 1)[0] if "/" in rel else None
+    marker = "/merges/"
+    idx = path.find(marker)
+    if idx != -1:
+        rel = path[idx + len(marker):]
+        return rel.rsplit("/", 1)[0] if "/" in rel else None
+    return None
 
 
 _YEAR_RE = re.compile(r"^\d{4}$")
@@ -2439,7 +2445,8 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
             return jsonify({"error": "no such day"}), 404
         best, bursts = gallery_flags()
         if bursts:
-            leads = {s["lead"] for s in opened_day_stacks(day, rows)}
+            sts = stacks.attach_merges(opened_day_stacks(day, rows), day_merges(day))
+            leads = {s["lead"] for s in sts}
             rows = [r for r in rows if r["rowid"] in leads]
         rows.sort(key=lambda r: (r["capture_ts"] or 0, r["rowid"]))
         return jsonify({"day": day, "date": day_date(day), "summary": day_summaries().get(f"{LIBRARY_ROOT}/{day}"),
