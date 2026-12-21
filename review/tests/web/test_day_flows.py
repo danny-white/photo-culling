@@ -6,6 +6,13 @@ import unittest
 from webharness import DAY, BrowserCase
 
 OTHER = "2019/2019-08-13"
+
+
+def frame_count(day):
+    # The reference day has 32 originals plus any newly merged DNGs.
+    return 32 + sum(bool(s.get("merged")) for s in day["stacks"])
+
+
 # what the plug-in would report from a sync: two stacks picked by hand in Lightroom, one rated
 CATALOG = ("2026-10-01\tDSC05062.ARW\t1\t0\tyou\t", "2026-10-01\tDSC05066.ARW\t1\t3\tyou\tyou",
            "2026-10-01\tDSC05063.ARW\t0\t4\t\tyou")
@@ -26,13 +33,14 @@ class Lightroom(BrowserCase):
         self.open_day()
         self.key("p")                                   # stack 0 kept: 4 of 5
         self.wait_toast("Kept DSC05036")
-        self.page.click('.film-thumb[data-stack="2"]')
+        # Stack 2 may already have its HDR. Stacks 3 and 4 are unmerged brackets.
+        self.page.click('.film-thumb[data-stack="3"]')
         self.assertTrue(self.page.query_selector(".detail-rail .pb-all.sugg"), "a bracket suggests Keep all")
         self.assertIn("Looks like a bracket", self.text(".detail-rail .badges"))
         self.key("a")
         self.wait_toast("Kept all 3 · bracket")
         self.assertEqual(self.text("#budget"), "Kept 5 of 5")
-        self.key("a")                                   # stack 3, the sixth keep
+        self.key("a")                                   # stack 4, the sixth keep
         self.wait_toast("1 over this shoot’s 5")
         self.assertEqual(self.text("#budget"), "Kept 6 · 1 over 5")
         self.assertIn("over", self.page.get_attribute("#budget", "class"))
@@ -47,7 +55,8 @@ class Grid(BrowserCase):
         self.wait_toast("Kept all 3")
         self.key("g")
         self.wait_screen("grid")
-        self.assertEqual(self.page.eval_on_selector_all(".gv-t", "t => t.length"), 32)
+        self.assertEqual(self.page.eval_on_selector_all(".gv-t", "t => t.length"),
+                         frame_count(self.server.get("/m/api/day/" + DAY)))
         self.assertIn("3 picked · 1 rejected", self.text(".top .t"))
         self.assertIn("grayscale", self.page.eval_on_selector(".gv-t.m-reject img", "i => getComputedStyle(i).filter"))
         self.page.click('[data-act=grid-filter][data-f="picks"]')
@@ -63,22 +72,22 @@ class Grid(BrowserCase):
 
 class SendAndStartOver(BrowserCase):
     def test_send_from_the_review(self):
-        self.server.reject_all(DAY, stacks=15, finish=False)
+        total = frame_count(self.server.reject_all(DAY, stacks=15, finish=False))
         self.open_day()
         self.key("x")
         self.wait_screen("summary")
         self.drain()
-        self.assertEqual(self.text("[data-act=send]"), "Send 32 to Lightroom")
+        self.assertEqual(self.text("[data-act=send]"), f"Send {total} to Lightroom")
         self.page.click("[data-act=send]")
-        self.wait_toast("Queued 32 for Lightroom. On the Mac: Sync AI Cull Data.")
+        self.wait_toast(f"Queued {total} for Lightroom. On the Mac: Sync AI Cull Data.")
         rows = (self.server.inbox / "cull-decisions.tsv").read_text().splitlines()
         self.assertEqual(rows[0], "#cull-decisions v1")
-        self.assertGreaterEqual(sum(not row.startswith('#') for row in rows), 32)
+        self.assertGreaterEqual(sum(not row.startswith('#') for row in rows), total)
         self.assertTrue(self.page.is_disabled("[data-act=send]"))
         self.assertEqual(self.text("[data-act=send]"), "Waiting for Lightroom")
 
     def test_overdue_receipt_is_resendable_in_days_and_review(self):
-        self.server.reject_all(DAY)
+        total = frame_count(self.server.reject_all(DAY))
         self.assertEqual(self.server.write("POST", f"/m/api/day/{DAY}/send", {})[0], 200)
         self.server.sql("UPDATE cull_decisions SET sent_at=? WHERE path LIKE ?",
                         "2000-01-01T00:00:00", "%/DSC05036.ARW")
@@ -91,16 +100,16 @@ class SendAndStartOver(BrowserCase):
         day.click()
         self.wait_screen("summary")
         self.assertIn("1 Lightroom receipt overdue", self.text(".scroll"))
-        self.assertIn("31 waiting for the next Sync AI Cull Data", self.text(".scroll"))
+        self.assertIn(f"{total - 1} waiting for the next Sync AI Cull Data", self.text(".scroll"))
         self.assertEqual(self.text("[data-act=send]"), "Send 1 to Lightroom")
         self.page.click("[data-act=send]")
         self.wait_toast("Queued 1 for Lightroom")
         self.assertEqual(self.text("[data-act=send]"), "Waiting for Lightroom")
         self.assertNotIn("receipt overdue", self.text(".scroll"))
-        self.assertIn("32 waiting for the next Sync AI Cull Data", self.text(".scroll"))
+        self.assertIn(f"{total} waiting for the next Sync AI Cull Data", self.text(".scroll"))
 
     def test_undo_reopens_a_finished_day_in_the_desktop_list(self):
-        self.server.reject_all(DAY, stacks=15, finish=False)
+        total = frame_count(self.server.reject_all(DAY, stacks=15, finish=False))
         self.open_day()
         self.key("x")
         self.wait_screen("summary")
@@ -115,7 +124,7 @@ class SendAndStartOver(BrowserCase):
         self.wait_toast("Undone:")
         self.drain()
         self.page.click('.top [data-act="days"]')
-        day.get_by_text("31 unsent").wait_for()
+        day.get_by_text(f"{total - 1} unsent").wait_for()
         day.get_by_text("Finished, not sent").wait_for(state="hidden")
         self.assertEqual(self.server.sql("SELECT finished_at FROM cull_days WHERE day=?", DAY), [(None,)])
 

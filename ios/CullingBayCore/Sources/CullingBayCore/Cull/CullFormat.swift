@@ -1,8 +1,20 @@
 import Foundation
 
+extension CullMerged {
+    public var label: String { kind == "pano" ? "Pano" : "HDR" }
+    public var badge: String { "\(label) · \(sourceCount) RAWs" }
+
+    var keptText: String { "Kept \(label) · \(sourceCount) source RAWs rejected" }
+    var rejectedText: String { "Rejected · merged + \(sourceCount) source RAWs" }
+}
+
 /// Strings and small helpers the Cull tab shares, ported from `app.js`. Pure and deterministic,
 /// with no locale: the web app's text is English (British spelling) whatever the phone is set to.
 public enum CullFormat {
+    static func customSelection(kept: Int, total: Int) -> String {
+        "Custom · kept \(kept) of \(total) frames"
+    }
+
     static let weekdays = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
     /// `en-GB` short months, with `Sept` as current ICU prints it.
     static let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sept", "Oct", "Nov", "Dec"]

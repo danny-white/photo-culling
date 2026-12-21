@@ -1,5 +1,5 @@
-/* The desktop layout, the only one: desktop.js sets html.wide on every computer (a phone or tablet
-   gets a page pointing to the iPhone app instead). Under 900 px the window scrolls sideways rather
+/* The desktop layout: desktop.js sets html.wide on every computer.
+   Under 900 px the window scrolls sideways rather
    than squeezing: the rail keeps its 340 px, so 900 leaves the photo a 560 px stage (a 3:2 frame at
    about 540 x 360). Narrower, the photo is too small to judge and the day header crowds; it wraps
    at about 640 px. */
@@ -24,8 +24,16 @@ html.wide .detail-rail .sh-id{font-size:13px}
 html.wide .detail-rail .badges,html.wide .detail-rail .pk-bd{position:static;max-width:none;display:flex;flex-wrap:wrap;gap:5px}
 html.wide .detail-rail .bd{background:none;padding:4px 0;margin-right:8px;color:var(--muted);border-radius:0;box-shadow:none}
 html.wide .detail-rail .bd-dot::before{background:var(--muted)}
+html.wide .merge-pill{min-height:28px;font-size:12px}
+html.wide .merge-pill.on-photo{position:absolute;left:10px;top:10px}
+html.wide .merge-pill:hover{background:var(--accent);color:var(--on-accent)}
+html.wide .detail-rail:has(.pk-presets){gap:8px}
+html.wide #view .detail-rail:has(.pk-presets) .band{height:clamp(110px,calc(100vh - 560px),38vh)}
+html.wide .detail-rail .pk-presets{padding:0}
+html.wide .detail-rail .pk-presets .pb2{padding:4px 8px}
 html.wide .rail-crop{flex:none;width:100%;padding:0;border:0;background:none;text-align:left;cursor:zoom-in}
 html.wide #view .detail-rail .band{display:block!important;height:clamp(160px,38vh,560px);width:100%;min-height:100px}
+html.wide .band.merged-preview img{object-fit:none}
 html.wide .detail-rail .band .bd{left:0;top:0;right:0;margin:0;padding:5px 8px;background:var(--bg);color:var(--muted)}
 html.wide .rail-facts{flex:1 1 auto;min-height:60px;overflow:auto;display:flex;flex-direction:column;gap:10px;padding:2px}
 html.wide .detail-rail .sh-why{padding:0;background:none;border-radius:0;line-height:1.5}
@@ -37,6 +45,7 @@ html.wide #view .detail-rail .stars button{height:34px;background:none;border-ra
 html.wide #view .detail-rail .bar{padding:6px 0 0;flex-direction:row;flex-wrap:wrap}
 html.wide .detail-rail .pb{border:1px solid var(--line);border-radius:4px;min-width:60px;min-height:48px;background:none;font-size:12px}
 html.wide .detail-rail .pb-all{color:var(--ink)}
+html.wide .detail-rail .pb-sources{min-width:88px}
 html.wide .detail-rail .pb.on,html.wide .detail-rail .pb.sugg{background:none;box-shadow:none;border-color:currentColor}
 html.wide .detail-rail .pb-undo{flex:.7}
 html.wide .detail-rail .hint,html.wide .detail-rail .pk-note{margin:0;padding:0;text-align:left;line-height:1.6}
@@ -52,6 +61,10 @@ html.wide .film-thumb,html.wide .pk-th{position:relative;flex:none;width:100px;h
 html.wide .film-thumb img,html.wide .pk-th img{width:100%;height:100%;object-fit:contain;display:block;border-radius:0}
 html.wide .film-thumb.st-keep,html.wide .film-thumb.st-hero{border-bottom-color:var(--keep)}
 html.wide .film-thumb.st-reject{border-bottom-color:var(--reject)}
+html.wide .film-thumb.merged.st-keep{border-color:var(--keep)}
+html.wide .film-thumb.merged.st-reject{border-color:var(--reject)}
+html.wide .pk-th.pk-merged{border-color:var(--accent)}
+html.wide .pk-tag{bottom:2px;left:2px;font-size:11px}
 html.wide .film-thumb.st-reject img{opacity:.4;filter:grayscale(1)}
 html.wide .film-thumb.cur,html.wide .pk-th.cur{outline:2px solid var(--ink);outline-offset:0}
 html.wide .film-thumb span{position:absolute;right:4px;bottom:4px;padding:2px 5px;background:var(--bg);font-size:11px}

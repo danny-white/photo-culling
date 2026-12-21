@@ -395,10 +395,11 @@ public final class CullSessionModel {
         guard let stack = currentStack else { return nil }
         let frame = board.shown(stack)
         let st = board.status(stack)
-        let isBurst = stack.frames.count > 1
+        let isBurst = stack.merged == nil && stack.frames.count > 1
 
         var badges: [CullBadge] = []
         switch stack.kind {
+        case _ where stack.merged != nil: break
         case .pano: badges.append(CullBadge(text: "Looks like a panorama", style: .hint))
         case .bracket: badges.append(CullBadge(text: "Looks like a bracket", style: .hint))
         default:
@@ -429,18 +430,23 @@ public final class CullSessionModel {
             default: return verdict != .hero && (st.source == .lightroom || !isBurst || kept < stack.frames.count)
             }
         }
-        let keepPressed = isBurst ? pressed(.keep) : pressed(.keep) || pressed(.hero)
+        let keepPressed: Bool
+        if stack.merged != nil {
+            keepPressed = CullBoard.isPick(board.decisions[frame.id]) && kept == 1
+        } else {
+            keepPressed = pressed(.keep) || (!isBurst && pressed(.hero))
+        }
 
         let n = board.stacks.count
         return CullCard(
             stack: stack, frame: frame, status: st, isBurst: isBurst,
-            suggestsKeepAll: (stack.kind == .pano || stack.kind == .bracket) && !st.isDone,
+            suggestsKeepAll: stack.merged == nil && (stack.kind == .pano || stack.kind == .bracket) && !st.isDone,
             badges: badges, chip: chip, statusLine: board.statusLine(stack),
             strip: isBurst ? stack.frames.prefix(6).map { CullStripItem(frame: $0, mark: board.markOf($0)) } : [],
-            stripMore: max(0, stack.frames.count - 6),
+            stripMore: isBurst ? max(0, stack.frames.count - 6) : 0,
             pressed: CullPressed(reject: pressed(.reject), keepAll: isBurst && pressed(.keepAll), keep: keepPressed),
             stars: !isBurst && st.isDone && st.verdict != .reject ? board.frameMark(frame)?.stars ?? 0 : 0,
-            keepAllLabel: "Keep all \(stack.frames.count)",
+            keepAllLabel: stack.merged.map { "Sources (\($0.sourceCount))" } ?? "Keep all \(stack.frames.count)",
             keepLabel: isBurst ? "Choose" : "Keep",
             fileLine: ([frame.file] + frame.partners).joined(separator: " + ") + " · \(cursor + 1)/\(n)")
     }
@@ -465,9 +471,18 @@ public final class CullSessionModel {
                 kept += 1
             }
         }
-        let rejects = all.filter {
-            let d = board.decisions[$0.id]
-            return d?.flag == .reject && d?.state != .conflict
+        var burstRejects: [Frame] = [], mergeRejects: [Frame] = [], outright: [Frame] = []
+        for stack in board.stacks {
+            for frame in stack.frames {
+                guard let d = board.decisions[frame.id], d.flag == .reject, d.state != .conflict else { continue }
+                if stack.merged != nil {
+                    mergeRejects.append(frame)
+                } else if !d.note.isEmpty {
+                    burstRejects.append(frame)
+                } else {
+                    outright.append(frame)
+                }
+            }
         }
         let won = all.filter { board.decisions[$0.id]?.state == .conflict }
         let skipped = board.lrDone
@@ -504,7 +519,6 @@ public final class CullSessionModel {
             note = "Kept \(keptStacks) of this shoot’s goal of \(limit)" + (basis.map { " (\($0))." } ?? ".")
         }
 
-        let burstNote: (Frame) -> Bool = { !(self.board.decisions[$0.id]?.note ?? "").isEmpty }
         let keptList: [CullSummary.Kept] = board.stacks.enumerated().compactMap { index, stack in
             let st = board.status(stack)
             guard st.isDone, st.verdict != .reject, let first = stack.frames.first else { return nil }
@@ -538,8 +552,7 @@ public final class CullSessionModel {
                 : "The phone said otherwise, but you had flagged " + (won.count > 1 ? "these" : "this")
                 + " in Lightroom yourself, so Lightroom kept your flag. Change it there if the phone was right.",
             keptStacks: keptList,
-            rejectsFromBursts: rejects.filter(burstNote),
-            rejectsOutright: rejects.filter { !burstNote($0) },
+            rejectsFromBursts: burstRejects, rejectsFromMerges: mergeRejects, rejectsOutright: outright,
             overBudget: max(0, over), budgetHeading: heading, budgetNote: note, budgetDropHint: dropHint,
             sendLabel: unsent > 0 ? "Send \(unsent) to Lightroom" : queued > 0 ? "Waiting for Lightroom"
                 : landed > 0 ? "In Lightroom" : "Send to Lightroom",
@@ -599,15 +612,16 @@ public final class CullSessionModel {
     public func reject() {
         guard screen == .cards || screen == .picker, let stack = currentStack else { return }
         picker = nil
+        let label = stack.frames.count > 1
+            ? "Rejected all \(stack.frames.count)" : "Rejected " + CullFormat.stem(stack.frames[0].file)
         commit(
-            stack.frames.count > 1
-                ? "Rejected all \(stack.frames.count)" : "Rejected " + CullFormat.stem(stack.frames[0].file),
+            stack.merged?.rejectedText ?? label,
             stack.frames.map { CullChange(id: $0.id, flag: .reject, note: "", via: .card) })
     }
 
     /// Keeps every frame of the stack and moves on.
     public func keepAll() {
-        guard screen == .cards, let stack = currentStack else { return }
+        guard screen == .cards, let stack = currentStack, stack.merged == nil else { return }
         commit(
             "Kept all \(stack.frames.count)"
                 + (stack.kind == .pano ? " · panorama" : stack.kind == .bracket ? " · bracket" : ""),
@@ -641,12 +655,13 @@ public final class CullSessionModel {
         warmCards()
     }
 
-    /// `pk-keep` and `ko-keep`: keeps what the picker has ticked (or, in the knock-out, whatever
-    /// is not out) as picks, with the stars the picker gave, and rejects the rest of the burst
-    /// with the burst note, all by `.burst`. It moves on like any decision, and Undo takes it
-    /// back. With nothing to keep, nothing happens.
+    /// Commit the whole selection as one action. Only a source tray can confirm an empty selection.
     public func keepPicked() {
         guard screen == .picker, let picker, let stack = currentStack, picker.canKeep else { return }
+        if picker.selected.isEmpty {
+            reject()
+            return
+        }
         self.picker = nil
         keepFrames(of: stack, picker.keeps, rates: picker.keepRates, via: .burst)
     }
@@ -705,7 +720,7 @@ public final class CullSessionModel {
     public func keepFromFocus() {
         guard screen == .focus, focus?.returnScreen == .cards, let stack = currentStack else { return }
         closeFocus()
-        if stack.frames.count > 1 {
+        if stack.merged == nil && stack.frames.count > 1 {
             openPicker(fromStart: false)
         } else {
             keep()
@@ -736,6 +751,19 @@ public final class CullSessionModel {
         }
         let keepIDs = Set(keeps.map(\.id))
         let others = stack.frames.filter { !keepIDs.contains($0.id) }
+        if let merged = stack.merged {
+            let dng = stack.frames[0].id
+            let mergedOnly = keepIDs == [dng]
+            changes += others.map { frame in
+                let note = frame.id == dng ? "Merged rejected · kept source RAW(s)"
+                    : mergedOnly ? "Merged into \(merged.file)" : ""
+                return CullChange(id: frame.id, flag: .reject, note: note, via: via)
+            }
+            let label = mergedOnly ? merged.keptText
+                : CullFormat.customSelection(kept: keeps.count, total: stack.frames.count)
+            commit(label, changes)
+            return
+        }
         let note = Self.notePrefix + keeps.map { CullFormat.stem($0.file) }.joined(separator: ", ")
         changes += others.map { CullChange(id: $0.id, flag: .reject, note: note, via: via) }
         let head = "Kept " + (keeps.count > 1

@@ -20,12 +20,15 @@ from __future__ import annotations
 
 import math
 import os
+import re
 
 import numpy as np
 
 BURST_GAP_S = 2.0            # photo_cull.BURST_GAP_S
 PRESS_GAP_S = 60.0           # frames of one press further apart than this are a counter oddity, not one press
+BRACKET_PRESS_GAP_S = 10.0   # exposure-bracket presses finish within seconds; larger gaps are culled/unrelated frames
 RAW_EXTENSIONS = {".arw", ".cr2", ".cr3", ".nef", ".dng", ".raf", ".orf", ".rw2", ".pef", ".srw"}
+_DERIVED_RE = re.compile(r"-(?:hdr|pano|edit)(?:-\d+)?$", re.IGNORECASE)
 
 BRACKET_MIN_FRAMES = 3
 BRACKET_LUM_SPREAD = 60.0    # mean luminance (0-255) between darkest and brightest frame
@@ -41,12 +44,14 @@ KEEP_FLOOR = 5               # the hours cap is never below five: even a five-mi
 PANO_MIN_FRAMES = 3
 PANO_PHASH_BITS = 20         # adjacent frames differ by at least this many of 64 phash bits
 PANO_MIN_SHIFT = 0.08        # and slide at least this fraction of the frame, all the same way
-# A panorama shot press by press (each frame its own press, which Sony numbers from 1, so
-# group_bursts keeps them apart). Calibrated on the whole library on 25 Nov 2026: these found all
-# 22 real sweeps and let through 4 camera pans that look the same (an airshow, a gondola ride).
+PANO_TIGHT_SHIFT = 0.05      # tighter overlap step still accepted when phase-correlation peak is very strong
+PANO_TIGHT_PEAK = 0.15       # peak required to accept a tight overlap step (0.05..0.08)
+# A panorama shot press by press (or with brief multi-frame shutter holds in continuous drive).
+# Calibrated on the whole library (25 Nov 2026; tightened 20 Dec 2026 to bridge brief bursts
+# and tight overlap steps without splitting a single sweep into multiple panos).
 PANO_PRESS_GAP_S = 3.0       # the presses of a hand-held sweep come at most this far apart
 PANO_STEP_MIN_PEAK = 0.035   # neighbours overlap: their phase-correlation peak reaches this (~0.02 unrelated)
-PANO_STEP_MAX_CV = 0.35      # and the camera turns about as far each time (spread of the steps over their mean)
+PANO_STEP_MAX_CV = 0.45      # and the camera turns about as far each time (spread of the steps over their mean)
 
 
 def _stem(filename: str) -> str:
@@ -55,6 +60,12 @@ def _stem(filename: str) -> str:
 
 def _is_raw(filename: str) -> bool:
     return os.path.splitext(filename)[1].lower() in RAW_EXTENSIONS
+
+
+def is_derived(filename: str) -> bool:
+    """True for Lightroom/pipeline-merged outputs (-HDR, -Pano, -Edit) that must stand alone
+    and never join raw bursts, brackets, or panorama sweeps."""
+    return bool(_DERIVED_RE.search(_stem(filename)))
 
 
 def pair_frames(rows: list[dict]) -> list[dict]:
@@ -85,30 +96,82 @@ def same_press(prev: dict, f: dict) -> bool | None:
         return None
     if prev.get("seq") is not None and f.get("seq") is not None:
         dt = (f["capture_ts"] - prev["capture_ts"]) if f["capture_ts"] is not None and prev["capture_ts"] is not None else None
-        return f["seq"] > 1 and f["drive"] == prev["drive"] and dt is not None and 0 <= dt <= PRESS_GAP_S
+        max_gap = BRACKET_PRESS_GAP_S if f["drive"] == "bracket" else PRESS_GAP_S
+        return f["seq"] > 1 and f["drive"] == prev["drive"] and dt is not None and 0 <= dt <= max_gap
     if (f["drive"] == "bracket") != (prev["drive"] == "bracket"):
         return False
     return None
 
 
+def _split_merged_brackets(group: list[dict]) -> list[list[dict]]:
+    """Split consecutive untagged-seq exposure brackets (e.g. Canon AEB where seq is None and
+    multiple 3-shot brackets were fired within BURST_GAP_S) back into individual 3-frame brackets."""
+    if (len(group) < 6 or len(group) % 3 != 0
+            or not all(f.get("drive") == "bracket" and f.get("seq") is None for f in group)):
+        return [group]
+    chunks = [group[i:i + 3] for i in range(0, len(group), 3)]
+    # Check that each 3-frame chunk has a consistent AEB luminance signature (mid/dark/bright or monotonic)
+    patterns = set()
+    intra_dts = []
+    for ch in chunks:
+        lums = [f.get("mean_lum") for f in ch]
+        if any(l is None for l in lums):
+            return [group]
+        a, b, c = lums
+        if b < a < c:
+            patterns.add("0-+")
+        elif c < a < b:
+            patterns.add("0+-")
+        elif a < b < c:
+            patterns.add("-0+")
+        elif c < b < a:
+            patterns.add("+0-")
+        else:
+            return [group]
+        for x, y in zip(ch, ch[1:]):
+            if x.get("capture_ts") is not None and y.get("capture_ts") is not None:
+                intra_dts.append(y["capture_ts"] - x["capture_ts"])
+    if len(patterns) != 1:
+        return [group]
+    # Inter-bracket gaps should exceed intra-bracket cadence (avoids splitting duplicate -2 exports)
+    max_intra = max(intra_dts) if intra_dts else 0.0
+    for ch1, ch2 in zip(chunks, chunks[1:]):
+        if ch1[-1].get("capture_ts") is None or ch2[0].get("capture_ts") is None:
+            return [group]
+        inter = ch2[0]["capture_ts"] - ch1[-1]["capture_ts"]
+        if inter < max(0.3, max_intra * 1.4):
+            return [group]
+    return chunks
+
+
 def group_bursts(frames: list[dict], gap: float = BURST_GAP_S) -> list[list[dict]]:
     """One shutter press where the camera's tags say (same_press); otherwise consecutive frames
     from one camera within `gap` seconds. Frames without a capture time or camera (unreadable
-    EXIF) stay single, as in photo_cull.cluster_bursts."""
+    EXIF) stay single, as in photo_cull.cluster_bursts. Derived files (-HDR, -Pano, -Edit)
+    always stand alone and never interrupt an in-progress burst or bracket if their timestamp
+    sorts between source frames."""
     groups: list[list[dict]] = []
     prev = None
+    last_raw_group_idx: int | None = None
     for f in frames:
+        if is_derived(f["filename"]):
+            groups.append([f])
+            continue
         same = None if prev is None else same_press(prev, f)
         if same is None:
             same = (prev is not None and f["capture_ts"] is not None and prev["capture_ts"] is not None
                     and f.get("camera") and prev.get("camera") == f.get("camera")
                     and f["capture_ts"] - prev["capture_ts"] <= gap)
-        if same:
-            groups[-1].append(f)
+        if same and last_raw_group_idx is not None:
+            groups[last_raw_group_idx].append(f)
         else:
+            last_raw_group_idx = len(groups)
             groups.append([f])
         prev = f
-    return groups
+    out: list[list[dict]] = []
+    for g in groups:
+        out.extend(_split_merged_brackets(g))
+    return out
 
 
 def is_bracket(group: list[dict]) -> bool:
@@ -204,19 +267,13 @@ def phase_shift(a: np.ndarray, b: np.ndarray) -> tuple[float, float]:
 
 def pano_confirmed(greys: list[np.ndarray]) -> bool:
     """Every adjacent shift goes the same way along one axis, by at least PANO_MIN_SHIFT of the
-    frame, and dominates the other axis."""
+    frame (or PANO_TIGHT_SHIFT with a strong peak), dominates the other axis, and has a real
+    phase-correlation overlap peak (>= PANO_STEP_MIN_PEAK)."""
     if len(greys) < PANO_MIN_FRAMES:
         return False
-    shifts = [phase_shift(a, b) for a, b in zip(greys, greys[1:])]
-    h, w = greys[0].shape
-    for axis, size in ((1, w), (0, h)):
-        along = [s[axis] for s in shifts]
-        across = [s[1 - axis] for s in shifts]
-        if (all(abs(v) >= PANO_MIN_SHIFT * size for v in along)
-                and (all(v > 0 for v in along) or all(v < 0 for v in along))
-                and all(abs(v) > abs(c) for v, c in zip(along, across))):
-            return True
-    return False
+    steps = [phase_step(a, b) for a, b in zip(greys, greys[1:])]
+    dirs = [_sweep_direction(st) for st in steps]
+    return all(d is not None for d in dirs) and len({d[:2] for d in dirs}) == 1
 
 
 def phase_step(a: np.ndarray, b: np.ndarray) -> tuple[float, float, float]:
@@ -242,8 +299,9 @@ def _sweep_direction(step) -> tuple[str, bool, float] | None:
     dy, dx, peak = step
     if peak < PANO_STEP_MIN_PEAK:
         return None
+    min_shift = PANO_TIGHT_SHIFT if peak >= PANO_TIGHT_PEAK else PANO_MIN_SHIFT
     for axis, along, across in (("x", dx, dy), ("y", dy, dx)):
-        if abs(along) >= PANO_MIN_SHIFT and abs(along) > abs(across):
+        if abs(along) >= min_shift and abs(along) > abs(across):
             return axis, along > 0, abs(along)
     return None
 
@@ -262,7 +320,7 @@ def sweep_segments(steps: list) -> list[tuple[int, int]]:
         if start is not None and last - start + 1 >= PANO_MIN_FRAMES:
             mean = sum(alongs) / len(alongs)
             spread = (sum((a - mean) ** 2 for a in alongs) / len(alongs)) ** 0.5
-            if mean > 0 and spread / mean <= PANO_STEP_MAX_CV:
+            if mean >= PANO_MIN_SHIFT and spread / mean <= PANO_STEP_MAX_CV:
                 segs.append((start, last))
 
     for i, step in enumerate(steps):
@@ -276,49 +334,83 @@ def sweep_segments(steps: list) -> list[tuple[int, int]]:
     return segs
 
 
-def _press_runs(groups: list[list[dict]]) -> list[list[int]]:
-    """Runs of PANO_MIN_FRAMES or more consecutive one-frame groups from one camera, each taken
-    within PANO_PRESS_GAP_S of the one before: the shape of a panorama shot press by press."""
-    runs, cur, prev = [], [], None
+def _sweep_runs(groups: list[list[dict]]) -> list[list[int]]:
+    """Runs of consecutive non-bracket, non-derived groups from one camera, each taken within
+    PANO_PRESS_GAP_S of the previous group's last frame, containing at least PANO_MIN_FRAMES
+    frames and at least two groups (so press-by-press sweeps and sweeps with brief multi-frame
+    shutter holds in continuous drive stay whole)."""
+    runs, cur, cur_frames, prev = [], [], 0, None
     for i, group in enumerate(groups):
-        f = group[0] if len(group) == 1 else None
-        if f is None:
-            if len(cur) >= PANO_MIN_FRAMES:
+        if is_bracket(group) or any(is_derived(f["filename"]) for f in group):
+            if cur_frames >= PANO_MIN_FRAMES and len(cur) >= 2:
                 runs.append(cur)
-            cur, prev = [], None
+            cur, cur_frames, prev = [], 0, None
             continue
-        near = (prev is not None and f.get("capture_ts") is not None and prev.get("capture_ts") is not None
-                and 0 <= f["capture_ts"] - prev["capture_ts"] <= PANO_PRESS_GAP_S
-                and f.get("camera") and f.get("camera") == prev.get("camera"))
+        first_f = group[0]
+        near = (prev is not None and first_f.get("capture_ts") is not None and prev.get("capture_ts") is not None
+                and 0 <= first_f["capture_ts"] - prev["capture_ts"] <= PANO_PRESS_GAP_S
+                and first_f.get("camera") and first_f.get("camera") == prev.get("camera"))
         if near:
             cur.append(i)
+            cur_frames += len(group)
         else:
-            if len(cur) >= PANO_MIN_FRAMES:
+            if cur_frames >= PANO_MIN_FRAMES and len(cur) >= 2:
                 runs.append(cur)
-            cur = [i]
-        prev = f
-    if len(cur) >= PANO_MIN_FRAMES:
+            cur, cur_frames = [i], len(group)
+        prev = group[-1]
+    if cur_frames >= PANO_MIN_FRAMES and len(cur) >= 2:
         runs.append(cur)
     return runs
 
 
 def merge_press_sweeps(groups: list[list[dict]], measure) -> tuple[list[list[dict]], set[int]]:
-    """Join the one-press groups that sweep into one group each. measure(a, b) gives phase_step for
-    two frames (or None when it can't). Returns the new groups and the indices (in the new list) of
-    the joined ones, which are panoramas."""
-    joins: dict[int, int] = {}                 # first group index -> last group index, inclusive
-    for run in _press_runs(groups):
-        frames = [groups[i][0] for i in run]
+    """Join consecutive groups whose frames sweep steadily one way into one panorama group each.
+    Handles both press-by-press sweeps and sweeps interrupted by brief multi-frame bursts.
+    measure(a, b) gives phase_step for two frames (or None when it can't). Returns the new groups
+    and the indices (in the new list) of the joined ones, which are panoramas."""
+    # Map group index -> list of replacement (frames, is_pano) entries for groups touched by a sweep
+    replacements: dict[int, tuple[int, list[tuple[list[dict], bool]]]] = {}
+    for run in _sweep_runs(groups):
+        flat = [(gi, f) for gi in run for f in groups[gi]]
+        frames = [f for _, f in flat]
         steps = [measure(a, b) for a, b in zip(frames, frames[1:])]
-        for first, last in sweep_segments(steps):
-            joins[run[first]] = run[last]
+        # Only keep sweep segments that span at least 2 original groups (never carve a sub-slice out of one burst)
+        segs = [(first, last) for first, last in sweep_segments(steps) if flat[first][0] != flat[last][0]]
+        if not segs:
+            continue
+        # Only replace the span of groups actually involved in at least one sweep segment
+        touched_gis: set[int] = set()
+        for first, last in segs:
+            for k in range(first, last + 1):
+                touched_gis.add(flat[k][0])
+        # Build ordered output over the run's frames, preserving non-swept original groups
+        seg_by_start = {first: last for first, last in segs}
+        out_entries: list[tuple[list[dict], bool]] = []
+        k = 0
+        while k < len(flat):
+            if k in seg_by_start:
+                last = seg_by_start[k]
+                out_entries.append(([flat[j][1] for j in range(k, last + 1)], True))
+                k = last + 1
+            else:
+                gi = flat[k][0]
+                buf = [flat[k][1]]
+                k += 1
+                while k < len(flat) and flat[k][0] == gi and k not in seg_by_start:
+                    buf.append(flat[k][1])
+                    k += 1
+                out_entries.append((buf, False))
+        replacements[run[0]] = (run[-1], out_entries)
+
     out, panos, i = [], set(), 0
     while i < len(groups):
-        if i in joins:
-            last = joins[i]
-            panos.add(len(out))
-            out.append([f for g in groups[i:last + 1] for f in g])
-            i = last + 1
+        if i in replacements:
+            last_gi, entries = replacements[i]
+            for grp_frames, is_p in entries:
+                if is_p:
+                    panos.add(len(out))
+                out.append(grp_frames)
+            i = last_gi + 1
         else:
             out.append(groups[i])
             i += 1
@@ -400,3 +492,81 @@ def build_stacks(rows: list[dict], measure=None) -> list[dict]:
             } for f in group],
         })
     return stacks
+
+
+def _derived_base_stem(filename: str) -> tuple[str, str] | None:
+    """For '-HDR.*' or '-Pano.*' derived files, return (merge_kind, base_stem_lower), else None."""
+    m = re.match(r"^(.+?)-(hdr|pano)(?:-\d+)?$", _stem(filename), re.IGNORECASE)
+    if not m:
+        return None
+    return m.group(2).lower(), m.group(1).lower()
+
+
+def attach_merges(day_stacks: list[dict], merges_by_key: dict[tuple[str, str], dict] | None = None) -> list[dict]:
+    """Attach merged HDR/Pano DNGs to their source bracket/pano stacks and hide the standalone
+    merged single card. Matches both recorded `merges` rows (by (kind, sorted source_key)) and
+    pre-existing Lightroom -HDR/-Pano files in the same day (by stem). Mutates stacks in place
+    and returns the filtered list."""
+    merges_by_key = merges_by_key or {}
+    # Index standalone derived single stacks by lowercase filename and by (kind, base_stem)
+    standalone_by_file: dict[str, int] = {}
+    standalone_by_stem: dict[tuple[str, str], list[int]] = {}
+    for idx, s in enumerate(day_stacks):
+        if s["kind"] == "single" and len(s["frames"]) == 1:
+            fn = s["frames"][0]["file"]
+            parsed = _derived_base_stem(fn)
+            if parsed is not None:
+                standalone_by_file[fn.lower()] = idx
+                standalone_by_stem.setdefault(parsed, []).append(idx)
+
+    consumed: set[int] = set()
+    for idx, s in enumerate(day_stacks):
+        if s.get("merged") is not None:
+            continue
+        if s["kind"] not in ("bracket", "pano"):
+            continue
+        mkind = "hdr" if s["kind"] == "bracket" else "pano"
+        src_files = sorted(f["file"] for f in s["frames"])
+        source_key = ",".join(src_files)
+
+        target_idx = None
+        staged = False
+        rec = merges_by_key.get((mkind, source_key))
+        if rec and rec.get("status") == "ok":
+            cand = standalone_by_file.get((rec.get("output_file") or "").lower())
+            if cand is not None and cand not in consumed:
+                target_idx = cand
+                staged = bool(rec.get("staged_path") and not rec.get("final_path"))
+
+        if target_idx is None:
+            # Fallback: match pre-existing Lightroom -HDR.dng / -Pano.dng by stem
+            for f in s["frames"]:
+                st_key = (mkind, _stem(f["file"]))
+                for cand in standalone_by_stem.get(st_key, ()):
+                    if cand not in consumed:
+                        target_idx = cand
+                        staged = False
+                        break
+                if target_idx is not None:
+                    break
+
+        if target_idx is None:
+            continue
+
+        consumed.add(target_idx)
+        merged_frame = dict(day_stacks[target_idx]["frames"][0], is_merged=True)
+        source_frames = [dict(f, is_merged=False) for f in s["frames"]]
+        s["frames"] = [merged_frame] + source_frames
+        s["lead"] = merged_frame["id"]
+        s["merged"] = {
+            "id": merged_frame["id"],
+            "file": merged_frame["file"],
+            "kind": mkind,
+            "staged": staged,
+            "status": "ok",
+            "source_count": len(source_frames),
+        }
+
+    if not consumed:
+        return day_stacks
+    return [s for i, s in enumerate(day_stacks) if i not in consumed]

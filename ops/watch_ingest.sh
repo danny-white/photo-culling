@@ -443,6 +443,16 @@ for folder in "${todo[@]}"; do
         log "previews FAILED for $folder (non-fatal, continuing)"
     fi
 
+    # Best-effort auto HDR + Pano merging (stages 16-bit Linear DNGs into $INBOX/merges and builds
+    # their previews so Culling Bay shows the merged output right away). Prefers venv-pets (or $PY in container).
+    MERGE_PY="$PETS_PY"
+    [ -x "$MERGE_PY" ] || MERGE_PY="$PY"
+    if [ -x "$MERGE_PY" ] && [ -f "$PROJ/merge_pipeline.py" ]; then
+        if ! run_step merges "$MERGE_PY" merge_pipeline.py --db "$DB" --folder "$folder" --inbox "$INBOX"; then
+            log "merges FAILED for $folder (non-fatal, continuing)"
+        fi
+    fi
+
     if ! run_step export "$PY" photo_cull.py export --plugin-data "$tsv" --plugin-data-append --folder "$folder" \
             --db "$DB" --csv "$PROJ/trial_out/report.csv"; then
         log "export FAILED for $folder -- leaving unmarked, will retry next poll"

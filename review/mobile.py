@@ -681,6 +681,36 @@ def make_blueprint(*, db_ro, anno, pc, cache_dir: Path, static_dir: Path, state_
         finally:
             con.close()
 
+    def day_merges(day: str) -> dict[tuple[str, str], dict]:
+        """Recorded merges for a shoot folder, keyed by (kind, source_key)."""
+        con = db_ro()
+        try:
+            folder = f"{LIBRARY_ROOT}/{day}"
+            rows = con.execute(
+                "SELECT kind, source_key, output_file, staged_path, final_path, status "
+                "FROM merges WHERE folder=? AND status='ok'",
+                (folder,),
+            ).fetchall()
+            return {(r["kind"], r["source_key"]): dict(r) for r in rows}
+        except sqlite3.OperationalError:
+            return {}
+        finally:
+            con.close()
+
+    def staged_merge_paths(day: str) -> set[str]:
+        """Inbox-staged merged DNG paths belonging to `day` (not yet moved into Pictures)."""
+        con = db_ro()
+        try:
+            return {r["staged_path"] for r in con.execute(
+                "SELECT staged_path FROM merges WHERE folder=? AND status='ok' "
+                "AND staged_path IS NOT NULL AND (final_path IS NULL OR final_path='')",
+                (f"{LIBRARY_ROOT}/{day}",),
+            )}
+        except sqlite3.OperationalError:
+            return set()
+        finally:
+            con.close()
+
     def day_rows(day: str) -> list[dict]:
         con = db_ro()
         try:
@@ -688,9 +718,26 @@ def make_blueprint(*, db_ro, anno, pc, cache_dir: Path, static_dir: Path, state_
             rows = [dict(r) for r in con.execute(
                 f"SELECT {ROW_COLS} FROM images WHERE status='ok' AND path >= ? AND path < ?",
                 (prefix, prefix[:-1] + "0"))]   # '0' sorts right after '/': exactly this folder's subtree
+            # Also include inbox-staged merged DNGs belonging to this folder (not yet moved to Pictures)
+            try:
+                staged = [r["staged_path"] for r in con.execute(
+                    "SELECT staged_path FROM merges WHERE folder=? AND status='ok' "
+                    "AND staged_path IS NOT NULL AND (final_path IS NULL OR final_path='')",
+                    (f"{LIBRARY_ROOT}/{day}",),
+                )]
+            except sqlite3.OperationalError:
+                staged = []
+            if staged:
+                have = {r["path"] for r in rows}
+                extra = [p for p in staged if p not in have]
+                if extra:
+                    q = ",".join("?" * len(extra))
+                    rows.extend(dict(r) for r in con.execute(
+                        f"SELECT {ROW_COLS} FROM images WHERE status='ok' AND path IN ({q})", extra))
         finally:
             con.close()
-        return [r for r in rows if day_of(r["path"]) == day]
+        folder_prefix = f"{LIBRARY_ROOT}/{day}/"
+        return [r for r in rows if (day_of(r["path"]) == day if r["path"].startswith(LIBRARY_ROOT + "/") else True)]
 
     def known_day(con, day: str) -> bool:
         """Accept library days or retained phone state, without building stacks."""
@@ -715,10 +762,13 @@ def make_blueprint(*, db_ro, anno, pc, cache_dir: Path, static_dir: Path, state_
             return {}
         if not isinstance(data, dict):
             return {}
-        if data.get("version") == 2:
+        if data.get("version") == 3:
             results = data.get("results")
             return results if isinstance(results, dict) else {}
-        # Older caches also stored False when a source was unavailable.
+        if data.get("version") == 2:
+            # v2 caches used pano_confirmed without peak filtering and only checked [:8].
+            return {}
+        # Legacy unversioned caches also stored False when a source was unavailable.
         return {key: value for key, value in data.items() if value is True}
 
     # Panoramas shot press by press: stacks.merge_press_sweeps measures each pair of neighbouring
@@ -824,10 +874,15 @@ def make_blueprint(*, db_ro, anno, pc, cache_dir: Path, static_dir: Path, state_
                 key = ",".join(str(f["id"]) for f in s["frames"])
                 if key not in known:
                     try:
-                        ims = [grey(f["path"]) for f in s["frames"][:8]]
-                        same = len({im.size for im in ims}) == 1
-                        known[key] = bool(same and stacks.pano_confirmed(
-                            [np.asarray(im, dtype=float) for im in ims]))
+                        greys = [thumb_grey(f["path"]) for f in s["frames"]]
+                        if any(g is None for g in greys):
+                            ims = [grey(f["path"]) for f in s["frames"]]
+                            same = len({im.size for im in ims}) == 1
+                            arrs = [np.asarray(im, dtype=float) for im in ims]
+                        else:
+                            same = len({g.shape for g in greys}) == 1
+                            arrs = [g.astype(float) for g in greys]
+                        known[key] = bool(same and stacks.pano_confirmed(arrs))
                     except Exception:  # an incomplete check can be tried on the next open
                         continue
                     changed = True
@@ -836,7 +891,7 @@ def make_blueprint(*, db_ro, anno, pc, cache_dir: Path, static_dir: Path, state_
             if changed:
                 tmp = pano_file.with_name(f"{pano_file.name}.{uuid.uuid4().hex}.tmp")
                 try:
-                    tmp.write_text(json.dumps({"version": 2, "results": known}))
+                    tmp.write_text(json.dumps({"version": 3, "results": known}))
                     tmp.replace(pano_file)
                 except OSError:
                     log.warning("could not save %s", pano_file.name, exc_info=True)
@@ -1420,6 +1475,7 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
         with perf.stage("stacks"):
             day_stacks = opened_day_stacks(day, rows)
             confirm_panos(day_stacks)
+            day_stacks = stacks.attach_merges(day_stacks, day_merges(day))
             save_sweeps()
         paths = [p for s in day_stacks for f in s["frames"] for p in [f["path"]]]
         con = anno_db()
@@ -1511,7 +1567,8 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
             if c.get("note") is not None and not bounded_text(c["note"], MAX_DECISION_TEXT):
                 return jsonify(error=f"note must be null or text up to {MAX_DECISION_TEXT} characters"), 400
         paths = paths_for([c["id"] for c in changes])
-        if len(paths) != len({c["id"] for c in changes}) or any(day_of(p) != day for p in paths.values()):
+        staged = staged_merge_paths(day) if any(day_of(p) != day for p in paths.values()) else set()
+        if len(paths) != len({c["id"] for c in changes}) or any(day_of(p) != day and p not in staged for p in paths.values()):
             return jsonify({"error": "unknown frame, or a frame from another day"}), 400
         with decide_lock(paths.values()):
             con = anno_db()
@@ -1612,7 +1669,7 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
             if not sqlite_int(body["lead"]):
                 return jsonify({"error": "lead must be an int"}), 400
             cursor_path = paths_for([body["lead"]]).get(body["lead"])
-            if cursor_path is None or day_of(cursor_path) != day:
+            if cursor_path is None or (day_of(cursor_path) != day and cursor_path not in staged_merge_paths(day)):
                 return jsonify({"error": "unknown frame, or a frame from another day"}), 400
         with lock:
             con = anno_db()

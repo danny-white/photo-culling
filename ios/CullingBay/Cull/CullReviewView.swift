@@ -110,12 +110,16 @@ struct CullReviewView: View {
                 noteText(note)
             }
         }
-        if summary.rejectsFromBursts.isEmpty && summary.rejectsOutright.isEmpty {
+        if summary.rejectsFromBursts.isEmpty && summary.rejectsFromMerges.isEmpty && summary.rejectsOutright.isEmpty {
             noteText("No rejects today.")
         } else {
             if !summary.rejectsFromBursts.isEmpty {
                 sectionLabel("From bursts · similar frame kept")
                 rejectGrid(summary.rejectsFromBursts)
+            }
+            if !summary.rejectsFromMerges.isEmpty {
+                sectionLabel("From HDR and panorama stacks")
+                rejectGrid(summary.rejectsFromMerges)
             }
             if !summary.rejectsOutright.isEmpty {
                 sectionLabel("Rejected outright")

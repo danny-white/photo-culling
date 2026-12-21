@@ -1,5 +1,5 @@
 /* Culling Bay. A darkroom in every theme: a neutral surround for judging photos. The base
-   styles; desktop.css lays them out beside the rail (the only layout since 2026-11-24). */
+   styles also serve linked days on phones. Desktop adds a rail in desktop.css. */
 :root{
   --bg:#0C0D0E; --panel:#1A1C1F; --raise:#272A2E; --ink:#F2F3F4; --muted:#9BA1A8; --line:#30343A;
   --keep:#41D18A; --reject:#FF5D52; --hint:#F3C04B; --accent:#93B4FF; --on-accent:#0B1020;
@@ -66,12 +66,20 @@ html.hide-af .af{display:none}
 .bd{display:inline-flex;align-items:center;gap:5px;font:600 11px/1 var(--body);padding:5px 8px;border-radius:999px;background:rgba(0,0,0,.62);color:var(--hint)}
 .bd-dot::before{content:"";width:6px;height:6px;border-radius:50%;background:var(--hint)}
 .bd-lr{color:#fff;box-shadow:inset 0 0 0 1.5px rgba(255,255,255,.55)}
+.merge-pill{border:1px solid var(--accent);border-radius:999px;background:rgba(11,16,32,.9);color:var(--accent);font:600 13px/1 var(--body);padding:0 12px;min-height:40px;cursor:pointer;white-space:nowrap}
+.merge-pill:active{background:var(--accent);color:var(--on-accent)}
+html:not(.wide) .card{height:100%}
+html:not(.wide) :is(.band,.hint,.pk-note){display:none}
+html:not(.wide) .stline span{white-space:normal}
+html:not(.wide) .stars button{height:44px}
+html:not(.wide) #app{padding-bottom:env(safe-area-inset-bottom)}
 
 .bar{display:flex;gap:8px;padding:6px 12px 2px;flex:none}
 .pb{flex:1;min-height:58px;border-radius:16px;border:0;background:var(--panel);font:600 12px/1 var(--body);display:grid;place-items:center;align-content:center;gap:5px;cursor:pointer;padding:0}
 .pb svg{width:23px;height:23px}
 .pb-rej{color:var(--reject)} .pb-keep{color:var(--keep)} .pb-hero{color:var(--hint)}
 .pb-all{color:var(--accent)}
+.pb-sources{color:var(--accent);flex:1.35;white-space:nowrap}
 .pb-all.sugg{background:rgba(147,180,255,.16);box-shadow:inset 0 0 0 1.5px var(--accent)}
 .pb-undo{flex:.75;color:var(--muted)}
 .pb:disabled{opacity:.35;cursor:default}
@@ -177,6 +185,13 @@ html.hide-af .af{display:none}
 .pk-th{position:relative;flex:none;width:62px;height:42px;padding:0;border:2px solid transparent;border-radius:6px;background:#000;cursor:pointer}
 .pk-th img{width:100%;height:100%;object-fit:contain;border-radius:4px;display:block}
 .pk-th.cur{border-color:#fff}
+.pk-th.pk-merged{border-color:var(--accent)}
+.pk-merged.cur{outline:2px solid var(--ink);outline-offset:2px}
+.pk-tag{position:absolute;bottom:0;left:0;padding:2px 5px;background:var(--accent);color:var(--on-accent);font:700 10px/1.2 var(--body)}
+.pk-div{flex:0 0 1px;background:var(--line);margin:2px 3px}
+.pk-presets{display:flex;gap:8px;padding:6px 12px 0;flex:none}
+.pk-presets .pb2{font-size:12px;line-height:1.35;color:var(--muted);background:var(--panel);border:1px solid var(--line)}
+.pk-presets .pb2[aria-pressed="true"]{color:var(--accent);border-color:currentColor}
 .pk-th .dot{position:absolute;left:50%;bottom:-10px;width:5px;height:5px;margin-left:-2.5px;border-radius:50%;background:var(--hint)}
 .pk-th b{position:absolute;right:-6px;top:-6px;width:18px;height:18px;border-radius:50%;background:var(--accent);color:var(--on-accent);display:grid;place-items:center}
 .pk-th b svg{width:11px;height:11px}

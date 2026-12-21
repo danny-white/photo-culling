@@ -107,6 +107,28 @@ struct CullCardPage: View {
             onDecide(card.isBurst ? .choose : .keep)
         }
         .accessibilityAction(named: "Reject") { onDecide(.reject) }
+        // Outside the photo's gestures and its combined VoiceOver element so the pill
+        // has its own tap target, even on a very wide panorama.
+        .overlay(alignment: .topLeading) {
+            if chrome, let merged = card.stack.merged {
+                Button { onDecide(.choose) } label: {
+                    Label(merged.badge, systemImage: "rectangle.stack")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(.black.opacity(0.72), in: Capsule())
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityHint("Review the merged photo and its source RAWs")
+                .padding(.leading, 8)
+                .offset(dragOffset)
+                .opacity(flightFade)
+                .disabled(flying != nil || sliding)
+            }
+        }
     }
 
     // MARK: Drawing
@@ -173,6 +195,7 @@ struct CullCardPage: View {
                 CullBadgesView(badges: card.badges)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     .padding(8)
+                    .padding(.top, card.stack.merged == nil ? 0 : 40)
             }
             if isOnlyOnPhone {
                 CullPhonePill()

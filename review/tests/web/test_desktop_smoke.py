@@ -132,6 +132,18 @@ class RealPictures(BrowserCase):
         self.page.wait_for_function("[...document.querySelectorAll('.card img, .day-filmstrip img')].slice(0, 4)"
                                     ".every(i => i.complete && i.naturalWidth > 0)", timeout=60000)
         self.assertGreater(self.page.eval_on_selector(".card img", "i => i.naturalWidth"), 600)
+        # When the reference library has its HDR, exercise the actual merged DNG
+        # preview too. Its full RAW decode is unsupported on some LibRaw builds.
+        if self.page.query_selector(".film-thumb.merged"):
+            self.page.click(".film-thumb.merged")
+            self.page.wait_for_function("""() => {
+                const id = document.querySelector('.film-thumb.cur img').dataset.fid;
+                return ['.card img', '.merged-preview img'].every(sel => {
+                    const im = document.querySelector(sel);
+                    return im && im.complete && im.naturalWidth > 0 && im.src.includes('/img/' + id + '?s=view');
+                });
+            }""", timeout=60000)
+            self.assertTrue(self.page.get_attribute(".card img", "alt").lower().endswith(".dng"))
 
 
 if __name__ == "__main__":

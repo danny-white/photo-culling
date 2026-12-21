@@ -70,9 +70,9 @@ struct CullBoard: Sendable {
         stack.frames.first { $0.id == stack.lead } ?? stack.frames[0]
     }
 
-    /// The frame a card shows: the kept one, else the lead.
+    /// A merged card always previews the DNG that Keep and the star row act on.
     func shown(_ stack: Stack) -> Frame {
-        if stack.frames.count == 1 { return stack.frames[0] }
+        if stack.merged != nil || stack.frames.count == 1 { return stack.frames[0] }
         return stack.frames.first { Self.isPick(decisions[$0.id]) } ?? leadOf(stack)
     }
 
@@ -216,6 +216,16 @@ struct CullBoard: Sendable {
             let mark = frameMark(st.frame ?? f) ?? FrameMark(verdict: .reject, text: "Rejected in Lightroom", stars: 0)
             text = verdict == .reject && n > 1 ? "Rejected in Lightroom · all \(n) frames" : mark.text
             stars = mark.stars
+        } else if let merged = stack.merged {
+            if verdict == .reject {
+                text = merged.rejectedText
+            } else {
+                let kept = stack.frames.filter { Self.isPick(decisions[$0.id]) }
+                let mergedOnly = Self.isPick(decisions[f.id])
+                    && stack.frames.dropFirst().allSatisfy { decisions[$0.id]?.flag == .reject }
+                text = mergedOnly ? merged.keptText : CullFormat.customSelection(kept: kept.count, total: n)
+                stars = kept.first.flatMap(frameMark)?.stars ?? 0
+            }
         } else if verdict == .reject {
             text = n > 1 ? "Rejected · all \(n) frames" : "Rejected"
         } else {

@@ -54,14 +54,18 @@ public final class CullPickerModel {
         let picked = stack.frames.filter { CullBoard.isPick(board.decisions[$0.id]) }
         frames = stack.frames.enumerated().map { index, frame in
             var badges: [CullBadge] = []
-            if frame.id == stack.lead { badges.append(CullBadge(text: "Sharpest", style: .hint)) }
+            let sharpest = stack.merged == nil && frame.id == stack.lead
+            if sharpest { badges.append(CullBadge(text: "Sharpest", style: .hint)) }
+            if index == 0, let merged = stack.merged {
+                badges.append(CullBadge(text: merged.label, style: .measured))
+            }
             badges += frame.badges.map { CullBadge(text: $0, style: .measured) }
             let mark = board.frameMark(frame)
             if let word = board.lrWord(frame), !(mark?.text.hasSuffix("in Lightroom") ?? false) {
                 badges.append(CullBadge(text: word, style: .lightroom))
             }
             return CullPickerFrame(
-                frame: frame, index: index, isSharpest: frame.id == stack.lead, badges: badges, mark: mark)
+                frame: frame, index: index, isSharpest: sharpest, badges: badges, mark: mark)
         }
         selected = Set(picked.map(\.id))
         // The star row shows the stars a kept frame has, so they are what a keep saves.
@@ -70,6 +74,7 @@ public final class CullPickerModel {
         })
         let opening = fromStart ? stack.lead : board.shown(stack).id
         viewIndex = stack.frames.firstIndex { $0.id == opening } ?? 0
+        if stack.merged != nil && !board.status(stack).isDone { selectMergedOnly() }
         warm()
     }
 
@@ -113,26 +118,44 @@ public final class CullPickerModel {
 
     // MARK: Keeping
 
+    public func selectMergedOnly() {
+        guard stack.merged != nil, let first = stack.frames.first else { return }
+        selected = [first.id]
+    }
+
+    public func selectKeepAllSources() {
+        guard stack.merged != nil else { return }
+        selected = Set(stack.frames.dropFirst().map(\.id))
+    }
+
     /// The frames a keep saves as picks, in shooting order: the ticked ones.
     public var keeps: [Frame] { stack.frames.filter { selected.contains($0.id) } }
 
     /// Their stars.
     public var keepRates: [Int: Int] { rates }
 
-    /// A keep with nothing to keep is refused.
-    public var canKeep: Bool { !keeps.isEmpty }
+    /// The source tray can also confirm Reject all.
+    public var canKeep: Bool { stack.merged != nil || !selected.isEmpty }
 
     // MARK: Words
 
     /// `Burst of 5`.
-    public var title: String { "Burst of \(frames.count)" }
+    public var title: String { stack.merged?.badge ?? "Burst of \(frames.count)" }
 
     /// `Tick the keepers`.
     public var subtitle: String { "Tick the keepers" }
 
     /// `Keep 2 · reject 3`, or `Tick a keeper`.
     public var keepLabel: String {
-        let n = keeps.count
+        let n = selected.count
+        if let merged = stack.merged {
+            if n == 0 { return rejectAllLabel }
+            if selected.contains(frames[0].id) {
+                if n == 1 { return "Keep merged (reject \(merged.sourceCount) RAWs)" }
+                return "Keep merged + \(n - 1) \(n == 2 ? "RAW" : "RAWs")"
+            }
+            return "Keep \(n) \(n == 1 ? "RAW" : "RAWs") · reject merged"
+        }
         return n > 0 ? "Keep \(n) · reject \(frames.count - n)" : "Tick a keeper"
     }
 

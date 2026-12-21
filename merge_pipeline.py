@@ -1,0 +1,343 @@
+#!/usr/bin/env python3
+"""Select HDR brackets and panorama sweeps, then stage their DNGs for Lightroom."""
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import re
+import sqlite3
+from contextlib import ExitStack, closing, contextmanager
+from datetime import datetime, timezone
+from functools import lru_cache
+from pathlib import Path
+
+from review import previews, stacks
+
+ROOT = Path(__file__).resolve().parent
+VERSIONS = {"hdr": "hdr-v1", "pano": "pano-v3"}
+MERGED = re.compile(r"(.+)-(hdr|pano)(?:-\d+)?$", re.IGNORECASE)
+log = logging.getLogger(__name__)
+
+
+def ensure_merges_schema(conn: sqlite3.Connection) -> None:
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS merges (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            kind        TEXT NOT NULL,
+            folder      TEXT NOT NULL,
+            source_key  TEXT NOT NULL,
+            source_ids  TEXT NOT NULL,
+            output_file TEXT NOT NULL,
+            staged_path TEXT,
+            final_path  TEXT,
+            version     TEXT NOT NULL,
+            status      TEXT NOT NULL,
+            error_msg   TEXT,
+            stats_json  TEXT,
+            created_at  TEXT NOT NULL,
+            UNIQUE(kind, folder, source_key)
+        )
+    """)
+
+
+def eligible_merge_candidates(rows: list[dict], existing_merges: set[tuple[str, str]],
+                              measure=None) -> list[dict]:
+    """Select from one shoot. Keep the stable filename key separate from shot order."""
+    merged_stems = set()
+    sources = {}
+    for row in rows:
+        match = MERGED.fullmatch(Path(row["filename"]).stem)
+        if match:
+            merged_stems.add((match[2].lower(), match[1].lower()))
+        else:
+            # An interleaved Lightroom output must not split its own source stack.
+            sources[row["rowid"]] = row
+
+    # Reuse the exact phase peaks that confirmed the sweep in build_stacks.
+    steps = {}
+
+    def step(a, b):
+        key = (a["rowid"], b["rowid"])
+        if key not in steps:
+            steps[key] = measure(a, b)
+        return steps[key]
+
+    candidates = []
+    for stack in stacks.build_stacks(list(sources.values()), measure=step if measure is not None else None):
+        if stack["kind"] not in ("bracket", "pano"):
+            continue
+        # Stack frames are display records. Drive, EV and EXIF live on the original rows.
+        frames = [sources[f["id"]] for f in stack["frames"]]
+        if len(frames) < 3:
+            continue
+        if stack["kind"] == "bracket":
+            if not all(f.get("drive") == "bracket" for f in frames):
+                continue
+            if len({f["ev"] for f in frames if f.get("ev") is not None}) < 2:
+                continue
+            kind, suffix, naming_frame = "hdr", "HDR", frames[0]
+        else:
+            if len(frames) == 3:
+                if measure is None or not all(
+                    (s := step(a, b)) is not None and s[2] >= 0.08
+                    for a, b in zip(frames, frames[1:])
+                ):
+                    continue
+            kind, suffix, naming_frame = "pano", "Pano", frames[-1]
+
+        key = ",".join(sorted(f["filename"] for f in frames))
+        if (kind, key) in existing_merges or any(
+            (kind, Path(f["filename"]).stem.lower()) in merged_stems for f in frames
+        ):
+            continue
+        lead = sources[stack["lead"]]
+        candidates.append({
+            "kind": kind,
+            "folder": str(Path(lead["path"]).parent),
+            "source_key": key,
+            "source_ids": [f["rowid"] for f in frames],
+            "source_paths": [Path(f["path"]) for f in frames],
+            "output_file": f'{Path(naming_frame["filename"]).stem}-{suffix}.dng',
+            "lead_capture_ts": lead["capture_ts"],
+            "camera": lead.get("camera"),
+            "lens": lead.get("lens"),
+        })
+    return candidates
+
+
+def stage_output_path(inbox_dir: Path, folder: str, output_file: str) -> Path:
+    day = Path(folder).name
+    year = day[:4] if day[:4].isdigit() else "misc"
+    return inbox_dir / "merges" / year / day / output_file
+
+
+def _thumbnail_measure():
+    """Match mobile's phase measurements using only the local 320px preview cache."""
+    import numpy as np
+    from PIL import Image
+
+    @lru_cache(maxsize=2)
+    def grey(path):
+        with Image.open(previews.preview_path(previews.CACHE, path, previews.SIZES["thumb"])) as im:
+            return np.asarray(im.convert("L"), dtype=np.float32)
+
+    def measure(a, b):
+        try:
+            left, right = grey(a["path"]), grey(b["path"])
+        except (OSError, ValueError):
+            return None
+        return stacks.phase_step(left, right) if left.shape == right.shape else None
+
+    return measure
+
+
+def _folder_candidates(conn, folder, measure):
+    prefix = folder.rstrip("/") + "/"
+    cur = conn.cursor()
+    cur.row_factory = sqlite3.Row
+    rows = [dict(row) for row in cur.execute("""
+        SELECT rowid, * FROM images
+        WHERE status='ok' AND path >= ? AND path < ? AND path = ? || filename
+    """, (prefix, prefix[:-1] + "0", prefix))]
+    existing = {(kind, key) for kind, key in conn.execute(
+        "SELECT kind, source_key FROM merges WHERE folder=? AND status='ok'", (folder,)
+    )}
+    return eligible_merge_candidates(rows, existing, measure=measure)
+
+
+@contextmanager
+def _gpu_lease(enabled):
+    # Only acquisition can fall back. Never run a failed merge twice.
+    with ExitStack() as stack:
+        lease = None
+        if enabled:
+            try:
+                import gpu_queue
+                lease = stack.enter_context(gpu_queue.lease(
+                    "photo-review", "photo-export.v1", priority="standard",
+                    timeout=gpu_queue.INGEST_ACQUIRE_TIMEOUT, on_unavailable="bypass",
+                ))
+            except (ImportError, OSError) as exc:
+                log.warning("GPU scheduler unavailable, running directly (%s)", exc)
+        if lease is not None:
+            lease.check_active()
+        yield
+        if lease is not None:
+            lease.finish("ok", "unknown", 1)
+
+
+def _hdr(paths, output):
+    from hdr_merge import merge_bracket_to_dng
+    return merge_bracket_to_dng(paths, output)
+
+
+def _pano(paths, output):
+    from pano_merge import stitch_panorama_16bit_dng
+    return stitch_panorama_16bit_dng(paths, output, half_size=True)
+
+
+def _preview(path):
+    ensure = getattr(previews, "ensure_previews", None)
+    if ensure is not None:
+        return ensure(path)
+    # The standalone preview builder uses string paths and reports failures by name.
+    result = previews.make(str(path))
+    if result in ("unreadable", "undecodable"):
+        log.warning("Preview %s for %s", result, path)
+
+
+def _stage(candidate, staged, merge_fn, use_gpu_lease):
+    staged.parent.mkdir(parents=True, exist_ok=True)
+    tmp = staged.with_name(staged.name + ".tmp.dng")
+    try:
+        with _gpu_lease(use_gpu_lease):
+            stats = merge_fn(candidate["source_paths"], tmp) or {}
+            if stats.get("ok") is False:
+                raise RuntimeError(stats.get("error") or "Merge failed")
+            if stats.get("dng_path") == str(tmp):
+                stats = dict(stats, dng_path=str(staged))
+            stats_json = json.dumps(stats)
+            info = tmp.stat()
+            if not info.st_size:
+                raise ValueError("Merge produced an empty DNG")
+        os.replace(tmp, staged)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    return stats_json, info
+
+
+def _record(conn, candidate, staged, *, stats_json=None, info=None, error=None):
+    now = datetime.now(timezone.utc).isoformat()
+    status = "ok" if error is None else "error"
+    with conn:
+        conn.execute("""
+            INSERT INTO merges (kind, folder, source_key, source_ids, output_file, staged_path,
+                                version, status, error_msg, stats_json, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(kind, folder, source_key) DO UPDATE SET
+                source_ids=excluded.source_ids, output_file=excluded.output_file,
+                staged_path=excluded.staged_path, final_path=NULL, version=excluded.version,
+                status=excluded.status, error_msg=excluded.error_msg,
+                stats_json=excluded.stats_json, created_at=excluded.created_at
+        """, (candidate["kind"], candidate["folder"], candidate["source_key"],
+              json.dumps(candidate["source_ids"]), candidate["output_file"],
+              str(staged) if error is None else None, VERSIONS[candidate["kind"]],
+              status, error, stats_json, now))
+        if error is None:
+            ts = candidate["lead_capture_ts"]
+            conn.execute("""
+                INSERT INTO images (path, filename, status, capture_ts, camera, lens,
+                                    size, mtime, processed_at)
+                VALUES (?, ?, 'ok', ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(path) DO UPDATE SET
+                    filename=excluded.filename, status='ok', capture_ts=excluded.capture_ts,
+                    camera=excluded.camera, lens=excluded.lens, size=excluded.size,
+                    mtime=excluded.mtime, processed_at=excluded.processed_at
+            """, (str(staged), candidate["output_file"], ts + 0.1 if ts is not None else None,
+                  candidate["camera"], candidate["lens"], info.st_size, info.st_mtime, now))
+
+
+def run_merge_for_folder(conn, folder, inbox_dir, *, measure=None, dry_run=False,
+                         hdr_fn=None, pano_fn=None, preview_fn=None, use_gpu_lease=True,
+                         limit=0) -> dict:
+    """Run independent merges. Successful rows suppress repeats, errors are retryable."""
+    ensure_merges_schema(conn)
+    folder = str(Path(folder))
+    candidates = _folder_candidates(conn, folder, measure or _thumbnail_measure())
+    if limit:
+        candidates = candidates[:limit]
+    summary = {"folder": folder, "candidates": len(candidates), "ok": 0, "errors": 0,
+               "outputs": [c["output_file"] for c in candidates]}
+    if dry_run:
+        return summary
+
+    merge_fns = {"hdr": hdr_fn or _hdr, "pano": pano_fn or _pano}
+    preview_fn = preview_fn or _preview
+    for candidate in candidates:
+        staged = stage_output_path(Path(inbox_dir), folder, candidate["output_file"])
+        try:
+            stats_json, info = _stage(candidate, staged, merge_fns[candidate["kind"]], use_gpu_lease)
+            _record(conn, candidate, staged, stats_json=stats_json, info=info)
+        except Exception as exc:
+            error = str(exc) or type(exc).__name__
+            _record(conn, candidate, staged, error=error)
+            log.error("Merge failed for %s (%s)", staged, error)
+            summary["errors"] += 1
+            continue
+        summary["ok"] += 1
+        try:
+            preview_fn(staged)
+        except Exception as exc:
+            log.warning("Preview failed for %s (%s)", staged, exc)
+    return summary
+
+
+def reconcile_moved_merges(conn, folder) -> int:
+    """Keep the final image row if indexed, otherwise move the staged row in place."""
+    ensure_merges_schema(conn)
+    folder = str(Path(folder))
+    pending = conn.execute("""
+        SELECT id, output_file, staged_path FROM merges
+        WHERE folder=? AND final_path IS NULL AND status='ok'
+    """, (folder,)).fetchall()
+    moved = 0
+    with conn:
+        for merge_id, filename, staged in pending:
+            final = str(Path(folder) / filename)
+            indexed = conn.execute("SELECT 1 FROM images WHERE path=?", (final,)).fetchone()
+            if not indexed and not Path(final).is_file():
+                continue
+            if staged and staged != final:
+                if indexed:
+                    conn.execute("DELETE FROM images WHERE path=?", (staged,))
+                else:
+                    conn.execute("UPDATE images SET path=? WHERE path=?", (final, staged))
+            conn.execute("UPDATE merges SET final_path=? WHERE id=?", (final, merge_id))
+            moved += 1
+    return moved
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--db", type=Path, default=ROOT / "trial_out" / "trial.db")
+    scope = parser.add_mutually_exclusive_group(required=True)
+    scope.add_argument("--folder", type=Path, help="Process one shoot folder")
+    scope.add_argument("--backfill", action="store_true", help="Process indexed folders, newest names first")
+    parser.add_argument("--inbox", type=Path, default=Path("/mnt/Passport_AICullInbox"))
+    parser.add_argument("--dry-run", action="store_true", help="List outputs without running merges or reconciliation")
+    parser.add_argument("--limit", type=int, default=0, help="Maximum candidates across all folders (0 for all)")
+    parser.add_argument("--no-gpu-lease", action="store_true")
+    args = parser.parse_args()
+    if args.limit < 0:
+        parser.error("--limit must be nonnegative")
+
+    errors = 0
+    remaining = args.limit
+    with closing(sqlite3.connect(args.db.resolve().as_uri() + "?mode=rw", uri=True, timeout=30)) as conn:
+        if args.dry_run:
+            # Closing without a commit also rolls back first-run schema creation.
+            conn.execute("BEGIN")
+        if args.backfill:
+            folders = sorted({Path(path).parent for (path,) in conn.execute(
+                "SELECT path FROM images WHERE status='ok'"
+            ) if not Path(path).is_relative_to(args.inbox)}, reverse=True)
+        else:
+            folders = [args.folder]
+        for folder in folders:
+            moved = 0 if args.dry_run else reconcile_moved_merges(conn, folder)
+            result = run_merge_for_folder(conn, folder, args.inbox, dry_run=args.dry_run,
+                                          use_gpu_lease=not args.no_gpu_lease, limit=remaining)
+            print(json.dumps(dict(result, reconciled=moved, dry_run=args.dry_run)), flush=True)
+            errors += result["errors"]
+            if args.limit:
+                remaining -= result["candidates"]
+                if not remaining:
+                    break
+    return int(bool(errors))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

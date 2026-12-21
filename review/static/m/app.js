@@ -1,20 +1,16 @@
-/* Culling Bay on a computer: cull a day from the NAS beside Lightroom. (On the iPhone it is the
-   native app; desktop.js gives a phone a page pointing there.)
+/* Culling Bay: cull a day from the NAS beside Lightroom. Phones normally get the native app
+   link, with a web view for direct links to days containing merged stacks.
    Plain JavaScript, no build step. Talks to /m/api (review/mobile.py); every tap is saved on the
    PC at once, through a retry queue that survives a dropped connection or a reload.
    One pass per day: days -> cards (details rail, burst picker, focus check) -> rejects review,
    with a soft goal of stacks to keep: a third of the day's, at most 10 an hour of shooting. */
-(() => {
+(async () => {
 'use strict';
-if (window.cbPhone) return;   // a phone gets desktop.js's page pointing to the app
 
 const $ = (s, el = document) => el.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 const stem = f => f.replace(/\.[^.]+$/, '');
 const view = $('#view');
-let lastInputKey = false;   // after a mouse click focus stays off the controls, so Enter can save a burst
-addEventListener('keydown', () => { lastInputKey = true; }, true);
-addEventListener('pointerdown', () => { lastInputKey = false; }, true);
 const NOTE_PREFIX = 'Burst reject · kept ';
 const BAND_MIN = 80;        // px: a 1:1 band shorter than this isn't worth showing
 
@@ -36,6 +32,7 @@ const S = {
 
 /* ---------------------------------------------------------------- server */
 const img = (id, size) => '/m/api/img/' + id + '?s=' + size;
+const viewImage = f => img(f.id, 'view') + (f.is_merged ? '&warm=0' : '');
 const dayPath = day => day.split('/').map(encodeURIComponent).join('/');
 function newId() {
   const b = new Uint8Array(12);
@@ -60,6 +57,22 @@ async function getJSON(url) {   // a read; no-cache revalidates, so the server's
   if (!r.ok) throw new Error(await errorOf(r));
   return r.json();
 }
+// desktop.js replaces the phone page at DOMContentLoaded. Retain the original app shell
+// only for a linked day with merges, and reuse the response when opening it.
+let linkedDay;
+if (window.cbPhone) {
+  const day = dayFromHash(), app = $('#app');
+  if (!day) return;
+  if (document.readyState === 'loading') await new Promise(resolve => document.addEventListener('DOMContentLoaded', resolve, { once: true }));
+  try { linkedDay = await getJSON('/m/api/day/' + dayPath(day)); }
+  catch (_) { return; }
+  if (day !== dayFromHash() || !linkedDay.stacks.some(s => s.merged)) return;
+  document.documentElement.classList.remove('phone');
+  document.body.replaceChildren(app);
+}
+let lastInputKey = false;   // after a mouse click focus stays off the controls, so Enter can save a burst
+addEventListener('keydown', () => { lastInputKey = true; }, true);
+addEventListener('pointerdown', () => { lastInputKey = false; }, true);
 // One write, with the header the server asks for; null when the PC didn't answer.
 const write = (method, url, body) => timed(url, { method, headers: { 'Content-Type': 'application/json', 'X-Culling-Bay': '1' },
   body: JSON.stringify(body) }, WRITE_TIMEOUT);
@@ -238,8 +251,10 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden) pump
 const isPick = d => !!d && d.flag === 'pick';
 const frameById = id => { for (const s of S.stacks) for (const f of s.frames) if (f.id === id) return f; return null; };
 const leadOf = s => s.frames.find(f => f.id === s.lead) || s.frames[0];
-function shown(s) {   // the frame a card shows: the kept one, else the lead
-  if (s.frames.length === 1) return s.frames[0];
+const mergeName = s => s.merged.kind === 'pano' ? 'Pano' : 'HDR';
+const mergeTag = s => mergeName(s) + ' · ' + (s.frames.length - 1);
+function shown(s) {   // A merged card always represents the DNG, even after a source override.
+  if (s.merged || s.frames.length === 1) return s.frames[0];
   return s.frames.find(f => isPick(S.dec[f.id])) || leadOf(s);
 }
 // A flag you set in Lightroom by hand (reported back by the plugin's catalog file). Flags the
@@ -258,7 +273,7 @@ const lrShort = f => ({ pick: 'Picked in LR', reject: 'Rejected in LR', rated: '
 function status(s) {
   const ds = s.frames.map(f => S.dec[f.id]);
   const kept = ds.find(isPick);
-  if (kept) return { done: true, v: ds.some(d => isPick(d) && d.stars === 5) ? 'hero' : 'keep', src: 'phone' };
+  if (kept) return { done: true, v: !s.merged && ds.some(d => isPick(d) && d.stars === 5) ? 'hero' : 'keep', src: 'phone' };
   if (ds.every(d => d && d.flag === 'reject')) return { done: true, v: 'reject', src: 'phone' };
   const lr = s.frames.map(lrMark);
   if (lr.includes('pick') || lr.includes('rated')) return { done: true, v: 'keep', src: 'lr', frame: s.frames.find(f => lrMark(f) === 'pick') || s.frames.find(f => lrMark(f) === 'rated') };
@@ -393,9 +408,30 @@ function keepFrames(s, keeps, rates, via) {
   const head = 'Kept ' + (keeps.length > 1 ? keeps.length + ' frames' : stem(keeps[0].file) + (rates[keeps[0].id] ? ' ' + starText(rates[keeps[0].id]) : ''));
   commit(others.length ? head + ' · ' + others.length + ' rejected with a note' : head, changes);
 }
+// Card shortcuts and tray saves share one change set and therefore one Undo.
+function commitMerged(s, sel, rates, via) {
+  const dng = s.frames[0], keepMerged = sel.has(dng.id), n = s.frames.length - 1;
+  const changes = s.frames.map(f => {
+    if (sel.has(f.id)) return { id: f.id, flag: 'pick', stars: rates[f.id] || null, note: '', via };
+    let note = '';
+    if (keepMerged) note = 'Merged into ' + s.merged.file;
+    else if (f === dng && sel.size) note = 'Merged rejected · kept source RAW(s)';
+    return { id: f.id, flag: 'reject', note, via };
+  });
+  const stars = rates[dng.id] ? ' ' + starText(rates[dng.id]) : '';
+  const label = !sel.size ? 'Rejected ' + mergeName(s) + ' + ' + n + ' RAWs'
+    : keepMerged && sel.size === 1 ? 'Kept ' + mergeName(s) + stars + ' · ' + n + ' RAWs rejected'
+    : 'Custom · kept ' + sel.size + ' of ' + s.frames.length + ' frames';
+  commit(label, changes);
+}
 function decide(a, stars) {   // stars: from the star row, keeping the photo with that rating
   const s = S.stacks[S.cursor];
   if (!s) return;
+  if (s.merged) {
+    if (a === 'all') return;   // A is a burst shortcut. Source presets require an explicit save.
+    const id = s.frames[0].id;
+    return commitMerged(s, new Set(a === 'keep' ? [id] : []), { [id]: stars }, 'card');
+  }
   if (a === 'reject') {
     return commit(s.frames.length > 1 ? 'Rejected all ' + s.frames.length : 'Rejected ' + stem(s.frames[0].file),
       s.frames.map(f => ({ id: f.id, flag: 'reject', note: '', via: 'card' })));
@@ -427,7 +463,7 @@ function detailHTML(s, f) {
   const files = [f.file].concat(f.partners || []).join(' + ');
   const fromApp = ' from Culling Bay';
   const lines = [];
-  if (s.frames.length > 1 && f.sharpness != null && lead.sharpness != null) {
+  if (!s.merged && s.frames.length > 1 && f.sharpness != null && lead.sharpness != null) {
     lines.push(f.id === lead.id ? 'The sharpest frame in its burst (measured ' + Math.round(f.sharpness) + ').'
       : 'Measured sharpness ' + Math.round(f.sharpness) + ', against ' + Math.round(lead.sharpness) + ' for ' + stem(lead.file) + ', the sharpest in this burst.');
   }
@@ -439,8 +475,8 @@ function detailHTML(s, f) {
     if (f.lr.rating) bits.push(f.lr.rating + ' star' + (f.lr.rating > 1 ? 's' : '') + (f.lr.stars_by === 'you' ? ' by you' : fromApp));
     lines.push('In Lightroom at the last sync: ' + bits.join(', ') + '.');
   }
-  if (s.kind === 'bracket') lines.push('Looks like an exposure bracket: dark, normal and bright frames together. Keep all to merge it in Lightroom.');
-  if (s.kind === 'pano') lines.push('The frames slide one way, like a panorama, so Keep all is suggested.');
+  if (!s.merged && s.kind === 'bracket') lines.push('Looks like an exposure bracket: dark, normal and bright frames together. Keep all to merge it in Lightroom.');
+  if (!s.merged && s.kind === 'pano') lines.push('The frames slide one way, like a panorama, so Keep all is suggested.');
   const head = '<p class="sh-id">' + esc(files) + '</p>' +
     (f.lens || f.place ? '<p class="sh-muted">' + esc([f.lens, f.place ? 'near ' + f.place : ''].filter(Boolean).join(' · ')) + '</p>' : '');
   const body = lines.map(l => '<p class="sh-why">' + esc(l) + '</p>').join('') +
@@ -459,7 +495,7 @@ $('#sheet').addEventListener('click', e => { if (e.target.id === 'sheet') closeS
 const AR = {};
 function noteAR(id, im) { if (im.naturalWidth && im.naturalHeight) AR[id] = im.naturalWidth / im.naturalHeight; }
 document.addEventListener('load', e => { const t = e.target; if (t.tagName === 'IMG' && t.dataset.fid) noteAR(t.dataset.fid, t); }, true);
-const photo = (f, inner) => '<div class="photo" data-fid="' + f.id + '"><img src="' + img(f.id, 'view') + '" alt="' + esc(f.file) +
+const photo = (f, inner) => '<div class="photo" data-fid="' + f.id + '"><img src="' + viewImage(f) + '" alt="' + esc(f.file) +
   '" draggable="false" data-fid="' + f.id + '">' + (inner || '') + '</div>';
 const thumb = (f, cls) => '<img src="' + img(f.id, 'thumb') + '" alt="" data-fid="' + f.id + '"' + (cls ? ' class="' + cls + '"' : '') + ' loading="lazy">';
 function fitPhoto(p) {
@@ -495,13 +531,14 @@ window.addEventListener('resize', () => {
   clearTimeout(bandResizeT);
   bandResizeT = setTimeout(() => { if ($('#band', view)) loadBand(); }, 120);
 });
-function loadShape(id, ms) {   // the photo's shape before its card is drawn, so it doesn't jump
+function loadShape(f, ms) {   // the photo's shape before its card is drawn, so it doesn't jump
+  const id = f.id;
   if (AR[id]) return Promise.resolve();
   return new Promise(res => {
     const im = new Image(), t = setTimeout(res, ms);
     im.onload = () => { noteAR(id, im); clearTimeout(t); res(); };
     im.onerror = () => { clearTimeout(t); res(); };
-    im.src = img(id, 'view');
+    im.src = viewImage(f);
   });
 }
 
@@ -514,6 +551,12 @@ function stLine(s, st) {
     const m = frameMark(st.frame || f) || { text: 'Rejected in Lightroom', stars: 0 };
     t = st.v === 'reject' && n > 1 ? 'Rejected in Lightroom · all ' + n + ' frames' : m.text;
     stars = m.stars;
+  } else if (s.merged) {
+    if (st.v === 'reject') t = 'Rejected · merged + ' + (n - 1) + ' source RAWs';
+    else if (isPick(S.dec[f.id]) && s.frames.slice(1).every(x => S.dec[x.id]?.flag === 'reject')) {
+      t = 'Kept ' + mergeName(s) + ' · ' + (n - 1) + ' source RAWs rejected';
+      stars = frameMark(f).stars;
+    } else t = 'Custom · kept ' + s.frames.filter(x => isPick(S.dec[x.id])).length + ' of ' + n + ' frames';
   } else if (st.v === 'reject') {
     t = n > 1 ? 'Rejected · all ' + n + ' frames' : 'Rejected';
   } else {
@@ -789,15 +832,17 @@ const overNote = () => { const b = budgetOf(), over = keptCount() - b; return b 
 
 function vCull() {
   const s = S.stacks[S.cursor], f = shown(s), st = status(s), n = S.stacks.length;
-  const burst = s.frames.length > 1, sugg = s.kind === 'pano' || s.kind === 'bracket';
+  const burst = isBurst(), sugg = s.kind === 'pano' || s.kind === 'bracket';
   const lrHere = st.src !== 'lr' && lrMark(f) ? '<span class="bd bd-lr">' + esc(lrWord(f)) + '</span>' : '';
-  const badges = (s.kind === 'pano' ? '<span class="bd bd-dot">Looks like a panorama</span>'
+  const badges = (s.merged ? '<button class="merge-pill" data-act="picker">' + mergeTag(s) + ' RAWs ▸</button>'
+    : s.kind === 'pano' ? '<span class="bd bd-dot">Looks like a panorama</span>'
     : s.kind === 'bracket' ? '<span class="bd bd-dot">Looks like a bracket</span>'
     : burst && f.id === s.lead ? '<span class="bd bd-dot">Sharpest</span>' : '') +
     f.badges.map(b => '<span class="bd">' + esc(b) + '</span>').join('') + lrHere;
   // The button that made the decision shows pressed when you come back to the stack.
   const kept = s.frames.filter(x => isPick(S.dec[x.id])).length;
   const pressed = a => !st.done ? false : a === 'reject' ? st.v === 'reject' : st.v === 'reject' ? false
+    : s.merged ? a === 'keep' && (isPick(S.dec[f.id]) || st.frame === f)
     : a === 'hero' ? st.v === 'hero'
     : a === 'keep-all' ? st.src !== 'lr' && kept === s.frames.length
     : st.v !== 'hero' && (st.src === 'lr' || !burst || kept < s.frames.length);
@@ -817,10 +862,23 @@ function vCull() {
     '<div class="rcol">' + (burst ? '' : starRow(st.done && st.v !== 'reject' ? (frameMark(f) || {}).stars || 0 : 0)) +
     '<div class="bar"><button class="pb pb-rej' + on('reject') + '" data-act="reject">' + IC.x + '<span>Reject</span></button>' +
       '<button class="pb pb-undo" data-act="undo"' + (S.hist.length ? '' : ' disabled') + '>' + IC.undo + '<span>Undo</span></button>' +
-      (burst ? '<button class="pb pb-all' + (sugg && !st.done ? ' sugg' : '') + on('keep-all') + '" data-act="keep-all">' + IC.stack + '<span>Keep all ' + s.frames.length + '</span></button>' : '') +
+      (s.merged ? '<button class="pb pb-sources" data-act="picker">' + IC.stack + '<span>Sources (' + (s.frames.length - 1) + ')</span></button>'
+        : burst ? '<button class="pb pb-all' + (sugg && !st.done ? ' sugg' : '') + on('keep-all') + '" data-act="keep-all">' + IC.stack + '<span>Keep all ' + s.frames.length + '</span></button>' : '') +
       (burst ? '<button class="pb pb-keep' + on('keep') + '" data-act="choose">' + IC.stack + '<span>Choose</span></button></div>'
         : '<button class="pb pb-keep' + on('keep') + on('hero') + '" data-act="keep">' + IC.check + '<span>Keep</span></button></div>') + '</div>' +
-    '<div class="hint">' + (burst ? 'P choose · A keep all' : 'P keep · 1–5 stars') + ' · X reject · ← → browse · Z focus</div>';
+    '<div class="hint">' + (burst ? 'P choose · A keep all' : 'P keep · 1–5 stars') + (s.merged ? ' · B sources' : '') + ' · X reject · ← → browse · Z focus</div>';
+}
+
+function sourceFooter(fr, sel) {
+  const merged = sel.has(fr[0].id), n = fr.length - 1, k = sel.size - Number(merged);
+  const raws = k + (k === 1 ? ' RAW' : ' RAWs');
+  const label = !sel.size ? 'Reject all ' + fr.length
+    : !merged ? 'Keep ' + raws + ' · reject merged'
+    : k ? 'Keep merged + ' + raws : 'Keep merged (reject ' + n + ' RAWs)';
+  return '<div class="pk-presets">' +
+    '<button class="pb2" data-act="merged-only" aria-pressed="' + (merged && !k) + '">Merged only (default)</button>' +
+    '<button class="pb2" data-act="raws-only" aria-pressed="' + (!merged && k === n) + '">Keep all ' + n + ' RAWs (manual LR)</button></div>' +
+    '<div class="foot"><button class="pb2 pri' + (sel.size ? '' : ' danger') + '" data-act="pk-keep">' + label + '</button></div>';
 }
 
 // The burst picker, as the iPhone's (CullPickerModel): a filmstrip whatever the burst's size, a
@@ -830,18 +888,27 @@ function vStrip() {
   const n = pk.sel.size, m = frameMark(f);
   const lrBadge = lrMark(f) && !(m && m.text.endsWith('in Lightroom')) ? '<span class="bd bd-lr">' + esc(lrWord(f)) + '</span>' : '';
   // The rail's 1:1 shows every frame at the same spot, the lead frame's AF point (loadBand).
-  return top('<button class="tbtn" data-act="close-picker">Cancel</button>', 'Burst of ' + fr.length, 'Tick the keepers') +
+  const title = s.merged ? mergeTag(s) + ' RAWs' : 'Burst of ' + fr.length;
+  const leadTag = s.merged ? mergeName(s) : 'Sharpest';
+  const strip = fr.map((x, i) => {
+    const dng = s.merged && i === 0;
+    const tag = dng ? '<span class="pk-tag">' + mergeName(s) + '</span>' : x.id === s.lead ? '<i class="dot"></i>' : '';
+    return '<button class="pk-th' + (dng ? ' pk-merged' : '') + (i === pk.view ? ' cur' : '') + '" data-act="view" data-i="' + i + '" aria-label="Show ' + esc(x.file) + '">' +
+      thumb(x) + tag + (pk.sel.has(x.id) ? '<b>' + IC.check + '</b>' : '') + '</button>' +
+      (dng ? '<span class="pk-div" aria-hidden="true"></span>' : '');
+  }).join('');
+  return top('<button class="tbtn" data-act="close-picker">Cancel</button>', title, 'Tick the keepers') +
     '<div class="pk-main" id="pk-main"><div class="pk-box">' + photo(f, afBox(f)) + '</div>' +
-      '<div class="pk-bd">' + (f.id === s.lead ? '<span class="bd bd-dot">Sharpest</span>' : '') + f.badges.map(b => '<span class="bd">' + esc(b) + '</span>').join('') + lrBadge + '</div>' +
+      '<div class="pk-bd">' + (f.id === s.lead ? '<span class="bd bd-dot">' + leadTag + '</span>' : '') + f.badges.map(b => '<span class="bd">' + esc(b) + '</span>').join('') + lrBadge + '</div>' +
       (m ? '<span class="pk-flag ' + m.v + '">' + esc(m.text) + (m.stars ? ' ' + starText(m.stars) : '') + '</span>' : '') +
       '<button class="pk-tick' + (on ? ' on' : '') + '" data-act="tick" aria-pressed="' + on + '" aria-label="Keep ' + esc(f.file) + '">' + IC.check + '</button>' +
       '<span class="pk-id">' + esc(stem(f.file)) + ' · ' + (pk.view + 1) + '/' + fr.length + '</span></div>' +
-    '<div class="pk-strip">' + fr.map((x, i) => '<button class="pk-th' + (i === pk.view ? ' cur' : '') + '" data-act="view" data-i="' + i + '" aria-label="Show ' + esc(x.file) + '">' +
-      thumb(x) + (x.id === s.lead ? '<i class="dot"></i>' : '') + (pk.sel.has(x.id) ? '<b>' + IC.check + '</b>' : '') + '</button>').join('') + '</div>' +
+    '<div class="pk-strip">' + strip + '</div>' +
     starRow(pk.rate[f.id] || 0, 'Rate this frame') +
-    '<p class="pk-note">← → browse · 1–5 rate · P keep · X leave out · Z focus · Enter save</p>' +
-    '<div class="foot"><button class="pb2" data-act="pk-reject">Reject all ' + fr.length + '</button>' +
-      '<button class="pb2 pri" data-act="pk-keep"' + (n ? '' : ' disabled') + '>' + (n ? 'Keep ' + n + ' · reject ' + (fr.length - n) : 'Tick a keeper') + '</button></div>';
+    '<p class="pk-note">← → browse · 1–5 rate · ' + (s.merged ? 'Space toggle' : 'P keep · X leave out') + ' · Z focus · Enter save</p>' +
+    (s.merged ? sourceFooter(fr, pk.sel) :
+      '<div class="foot"><button class="pb2" data-act="pk-reject">Reject all ' + fr.length + '</button>' +
+      '<button class="pb2 pri" data-act="pk-keep"' + (n ? '' : ' disabled') + '>' + (n ? 'Keep ' + n + ' · reject ' + (fr.length - n) : 'Tick a keeper') + '</button></div>');
 }
 
 const clamp01 = v => Math.min(1, Math.max(0, v));
@@ -867,7 +934,7 @@ function vFocus() {
     '<div class="fz" id="fz"><img alt="" draggable="false"><div class="fz-load">Decoding the RAW…</div></div>' +
     '<div class="fz-cap">Wheel to zoom · drag to pan · Esc to go back</div>' +
     (fromCard ? '<div class="foot"><button class="pb2' + (m && m.v === 'reject' ? ' on-rej' : '') + '" data-act="reject">' +
-      (isBurst() ? 'Reject all ' + S.stacks[S.cursor].frames.length : 'Reject') + '</button>' +
+      (S.stacks[S.cursor].frames.length > 1 ? 'Reject all ' + S.stacks[S.cursor].frames.length : 'Reject') + '</button>' +
       '<button class="pb2 pri' + (m && m.v !== 'reject' ? ' on-keep' : '') + '" data-act="keep">Keep</button></div>' : '');
 }
 function loadFocus() {
@@ -877,12 +944,14 @@ function loadFocus() {
   const dpr = Math.min(3, window.devicePixelRatio || 1);
   const w = Math.min(2400, Math.round(r.width * dpr * 1.6)), h = Math.min(2400, Math.round(r.height * dpr * 1.6));
   const { id, u, v } = S.focus;
+  let preview = false;
   let pos = { x: 0, y: 0 }, cw = 0, scale = 1;
   const place = () => { im.style.transform = 'translate(' + pos.x + 'px,' + pos.y + 'px) scale(' + scale + ')'; };
   im.onload = () => {
     cw = im.naturalWidth / dpr; const ch = im.naturalHeight / dpr;      // one image pixel per device pixel
     im.style.width = cw + 'px'; im.style.height = ch + 'px';
     pos = { x: (r.width - cw) / 2, y: (r.height - ch) / 2 };
+    if (preview) pos = { x: r.width / 2 - u * cw, y: r.height / 2 - v * ch };
     place();
     load.hidden = true;
   };
@@ -890,7 +959,12 @@ function loadFocus() {
   const url = '/m/api/crop/' + id + '?x=' + u.toFixed(4) + '&y=' + v.toFixed(4) + '&w=' + w + '&h=' + h;
   keepCrops([url]);
   getCrop(url, true).then(src => { if (box.isConnected) im.src = src; }).catch(e => {
-    if (box.isConnected && e.message !== 'cancelled' && e.name !== 'AbortError') im.onerror();
+    if (!box.isConnected || e.message === 'cancelled' || e.name === 'AbortError') return;
+    const f = frameById(id);
+    if (!f?.is_merged) return im.onerror();
+    preview = true;
+    $('.top small', view).textContent = 'Merged preview · full resolution unavailable';
+    im.src = viewImage(f);
   });
   box.addEventListener('wheel', e => {
     if (!cw) return;
@@ -975,10 +1049,14 @@ function vSummary() {
   const wonGrid = '<div class="sm-grid">' + won.map(f => '<div class="sm-th won" title="' + esc(f.file) + '"><img src="' + img(f.id, 'thumb') + '" alt="" loading="lazy">' +
     '<span class="sm-lab">' + esc(lrShort(f)) + '</span></div>').join('') + '</div>';
   const skipped = lrDone();
-  const fromBurst = rejects.filter(f => S.dec[f.id].note), outright = rejects.filter(f => !S.dec[f.id].note);
+  // Merge notes are distinct from the burst picker's "similar frame kept" note.
+  const mergeIds = new Set(S.stacks.filter(s => s.merged).flatMap(s => s.frames.map(f => f.id)));
+  const fromMerge = rejects.filter(f => mergeIds.has(f.id) && S.dec[f.id].note);
+  const fromBurst = rejects.filter(f => !mergeIds.has(f.id) && S.dec[f.id].note);
+  const outright = rejects.filter(f => !S.dec[f.id].note);
   // The large view steps through the rejects in this order. It is kept once here, not on each
   // thumbnail (that made the markup grow with the square of the rejects: 6.5 MB for 939).
-  S.rejectOrder = fromBurst.concat(outright).map(f => f.id);
+  S.rejectOrder = fromMerge.concat(fromBurst, outright).map(f => f.id);
   const grid = list => '<div class="sm-grid">' + list.map(f => '<button class="sm-th" data-act="look" data-id="' + f.id +
     '" aria-label="Look at ' + esc(f.file) + '">' + thumb(f) + '</button>').join('') + '</div>';
   const open = firstOpen(0);
@@ -1009,7 +1087,8 @@ function vSummary() {
       (lr.length ? '<p class="sec">Lightroom</p>' + lr.map(t => '<p class="note">' + esc(t) + '</p>').join('') : '') +
       (won.length ? '<p class="sec">Your Lightroom flag won</p>' + wonGrid +
         '<p class="note">Culling Bay said otherwise, but you had flagged ' + (won.length > 1 ? 'these' : 'this') + ' in Lightroom yourself, so Lightroom kept your flag. Change it there if Culling Bay was right.</p>' : '') +
-      (rejects.length ? (fromBurst.length ? '<p class="sec">From bursts · similar frame kept</p>' + grid(fromBurst) : '') +
+      (rejects.length ? (fromMerge.length ? '<p class="sec">From merged stacks</p>' + grid(fromMerge) : '') +
+        (fromBurst.length ? '<p class="sec">From bursts · similar frame kept</p>' + grid(fromBurst) : '') +
         (outright.length ? '<p class="sec">Rejected outright</p>' + grid(outright) : '') + '<p class="note">Click a frame to look at it large and rescue it.</p>'
         : '<p class="note">No rejects today.</p>') +
       '<p class="note"><button class="link" data-act="reset-ask">Start this day over</button></p></div>' +
@@ -1079,6 +1158,13 @@ function draw() {
 function layoutWide() {
   if (!['cull', 'picker'].includes(S.screen)) return;
   const s = S.stacks[S.cursor], picking = S.screen === 'picker';
+  if (picking) {
+    const strip = $('.pk-strip', view);
+    strip.dataset.stripKey = S.day.day + ':picker:' + s.id;
+    strip.setAttribute('aria-label', s.merged ? 'Merged photo and source RAWs' : 'Burst frames');
+    for (const b of strip.querySelectorAll('.pk-th')) b.setAttribute('aria-current', b.classList.contains('cur'));
+  }
+  if (!document.documentElement.classList.contains('wide')) return;
   const f = picking ? s.frames[S.picker.view] : shown(s), details = detailHTML(s, f);
   const header = document.createElement('header');
   header.className = 'wide-header';
@@ -1088,6 +1174,11 @@ function layoutWide() {
   rail.className = 'detail-rail'; rail.setAttribute('aria-label', 'Photo details');
   rail.innerHTML = details.head;
   const badges = $('.badges, .pk-bd', view);
+  if (s.merged && !picking) {
+    const pill = $('.merge-pill', badges).cloneNode(true);
+    pill.classList.add('on-photo');
+    badges.before(pill);
+  }
   if (badges) rail.append(badges);
   let band = $('#band', view);
   if (!band) {
@@ -1107,11 +1198,7 @@ function layoutWide() {
     if (id) rail.append(id);
     tick.innerHTML = IC.check + '<span>Keep this frame</span>';
     rail.append(tick);
-    for (const el of view.querySelectorAll(':scope > .stars, :scope > .pk-note, :scope > .foot')) rail.append(el);
-    const strip = $('.pk-strip', view);
-    strip.dataset.stripKey = S.day.day + ':picker:' + s.id;
-    strip.setAttribute('aria-label', 'Burst frames');
-    for (const b of strip.children) b.setAttribute('aria-current', b.classList.contains('cur'));
+    for (const el of view.querySelectorAll(':scope > .stars, :scope > .pk-note, :scope > .pk-presets, :scope > .foot')) rail.append(el);
   } else {
     const line = $('.stline', view); if (line) rail.insertBefore(line, body);
     const col = $('.rcol', view); rail.append(col);
@@ -1125,10 +1212,11 @@ function dayFilmstrip() {
   return '<nav class="day-filmstrip" data-strip-key="' + esc(S.day.day + ':day') + '" aria-label="Day stacks">' +
     S.stacks.map((s, i) => {
       const f = shown(s), st = status(s);
-      return '<button class="film-thumb' + (st.done ? ' st-' + st.v : '') + (i === S.cursor ? ' cur' : '') +
+      const tag = s.merged ? mergeTag(s) : s.frames.length;
+      return '<button class="film-thumb' + (s.merged ? ' merged' : '') + (st.done ? ' st-' + st.v : '') + (i === S.cursor ? ' cur' : '') +
         '" data-act="film-jump" data-stack="' + i + '" aria-current="' + (i === S.cursor) + '" aria-label="' +
-        esc(f.file + (s.frames.length > 1 ? ', ' + s.frames.length + ' frames' : '') + (st.done ? ', ' + (st.v === 'reject' ? 'rejected' : 'kept') : '')) + '">' +
-        thumb(f) + (s.frames.length > 1 ? '<span>' + s.frames.length + '</span>' : '') + '</button>';
+        esc(f.file + (s.merged ? ', ' + tag + ' RAWs' : s.frames.length > 1 ? ', ' + tag + ' frames' : '') + (st.done ? ', ' + (st.v === 'reject' ? 'rejected' : 'kept') : '')) + '">' +
+        thumb(f) + (s.frames.length > 1 ? '<span>' + tag + '</span>' : '') + '</button>';
     }).join('') + '</nav>';
 }
 const stripPositions = new Map();
@@ -1180,7 +1268,7 @@ function prefetch() {
     if (!s) break;
     const v = shown(s), im = new Image();
     if (!AR[v.id]) im.onload = () => noteAR(v.id, im);   // so its card is drawn the right shape
-    im.src = img(v.id, 'view');
+    im.src = viewImage(v);
     if (k <= 3) for (const f of s.frames.slice(0, 6)) new Image().src = img(f.id, 'thumb');
   }
 }
@@ -1189,6 +1277,7 @@ function bandUrls() {   // this card's 1:1 and the next two cards', for keepCrop
   for (let k = 0; k <= 2 && S.bandSize; k++) {
     const s = S.stacks[S.cursor + k];
     if (!s) break;
+    if (s.merged) continue;
     const v = shown(s);
     out.push(cropUrl(v, spotOf(v), S.bandSize));
   }
@@ -1261,6 +1350,16 @@ function loadBand() {
   if (!band || !s) { keepCrops([]); return; }
   if (band.getBoundingClientRect().height < BAND_MIN) { keepCrops([]); return dropBand(); }
   const picking = S.screen === 'picker', f = picking ? s.frames[S.picker.view] : shown(s);
+  // Some merged DNGs have readable previews but no LibRaw decode. Only request a
+  // full crop on explicit focus, including when prefetching adjacent cards/frames.
+  if (s.merged && f === s.frames[0]) {
+    keepCrops([]);
+    band.classList.add('merged-preview');
+    $('.bd', band).textContent = 'Merged preview · centre';
+    $('.band-load', band).hidden = true;
+    $('img', band).src = viewImage(f);
+    return;
+  }
   S.bandSize = devSize(band);
   // In a burst: this frame, the next two and the one before, so flipping frames holds the crop still.
   const near = picking && linkedUrls(S.bandSize);
@@ -1272,7 +1371,7 @@ function loadBand() {
 function linkedUrls(size) {   // a burst's frames at the lead's spot, nearest the one shown first
   const s = S.stacks[S.cursor], pk = S.picker, spot = spotOf(leadOf(s));
   const order = s.frames.slice(pk.view).concat(s.frames.slice(0, pk.view));
-  return order.map(f => cropUrl(f, spot, size));
+  return order.filter(f => !s.merged || f !== s.frames[0]).map(f => cropUrl(f, spot, size));
 }
 
 /* ---------------------------------------------------------------- moving and clicking */
@@ -1294,7 +1393,13 @@ function bindPickerSwipe() {
 }
 function stripView(i) { const n = S.stacks[S.cursor].frames.length; S.picker.view = Math.max(0, Math.min(n - 1, i)); draw(); }
 function selectFrame(id, on) { if (on) S.picker.sel.add(id); else S.picker.sel.delete(id); }
-function savePicker(s) {   // with nothing ticked, nothing happens
+function toggleFrame(s) {
+  const f = s.frames[S.picker.view];
+  selectFrame(f.id, !S.picker.sel.has(f.id));
+  draw();
+}
+function savePicker(s) {
+  if (s.merged) return commitMerged(s, S.picker.sel, S.picker.rate, 'burst');
   const keeps = s.frames.filter(f => S.picker.sel.has(f.id));
   if (keeps.length) keepFrames(s, keeps, S.picker.rate, 'burst');
 }
@@ -1304,15 +1409,19 @@ function rateFrame(n) {
 }
 
 function showKeys() {
+  const merged = S.stacks[S.cursor]?.merged;
   const rows = [
     ['P / K / ↑', 'Keep · open a burst picker'], ['X / ↓', 'Reject'], ['1–5', 'Keep with stars · rate the frame in a burst'],
     ['← / →', 'Browse'], ['Z / F', 'Focus at the AF point or centre'], ['Ctrl / Cmd + Z', 'Undo'], ['Backspace', 'Undo, on a card or in a burst'],
-    ['G', 'Grid'], ['A', 'Keep all frames in a burst'], ['B / Enter', 'Open burst picker'], ['Esc', 'Back (not from a card: Days is the button)'], ['?', 'Keyboard shortcuts'],
+    ['G', 'Grid'], ...(merged ? [['B / Enter', 'Open sources'], ['Space', 'Toggle the current frame in Sources']]
+      : [['A', 'Keep all frames in a burst'], ['B / Enter', 'Open burst picker']]),
+    ['Esc', 'Back (not from a card: Days is the button)'], ['?', 'Keyboard shortcuts'],
   ];
   const el = $('#sheet');
   el.innerHTML = '<div class="sheet key-sheet" role="dialog" aria-modal="true" aria-label="Keyboard shortcuts">' +
     '<p class="sh-q">Keyboard shortcuts</p><dl>' + rows.map(([k, v]) => '<dt>' + k + '</dt><dd>' + v + '</dd>').join('') +
-    '</dl><p class="sh-muted">In a burst: P ticks the frame, X unticks it, Enter keeps what is ticked and rejects the rest.</p>' +
+    '</dl><p class="sh-muted">' + (merged ? 'Keep saves the merged DNG and rejects its source RAWs. In Sources, Enter keeps the checked frames and rejects the rest.'
+      : 'In a burst: P ticks the frame, X unticks it, Enter keeps what is ticked and rejects the rest.') + '</p>' +
     '<button class="pb2" data-act="close-sheet">Close</button></div>';
   S.sheet = true; el.hidden = false;
   $('[data-act="close-sheet"]', el).focus();
@@ -1381,6 +1490,7 @@ function onKey(e) {
     return openFocus(f.id, sp[0], sp[1]);
   }
   if (picking) {
+    if (s.merged && k === ' ') { e.preventDefault(); if (!e.repeat) toggleFrame(s); return; }
     if (/^[1-5]$/.test(k)) { e.preventDefault(); return rateFrame(+k); }
     if (['p', 'k', 'ArrowUp', 'x', 'ArrowDown'].includes(k)) {
       e.preventDefault(); selectFrame(s.frames[S.picker.view].id, !['x', 'ArrowDown'].includes(k)); return draw();
@@ -1393,7 +1503,8 @@ function onKey(e) {
   if (S.screen !== 'cull' && !focusCull) return;
   if (['p', 'k', 'ArrowUp', 'x', 'ArrowDown', 'a', 'b', 'Enter'].includes(k) || /^[1-5]$/.test(k)) {
     e.preventDefault();
-    if (['a', 'b', 'Enter'].includes(k) && !isBurst()) return;
+    if (k === 'a' && !isBurst()) return;
+    if ((k === 'b' || k === 'Enter') && s.frames.length < 2) return;
     const at = focusCull ? S.focus.id : null;   // a burst's picker opens on the frame in focus
     if (focusCull) { S.focus = null; S.screen = 'cull'; }
     if (['p', 'k', 'ArrowUp'].includes(k)) return isBurst() ? openPicker(at === null, at) : decide('keep');
@@ -1497,13 +1608,12 @@ async function refreshDay() {
   S.cursor = i >= 0 ? i : Math.max(0, Math.min(S.cursor, S.stacks.length - 1));
   if (S.screen === 'summary') draw();
 }
-async function openDay(day, match) {   // match: {ids, label} from a search, whose stacks go first
+async function openDay(day, match, body) {   // match: {ids, label} from a search, whose stacks go first
   const seq = ++openSeq;
   S.perfDay = performance.now();
   leaveDay();
   S.screen = 'loading'; draw();
-  let body;
-  try { body = await getJSON('/m/api/day/' + dayPath(day)); }
+  try { body = body || await getJSON('/m/api/day/' + dayPath(day)); }
   catch (e) {
     if (seq !== openSeq || S.screen !== 'loading') return;
     S.screen = 'error'; S.error = 'Could not load ' + day + ': ' + e.message; return draw();
@@ -1519,7 +1629,7 @@ async function openDay(day, match) {   // match: {ids, label} from a search, who
     S.cursor = i >= 0 ? i : Math.max(0, S.stacks.findIndex(s => s.id === queuedAt.cursor));
   }
   const i = status(S.stacks[S.cursor]).done ? firstOpen(S.cursor) : S.cursor;
-  if (i < 0) S.screen = 'summary'; else { S.cursor = i; S.screen = 'cull'; await loadShape(shown(S.stacks[i]).id, 1500); }
+  if (i < 0) S.screen = 'summary'; else { S.cursor = i; S.screen = 'cull'; await loadShape(shown(S.stacks[i]), 1500); }
   if (seq !== openSeq) return;
   const hash = '#/day/' + dayPath(day);
   if (location.hash !== hash) history.replaceState(null, '', hash);
@@ -1585,7 +1695,7 @@ async function resetDo(btn) {
   toast('Started over: cleared ' + body.cleared + (body.withdrawn ? ', took ' + body.withdrawn + ' back out of the inbox' : ''));
 }
 
-const isBurst = () => { const s = S.stacks[S.cursor]; return !!s && s.frames.length > 1; };
+const isBurst = () => { const s = S.stacks[S.cursor]; return !!s && !s.merged && s.frames.length > 1; };
 // openPicker, as the iPhone's CullPickerModel: Choose and P open a burst on its sharpest frame
 // (the stack's lead; the strip shows the rest), Enter, B and a number key on the frame the card
 // shows, and the focus check's Keep on the frame in focus (`at`, a frame id). A burst not yet
@@ -1596,6 +1706,7 @@ function openPicker(fromStart, at) {
   if (!s || s.frames.length < 2) return;
   const picked = s.frames.filter(f => isPick(S.dec[f.id])), rate = {};
   for (const f of picked) if (S.dec[f.id].stars > 0) rate[f.id] = S.dec[f.id].stars;
+  if (s.merged && !status(s).done) picked.push(s.frames[0]);
   const open = at != null ? at : fromStart ? s.lead : shown(s).id;
   S.picker = { sel: new Set(picked.map(f => f.id)), view: Math.max(0, s.frames.findIndex(f => f.id === open)), rate };
   S.screen = 'picker';
@@ -1667,7 +1778,12 @@ document.addEventListener('click', e => {
     case 'picker': return openPicker();
     case 'close-picker': S.picker = null; S.screen = 'cull'; return draw();
     case 'view': return stripView(+b.dataset.i);
-    case 'tick': { const f = s.frames[S.picker.view]; selectFrame(f.id, !S.picker.sel.has(f.id)); return draw(); }
+    case 'tick': return toggleFrame(s);
+    case 'merged-only': case 'raws-only': {
+      const frames = a === 'merged-only' ? s.frames.slice(0, 1) : s.frames.slice(1);
+      S.picker.sel = new Set(frames.map(f => f.id));
+      return draw();
+    }
     case 'pk-keep': return savePicker(s);
     case 'pk-reject': return decide('reject');
     case 'drop': {
@@ -1712,13 +1828,16 @@ document.addEventListener('input', e => {
 });
 document.addEventListener('keydown', onKey);
 
-function route() {
+function dayFromHash() {
   const m = location.hash.match(/^#\/day\/(.+)$/);
-  let day = null;
-  try { day = m && decodeURIComponent(m[1]); } catch (_) { day = null; }   // a malformed % shows the days
+  try { return m && decodeURIComponent(m[1]); } catch (_) { return null; }
+}
+function route() {
+  const day = dayFromHash();
   if (day) openDay(day); else showDays();
 }
 window.addEventListener('popstate', route);
-route();
+if (linkedDay) openDay(linkedDay.day, null, linkedDay);
+else route();
 pump();
 })();

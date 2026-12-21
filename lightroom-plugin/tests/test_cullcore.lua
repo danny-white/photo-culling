@@ -46,8 +46,50 @@ do
     eq('dec not header', C.isDecisionsHeader('2026-10-01\tx'), false)
 end
 
+-- Staged merges use the catalog's actual folder, even for a non-date shoot.
+do
+    eq('HDR extension and suffix ignore case', C.isMergedDng('DSC-HdR.DNG'), true)
+    eq('Pano suffix ignores case', C.isMergedDng('mountain-PANO.dNg'), true)
+    for _, name in ipairs({ 'DSC.dng', 'DSC-HDR.ARW', 'DSC-stack.dng', 'Pano.dng',
+                            'DSC-HDR.dng.bak', '../DSC-HDR.dng', 'sub\\DSC-Pano.dng' }) do
+        eq('not a merged file: ' .. name, C.isMergedDng(name), false)
+        eq('no staged path: ' .. name, C.stagedMergePath('/in', 'shoot', name), nil)
+    end
+    eq('year prefix and trailing slash', C.stagedMergePath('/in/', '2026-10-01', 'A-HDR.dng'),
+        '/in/merges/2026/2026-10-01/A-HDR.dng')
+    eq('misc path', C.stagedMergePath('/in', 'Trip 2026', 'A-Pano.DNG'),
+        '/in/merges/misc/Trip 2026/A-Pano.DNG')
+    eq('no traversal', C.stagedMergePath('/in', '..', 'A-HDR.dng'), nil)
+    eq('no nested folder', C.stagedMergePath('/in', '2026/Trip', 'A-HDR.dng'), nil)
+    eq('existing shoot', C.targetFolderPath({ '/Pictures/Trip/A.ARW', '/Pictures/Trip/B.JPG' }), '/Pictures/Trip')
+    eq('no shoot', C.targetFolderPath({}), nil)
+    eq('ambiguous shoot', C.targetFolderPath({ '/A/Trip/A.ARW', '/B/Trip/B.ARW' }), nil)
+end
+
 -- caption: the table in the design doc ------------------------------------------------------
 local function merge(...) local c, s, st = C.mergeCaption(...); return c, s, st end
+do
+    local source = 'Merged into A-HDR.dng'
+    local updated = 'Merged into B-Pano.dng'
+    local override = 'Merged rejected · kept source RAW(s)'
+    eq('source keyword', C.rejectKeyword(source), 'Merged source')
+    eq('burst keyword', C.rejectKeyword(NOTE), 'Burst reject')
+    eq('override has no keyword', C.rejectKeyword(override), nil)
+    eq('unrelated note has no keyword', C.rejectKeyword('My notes'), nil)
+    eq('source over existing caption', merge('Mine.', C.YOURS, nil, source), source .. '\nMine.')
+    eq('replace source', merge(source .. '\nMine.', C.YOURS, nil, updated), updated .. '\nMine.')
+    eq('replace burst', merge(NOTE .. '\nMine.', C.YOURS, nil, source), source .. '\nMine.')
+    eq('AI update keeps source', merge(source .. '\nOld.', 'Old.', 'New.', nil), source .. '\nNew.')
+    eq('strip source', merge(source .. '\r\nMine.', C.YOURS, nil, ''), 'Mine.')
+    eq('keep similar caption', merge('Merged two sunsets.', nil, nil, ''), 'Merged two sunsets.')
+    eq('override idempotent', merge(override, nil, nil, override), override)
+    eq('override stripped on rescue', merge(override, nil, nil, ''), '')
+    for _, flag in ipairs({ 'pick', 'none' }) do
+        local note = C.decisionNote({flag = flag, note = source})
+        eq(flag .. ' ignores stale reject note', note, '')
+        eq(flag .. ' clears reject keyword', C.rejectKeyword(note), nil)
+    end
+end
 do
     local c, s, st = merge('', nil, 'AI one.', nil, 'keep')
     eq('empty -> written', c, 'AI one.'); eq('empty store', s, 'AI one.'); eq('empty status', st, 'written')

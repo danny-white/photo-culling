@@ -289,12 +289,90 @@ class PressSweeps(unittest.TestCase):
         mixed[2]["camera"] = "Apple iPhone 17 Pro"
         self.assertNotIn("pano", {s["kind"] for s in stacks.build_stacks(mixed, measure=self.sweep_measure(mixed))})
 
-    def test_a_burst_in_the_middle_ends_the_run(self):
+    def test_a_burst_in_the_middle_continues_or_breaks_the_sweep(self):
         rows = self.presses(3) + [row("B1.ARW", 3.0, drive="continuous", seq=1), row("B2.ARW", 3.1, drive="continuous", seq=2)] \
             + self.presses(3, start=4.0)
-        measure = lambda a, b: (0, -0.22, 0.1)
-        kinds = [(s["kind"], len(s["frames"])) for s in stacks.build_stacks(rows, measure=measure)]
-        self.assertEqual(kinds, [("pano", 3), ("burst", 2), ("pano", 3)])
+        # When the burst continues the sweep, the whole sequence becomes one pano
+        kinds = [(s["kind"], len(s["frames"])) for s in stacks.build_stacks(rows, measure=lambda a, b: (0, -0.22, 0.1))]
+        self.assertEqual(kinds, [("pano", 8)])
+        # When the burst is stationary (not sweeping), it still splits the run
+        def broken(a, b):
+            if "B" in a["filename"] or "B" in b["filename"]:
+                return (0.0, -0.01, 0.3)
+            return (0.0, -0.22, 0.1)
+        kinds_broken = [(s["kind"], len(s["frames"])) for s in stacks.build_stacks(rows, measure=broken)]
+        self.assertEqual(kinds_broken, [("pano", 3), ("burst", 2), ("pano", 3)])
+
+    def test_tight_overlap_step_with_strong_peak_stays_in_sweep(self):
+        # 0.065 shift with strong peak (0.35) does not split the sweep
+        steps = [(0, -0.15, 0.30), (0, -0.14, 0.30), (0, -0.065, 0.35), (0, -0.13, 0.30), (0, -0.12, 0.30)]
+        self.assertEqual(stacks.sweep_segments(steps), [(0, 5)])
+
+    def test_derived_pano_dng_does_not_chop_off_final_frame(self):
+        rows = self.presses(5) + [row("P04-Pano.dng", 4.1, drive=None, seq=None)]
+        sts = stacks.build_stacks(rows, measure=self.sweep_measure(rows[:5]))
+        self.assertEqual([(s["kind"], len(s["frames"])) for s in sts], [("pano", 5), ("single", 1)])
+        self.assertEqual(sts[1]["frames"][0]["file"], "P04-Pano.dng")
+
+    def test_derived_hdr_dng_does_not_corrupt_or_glue_brackets(self):
+        rows = [
+            row("A1.ARW", 0.0, drive="bracket", seq=1, ev=-0.7, lum=110),
+            row("A2.ARW", 0.1, drive="bracket", seq=2, ev=-3.7, lum=50),
+            row("A3.ARW", 0.2, drive="bracket", seq=3, ev=2.3, lum=180),
+            row("A1-HDR.dng", 0.3, drive=None, seq=None, ev=-3.7, lum=68),
+            row("B1.ARW", 1.1, drive="bracket", seq=1, ev=-0.7, lum=110),
+            row("B2.ARW", 1.2, drive="bracket", seq=2, ev=-3.7, lum=49),
+            row("B3.ARW", 1.3, drive="bracket", seq=3, ev=2.3, lum=179),
+        ]
+        sts = stacks.build_stacks(rows)
+        self.assertEqual([(s["kind"], len(s["frames"])) for s in sts],
+                         [("bracket", 3), ("single", 1), ("bracket", 3)])
+
+    def test_consecutive_canon_brackets_split_into_triples(self):
+        rows = [
+            row("IMG_1.JPG", 0.00, camera="Canon", drive="bracket", seq=None, lum=135),
+            row("IMG_2.JPG", 0.19, camera="Canon", drive="bracket", seq=None, lum=115),
+            row("IMG_3.JPG", 0.39, camera="Canon", drive="bracket", seq=None, lum=158),
+            row("IMG_4.JPG", 1.01, camera="Canon", drive="bracket", seq=None, lum=137),
+            row("IMG_5.JPG", 1.19, camera="Canon", drive="bracket", seq=None, lum=118),
+            row("IMG_6.JPG", 1.39, camera="Canon", drive="bracket", seq=None, lum=159),
+        ]
+        sts = stacks.build_stacks(rows)
+        self.assertEqual([(s["kind"], len(s["frames"])) for s in sts], [("bracket", 3), ("bracket", 3)])
+
+    def test_culled_sony_bracket_frames_far_apart_do_not_glue(self):
+        rows = [
+            row("DSC1.ARW", 0.0, drive="bracket", seq=1, ev=0.0, lum=45),
+            row("DSC2.ARW", 35.0, drive="bracket", seq=2, ev=0.0, lum=45),
+            row("DSC3.ARW", 47.0, drive="bracket", seq=3, ev=0.0, lum=45),
+        ]
+        sts = stacks.build_stacks(rows)
+        self.assertEqual([s["kind"] for s in sts], ["single", "single", "single"])
+
+    def test_pano_confirmed_rejects_unrelated_noise_frames(self):
+        rng = np.random.default_rng(42)
+        noise = [rng.random((120, 160)).astype(np.float32) for _ in range(4)]
+        self.assertFalse(stacks.pano_confirmed(noise))
+
+    def test_attach_merges_attaches_hdr_and_pano_and_hides_standalone(self):
+        rows = [
+            row("DSC05040.ARW", 0.0, drive="bracket", seq=1, ev=-0.7, lum=110),
+            row("DSC05041.ARW", 0.1, drive="bracket", seq=2, ev=-3.7, lum=50),
+            row("DSC05042.ARW", 0.2, drive="bracket", seq=3, ev=2.3, lum=180),
+            row("DSC05040-HDR.dng", 0.3, drive=None, seq=None, lum=95),
+            row("DSC05099.ARW", 10.0, drive="single", seq=0),
+        ]
+        st = stacks.build_stacks(rows)
+        self.assertEqual([(s["kind"], len(s["frames"])) for s in st], [("bracket", 3), ("single", 1), ("single", 1)])
+        attached = stacks.attach_merges(st)
+        self.assertEqual([(s["kind"], len(s["frames"])) for s in attached], [("bracket", 4), ("single", 1)])
+        b = attached[0]
+        self.assertEqual(b["merged"]["file"], "DSC05040-HDR.dng")
+        self.assertEqual(b["merged"]["kind"], "hdr")
+        self.assertEqual(b["merged"]["source_count"], 3)
+        self.assertEqual(b["lead"], b["frames"][0]["id"])
+        self.assertTrue(b["frames"][0]["is_merged"])
+        self.assertTrue(all(not f["is_merged"] for f in b["frames"][1:]))
 
     def test_phase_step_finds_a_known_slide(self):
         rng = np.random.default_rng(1)

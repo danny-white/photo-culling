@@ -27,17 +27,27 @@ struct CullPickerView: View {
 
     private func footer(_ picker: CullPickerModel) -> some View {
         VStack(spacing: 8) {
-            Text(picker.note)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .fixedSize(horizontal: false, vertical: true)
-            HStack(spacing: 8) {
-                Button(picker.rejectAllLabel) { session.reject() }
-                    .buttonStyle(CullFooterStyle(isPrimary: false))
+            if let merged = picker.stack.merged {
+                HStack(spacing: 8) {
+                    Button("Merged only") { picker.selectMergedOnly() }
+                    Button("Keep all \(merged.sourceCount) RAWs") { picker.selectKeepAllSources() }
+                }
+                .buttonStyle(CullFooterStyle(isPrimary: false))
                 Button(picker.keepLabel) { session.keepPicked() }
                     .buttonStyle(CullFooterStyle(isPrimary: true))
-                    .disabled(!picker.canKeep)
+            } else {
+                Text(picker.note)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 8) {
+                    Button(picker.rejectAllLabel) { session.reject() }
+                        .buttonStyle(CullFooterStyle(isPrimary: false))
+                    Button(picker.keepLabel) { session.keepPicked() }
+                        .buttonStyle(CullFooterStyle(isPrimary: true))
+                        .disabled(!picker.canKeep)
+                }
             }
         }
         .padding(.horizontal, 14)
@@ -90,6 +100,7 @@ private struct CullStripPicker: View {
     private func thumbnail(_ item: CullPickerFrame) -> some View {
         let isCurrent = item.index == picker.viewIndex
         let ticked = picker.isTicked(item.id)
+        let mergeLabel = item.index == 0 ? picker.stack.merged?.label : nil
         // A decision on this frame that the PC does not have yet.
         let onlyOnPhone = session.queue.isPending(frameID: item.id)
         return Button { picker.show(item.index) } label: {
@@ -113,7 +124,14 @@ private struct CullStripPicker: View {
                     }
                 }
                 .overlay(alignment: .bottom) {
-                    if item.isSharpest {
+                    if let mergeLabel {
+                        Text(mergeLabel)
+                            .font(.caption2.bold())
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 5)
+                            .background(.black.opacity(0.8), in: Capsule())
+                            .padding(.bottom, 4)
+                    } else if item.isSharpest {
                         Circle().fill(Color.yellow).frame(width: 5, height: 5).offset(y: 10)
                     }
                 }
@@ -129,7 +147,7 @@ private struct CullStripPicker: View {
                 }
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(item.frame.file + (item.isSharpest ? ", the sharpest" : ""))
+        .accessibilityLabel(item.frame.file + (mergeLabel.map { ", \($0)" } ?? (item.isSharpest ? ", the sharpest" : "")))
         .accessibilityValue(
             [ticked ? "Kept" : nil, onlyOnPhone ? "on this phone, not saved to the PC yet" : nil]
                 .compactMap { $0 }.joined(separator: ", "))

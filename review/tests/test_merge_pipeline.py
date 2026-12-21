@@ -1,0 +1,283 @@
+"""Exercise stack selection and DNG bookkeeping without a GPU or a live photo library."""
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import merge_pipeline as pipeline
+
+
+def frames(folder, kind, count):
+    rows = []
+    bracket = kind == "hdr"
+    for i in range(count):
+        # The counter rolls over mid-bracket, so sorting names would reorder the sources.
+        number = (99999 + i) % 100000 if bracket else 100 + i
+        name = f"DSC{number:05d}.ARW"
+        rows.append(dict(
+            rowid=(1 if bracket else 11) + i, filename=name, path=str(folder / name),
+            capture_ts=(100 if bracket else 200) + i * 0.5, camera="Sony", lens="35mm",
+            drive="bracket" if bracket else "single", seq=i + 1 if bracket else 0,
+            ev=(0, -2, 2)[i % 3] if bracket else 0, status="ok",
+        ))
+    return rows
+
+
+def sweep(a, b):
+    return 0, 0.2, 0.1
+
+
+def write_dng(paths, tmp):
+    tmp.write_bytes(b"dummy dng")
+    return {"ok": True, "frames": len(paths), "dng_path": str(tmp)}
+
+
+class CandidateTests(unittest.TestCase):
+    def setUp(self):
+        self.folder = Path("/Pictures/2026/2026-10-01")
+        self.hdr = frames(self.folder, "hdr", 3)
+        self.pano = frames(self.folder, "pano", 4)
+
+    def test_hdr_order_and_existing_key(self):
+        rows = self.hdr[::-1]
+        candidate, = pipeline.eligible_merge_candidates(rows, set())
+        self.assertEqual(candidate, {
+            "kind": "hdr", "folder": str(self.folder),
+            "source_key": "DSC00000.ARW,DSC00001.ARW,DSC99999.ARW",
+            "source_ids": [1, 2, 3],
+            "source_paths": [Path(r["path"]) for r in self.hdr],
+            "output_file": "DSC99999-HDR.dng", "lead_capture_ts": 100,
+            "camera": "Sony", "lens": "35mm",
+        })
+        existing = {("hdr", candidate["source_key"])}
+        self.assertEqual(pipeline.eligible_merge_candidates(rows, existing), [])
+
+    def test_hdr_rejects_short_identical_or_missing_ev_and_inferred_brackets(self):
+        inferred = [dict(row, drive=None, exposure_flag=flag, mean_lum=lum)
+                    for row, flag, lum in zip(self.hdr, ["ok", "under", "over"], [100, 20, 200])]
+        for rows in (self.hdr[:2], [dict(r, ev=1) for r in self.hdr],
+                     [self.hdr[0], *(dict(r, ev=None) for r in self.hdr[1:])], inferred):
+            with self.subTest(rows=rows):
+                self.assertEqual(pipeline.eligible_merge_candidates(rows, set()), [])
+
+    def test_three_frame_pano_requires_every_peak_four_frames_use_stack_threshold(self):
+        for count, peaks, expected in ((3, [0.08, 0.12], True), (3, [0.12, 0.079], False),
+                                       (3, [0.04, 0.1], False), (4, [0.04] * 3, True)):
+            with self.subTest(peaks=peaks):
+                measure = Mock(side_effect=[(0, 0.2, peak) for peak in peaks])
+                result = pipeline.eligible_merge_candidates(self.pano[:count], set(), measure)
+                self.assertEqual(len(result), int(expected))
+                self.assertEqual(measure.call_count, count - 1)
+                if expected:
+                    self.assertEqual(result[0]["kind"], "pano")
+                    self.assertEqual(result[0]["output_file"], f"DSC0010{count - 1}-Pano.dng")
+        self.assertEqual(pipeline.eligible_merge_candidates(self.pano[:3], set()), [])
+
+    def test_lightroom_output_matches_any_source_stem(self):
+        for rows, name in ((self.hdr, "DSC00000-HDR.dng"), (self.pano, "DSC00101-Pano.dng"),
+                           (self.hdr, "dsc00001-hDr.TIF"), (self.pano, "DSC00102-Pano-2.DNG")):
+            with self.subTest(name=name):
+                output = dict(rows[0], filename=name, path=str(self.folder / name),
+                              rowid=25, capture_ts=rows[0]["capture_ts"] + 0.1)
+                self.assertEqual(pipeline.eligible_merge_candidates(rows + [output], set(), sweep), [])
+
+    def test_stage_path(self):
+        inbox = Path("/inbox")
+        self.assertEqual(pipeline.stage_output_path(inbox, str(self.folder), "x.dng"),
+                         inbox / "merges/2026/2026-10-01/x.dng")
+        self.assertEqual(pipeline.stage_output_path(inbox, "/Pictures/travel", "x.dng"),
+                         inbox / "merges/misc/travel/x.dng")
+
+
+class PipelineTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        self.folder = root / "Pictures/2026/2026-10-01"
+        self.folder.mkdir(parents=True)
+        self.inbox = root / "inbox"
+        self.db = root / "test.db"
+        self.conn = sqlite3.connect(self.db)
+        self.addCleanup(self.conn.close)
+        self.conn.row_factory = sqlite3.Row
+        self.conn.execute("""
+            CREATE TABLE images (
+                path TEXT PRIMARY KEY, filename TEXT, status TEXT, capture_ts REAL, camera TEXT,
+                lens TEXT, drive TEXT, seq INTEGER, ev REAL, size INTEGER, mtime REAL, processed_at TEXT
+            )
+        """)
+        self.hdr = frames(self.folder, "hdr", 3)
+        self.pano = frames(self.folder, "pano", 4)
+        self.insert(self.hdr + self.pano)
+        self.preview = Mock()
+
+    def insert(self, rows):
+        with self.conn:
+            self.conn.executemany("""
+                INSERT INTO images (rowid, path, filename, status, capture_ts, camera, lens, drive, seq, ev)
+                VALUES (:rowid, :path, :filename, :status, :capture_ts, :camera, :lens, :drive, :seq, :ev)
+            """, rows)
+
+    def run_folder(self, **kwargs):
+        options = dict(measure=sweep, hdr_fn=write_dng, pano_fn=write_dng,
+                       use_gpu_lease=False, preview_fn=self.preview)
+        options.update(kwargs)
+        return pipeline.run_merge_for_folder(self.conn, str(self.folder), self.inbox, **options)
+
+    def records(self):
+        return self.conn.execute("SELECT * FROM merges ORDER BY kind").fetchall()
+
+    def image(self, path):
+        return self.conn.execute("SELECT rowid, * FROM images WHERE path=?", (str(path),)).fetchone()
+
+    def test_schema_and_dry_run(self):
+        pipeline.ensure_merges_schema(self.conn)
+        pipeline.ensure_merges_schema(self.conn)
+        columns = [r["name"] for r in self.conn.execute("PRAGMA table_info(merges)")]
+        self.assertEqual(columns, "id kind folder source_key source_ids output_file staged_path "
+                                  "final_path version status error_msg stats_json created_at".split())
+        result = self.run_folder(dry_run=True)
+        self.assertEqual(result["outputs"], ["DSC99999-HDR.dng", "DSC00103-Pano.dng"])
+        self.assertEqual(self.records(), [])
+        self.assertFalse(self.inbox.exists())
+        self.preview.assert_not_called()
+
+    def test_atomic_staging_metadata_and_idempotency(self):
+        hdr, pano = Mock(side_effect=write_dng), Mock(side_effect=write_dng)
+        with patch.object(pipeline.os, "replace", wraps=os.replace) as replace:
+            result = self.run_folder(hdr_fn=hdr, pano_fn=pano)
+        self.assertEqual(result["ok"], 2)
+        self.assertEqual(replace.call_count, 2)
+        self.assertEqual(len(self.records()), 2)
+        for record, fn, rows, version in zip(self.records(), [hdr, pano], [self.hdr, self.pano],
+                                             ["hdr-v1", "pano-v3"]):
+            staged = self.inbox / "merges/2026/2026-10-01" / record["output_file"]
+            tmp = Path(str(staged) + ".tmp.dng")
+            fn.assert_called_once_with([Path(r["path"]) for r in rows], tmp)
+            replace.assert_any_call(tmp, staged)
+            self.assertFalse(tmp.exists())
+            self.assertEqual(staged.read_bytes(), b"dummy dng")
+            self.assertEqual(record["staged_path"], str(staged))
+            self.assertIsNone(record["final_path"])
+            self.assertEqual(record["status"], "ok")
+            self.assertEqual(record["version"], version)
+            self.assertEqual(json.loads(record["source_ids"]), [r["rowid"] for r in rows])
+            self.assertEqual(json.loads(record["stats_json"])["dng_path"], str(staged))
+            self.assertIsNone(record["error_msg"])
+            self.assertTrue(record["created_at"])
+            image = self.image(staged)
+            self.assertEqual(image["filename"], staged.name)
+            self.assertEqual(image["status"], "ok")
+            self.assertAlmostEqual(image["capture_ts"], rows[0]["capture_ts"] + 0.1)
+            self.assertEqual((image["camera"], image["lens"]), ("Sony", "35mm"))
+            self.assertEqual(image["mtime"], staged.stat().st_mtime)
+            self.assertEqual(image["size"], staged.stat().st_size)
+            self.assertTrue(image["processed_at"])
+            self.preview.assert_any_call(staged)
+        self.assertEqual(self.run_folder(hdr_fn=hdr, pano_fn=pano)["candidates"], 0)
+        self.assertEqual(len(self.records()), 2)
+        self.assertEqual((hdr.call_count, pano.call_count, self.preview.call_count), (1, 1, 2))
+
+    def test_only_direct_children_and_existing_image_updated_in_place(self):
+        nested = frames(self.folder / "subfolder", "hdr", 3)
+        self.insert([dict(row, rowid=row["rowid"] + 30, capture_ts=row["capture_ts"] + 500)
+                     for row in nested])
+        staged = pipeline.stage_output_path(self.inbox, str(self.folder), "DSC99999-HDR.dng")
+        self.conn.execute("INSERT INTO images (path, status) VALUES (?, 'pending')", (str(staged),))
+        original_id = self.image(staged)["rowid"]
+        self.assertEqual(self.run_folder()["ok"], 2)
+        updated = self.image(staged)
+        self.assertEqual((updated["rowid"], updated["status"]), (original_id, "ok"))
+        self.assertEqual(updated["filename"], staged.name)
+
+    def test_default_pano_measure_uses_local_thumbnails(self):
+        import numpy as np
+        from PIL import Image
+
+        # Slide a fixed texture horizontally. Each pair has a strong correlation peak.
+        texture = np.random.default_rng(42).integers(0, 255, (80, 200), dtype=np.uint8)
+        thumbs = [Image.fromarray(texture[:, i:i + 100]) for i in (0, 15, 30, 45)]
+        with patch.object(Image, "open", side_effect=thumbs) as read:
+            result = self.run_folder(measure=None, dry_run=True)
+        self.assertEqual(read.call_count, 4)
+        self.assertIn("DSC00103-Pano.dng", result["outputs"])
+
+    def test_failure_cleans_temp_continues_and_retries_in_place(self):
+        def broken(paths, tmp):
+            tmp.write_bytes(b"partial")
+            raise RuntimeError("decode failed")
+
+        with self.assertLogs(pipeline.log, "ERROR"):
+            result = self.run_folder(hdr_fn=broken)
+        self.assertEqual((result["ok"], result["errors"]), (1, 1))
+        failed, success = self.records()
+        self.assertEqual((failed["status"], failed["error_msg"]), ("error", "decode failed"))
+        self.assertEqual(success["status"], "ok")
+        staged = pipeline.stage_output_path(self.inbox, str(self.folder), failed["output_file"])
+        self.assertFalse(staged.exists())
+        self.assertIsNone(self.image(staged))
+        self.assertFalse(list(self.inbox.rglob("*.tmp.dng")))
+        self.preview.assert_called_once_with(Path(success["staged_path"]))
+        self.assertEqual(self.run_folder()["ok"], 1)
+        retried, _ = self.records()
+        self.assertEqual(retried["id"], failed["id"])
+        self.assertEqual(retried["status"], "ok")
+        self.assertIsNone(retried["error_msg"])
+
+    def test_returned_pano_error_and_preview_failure(self):
+        self.preview.side_effect = OSError("preview unavailable")
+        with self.assertLogs(pipeline.log, "WARNING"):
+            self.run_folder(pano_fn=lambda paths, tmp: {"ok": False, "error": "no matches"})
+        hdr, pano = self.records()
+        self.assertEqual(hdr["status"], "ok")
+        self.assertEqual((pano["status"], pano["error_msg"]), ("error", "no matches"))
+        self.assertEqual(self.preview.call_count, 1)
+
+    def test_unavailable_scheduler_and_default_preview(self):
+        with patch("gpu_queue.lease", side_effect=ImportError("scheduler missing")) as lease, \
+                patch.object(pipeline.previews, "ensure_previews", create=True) as preview, \
+                self.assertLogs(pipeline.log, "WARNING"):
+            result = self.run_folder(use_gpu_lease=True, preview_fn=None)
+        self.assertEqual(result["ok"], 2)
+        self.assertEqual(lease.call_count, 2)
+        self.assertEqual(preview.call_count, 2)
+
+    def test_reconcile_disk_and_already_indexed_file(self):
+        self.run_folder()
+        reconcile = pipeline.reconcile_moved_merges
+        self.assertEqual(reconcile(self.conn, self.folder), 0)
+        hdr, pano = self.records()
+        hdr_final = self.folder / hdr["output_file"]
+        pano_final = self.folder / pano["output_file"]
+        original_id = self.image(hdr["staged_path"])["rowid"]
+        Path(hdr["staged_path"]).rename(hdr_final)
+        self.conn.execute("INSERT INTO images (path, filename, status) VALUES (?, ?, 'ok')",
+                          (str(pano_final), pano_final.name))
+        indexed_id = self.image(pano_final)["rowid"]
+        self.assertEqual(reconcile(self.conn, self.folder), 2)
+        self.assertEqual(reconcile(self.conn, self.folder), 0)
+        self.assertEqual(self.image(hdr_final)["rowid"], original_id)
+        self.assertEqual(self.image(pano_final)["rowid"], indexed_id)
+        for record in self.records():
+            self.assertEqual(record["final_path"], str(self.folder / record["output_file"]))
+            self.assertIsNone(self.image(record["staged_path"]))
+        self.assertEqual(self.run_folder()["candidates"], 0)
+
+    def test_backfill_cli_limits_dry_run_and_leaves_db_untouched(self):
+        run = subprocess.run([sys.executable, pipeline.__file__, "--db", str(self.db),
+                              "--backfill", "--inbox", str(self.inbox), "--dry-run",
+                              "--no-gpu-lease", "--limit", "1"],
+                             check=True, capture_output=True, text=True)
+        self.assertEqual(json.loads(run.stdout)["outputs"], ["DSC99999-HDR.dng"])
+        self.assertFalse(self.inbox.exists())
+        self.assertIsNone(self.conn.execute("SELECT 1 FROM sqlite_master WHERE name='merges'").fetchone())
+
+
+if __name__ == "__main__":
+    unittest.main()

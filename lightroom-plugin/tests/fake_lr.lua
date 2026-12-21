@@ -161,7 +161,22 @@ function Folder:getPhotos(includeChildren) assert(includeChildren == false, 'fak
 
 -- catalog ----------------------------------------------------------------------------------
 local catalog = { photos = {}, keywords = {}, collections = {} }
-function catalog:getAllPhotos() return self.photos end
+function catalog:getAllPhotos()
+    local snapshot = {}
+    for i, photo in ipairs(self.photos) do snapshot[i] = photo end
+    return snapshot
+end
+function catalog:addPhoto(path)
+    needWrite('addPhoto')
+    assert(import('LrFileUtils').exists(path) == 'file', 'fake: file missing during import')
+    for _, photo in ipairs(self.photos) do
+        assert(photo.path ~= path, 'fake: duplicate import')
+    end
+    if F.failImport then error('fake: import failed') end
+    local photo = F.photo(path)
+    self.photos[#self.photos + 1] = photo
+    return photo
+end
 function catalog:getFolders()
     if self.folders then return self.folders end
     local byName, folders = {}, {}
@@ -369,6 +384,11 @@ local modules = {
             return false
         end,
         createDirectory = function(p) os.execute('mkdir -p "' .. p .. '"') end,
+        move = function(src, dest)
+            if F.failMove then return false, 'fake: move failed' end
+            if import('LrFileUtils').exists(dest) then return false, 'fake: destination exists' end
+            return os.rename(src, dest)
+        end,
         delete = function(p) return os.remove(p) ~= nil end,
     },
     LrPathUtils = {

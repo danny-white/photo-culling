@@ -19,6 +19,8 @@ M.PEOPLE_FILE      = 'people.tsv'
 M.PEOPLE_HEADER    = '#people v1'
 M.PEOPLE_PARENT    = 'People'                       -- the keyword the named people go under
 M.NOTE_PREFIX      = 'Burst reject \194\183 kept '   -- "Burst reject · kept " (UTF-8 middle dot)
+M.MERGED_PREFIX    = 'Merged into '
+M.MERGE_OVERRIDE   = 'Merged rejected · kept source RAW(s)'
 
 -- Stored in the hidden aiCaption field once a caption is settled as yours (you kept it at the
 -- first v2 sync, or edited the AI's sentence). The AI then never writes into it again, unless
@@ -114,6 +116,35 @@ function M.parsePassportMount(mounts)
             if M.passportHost(url) then return url end
         end
     end
+end
+
+-- Only leaf names from the decision file may become parts of a disk path.
+local function isLeaf(name)
+    return type(name) == 'string' and name ~= '' and name ~= '.' and name ~= '..'
+        and not name:find('[/\\%c]')
+end
+
+function M.isMergedDng(file)
+    if not isLeaf(file) then return false end
+    local kind = file:lower():match('%-(%a+)%.dng$')
+    return kind == 'hdr' or kind == 'pano'
+end
+
+function M.stagedMergePath(inboxDir, folder, file)
+    if not isLeaf(folder) or not M.isMergedDng(file) then return nil end
+    local year = folder:match('^%d%d%d%d') or 'misc'
+    return inboxDir:gsub('/+$', '') .. '/merges/' .. year .. '/' .. folder .. '/' .. file
+end
+
+-- Catalog paths for one shoot. Never guess between same-named folders on different volumes.
+function M.targetFolderPath(paths)
+    local directory
+    for _, path in ipairs(paths) do
+        local parent = path:match('^(.+)[/\\][^/\\]+$')
+        if parent and directory and parent ~= directory then return nil end
+        directory = parent or directory
+    end
+    return directory
 end
 
 -- Phone rows (Culling Bay Mobile's Send):
@@ -286,11 +317,26 @@ function M.peopleDiffers(desired, stored)
     return M.serializePeopleSet(desired) ~= M.serializePeopleSet(M.parsePeopleSet(stored))
 end
 
+function M.rejectKeyword(note)
+    if note:sub(1, #M.MERGED_PREFIX) == M.MERGED_PREFIX then return 'Merged source' end
+    if note:sub(1, #M.NOTE_PREFIX) == M.NOTE_PREFIX then return 'Burst reject' end
+end
+
+-- The override belongs to the DNG itself and carries no source or burst keyword.
+local function isDecisionNote(line)
+    return M.rejectKeyword(line) ~= nil or line == M.MERGE_OVERRIDE
+end
+
+function M.decisionNote(dec)
+    if dec.flag ~= 'reject' and isDecisionNote(dec.note) then return '' end
+    return dec.note
+end
+
 -- Splits a caption into the plugin's note line (when its first line is one) and the rest.
 local function splitNote(caption)
     local first, rest = caption:match('^([^\n]*)\n(.*)$')
     if not first then first, rest = caption, '' end
-    if first:sub(1, #M.NOTE_PREFIX) == M.NOTE_PREFIX then
+    if isDecisionNote(chomp(first)) then
         return chomp(first), rest, first:sub(-1) == '\r' and '\r\n' or '\n'
     end
     return nil, caption

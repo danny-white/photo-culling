@@ -280,6 +280,34 @@ local function try(what, key, fn)
     if not ok then error(string.format('%s on %s: %s', what, key, tostring(err))) end
 end
 
+-- Commit the import before reading or changing metadata on the new LrPhoto.
+-- A failed catalog transaction doesn't undo a filesystem move.
+local function importMerge(catalog, target)
+    local staged, dest = target.staged, target.dest
+    local moved, photo
+    local ok, err = LrTasks.pcall(function()
+        catalog:withWriteAccessDo('AI Cull: import merged DNG', function()
+            local kind = LrFileUtils.exists(dest)
+            if not kind then
+                local reason
+                moved, reason = LrFileUtils.move(staged, dest)
+                assert(moved, reason or 'Could not move staged DNG to ' .. dest)
+            elseif kind ~= 'file' then
+                error('Expected a file at ' .. dest)
+            end
+            photo = assert(catalog:addPhoto(dest), 'Could not import ' .. dest)
+        end, { timeout = 60 })
+        assert(photo, 'Catalog write access unavailable')
+    end)
+    if not ok then
+        if moved and not LrFileUtils.move(dest, staged) then
+            error(tostring(err) .. ' Could not return the DNG to staging. Check ' .. dest)
+        end
+        error(err)
+    end
+    return photo
+end
+
 local function apply(context, work)
     local catalog = work.catalog
     local targets = work.targets
@@ -289,8 +317,20 @@ local function apply(context, work)
     progress:setCancelable(true)
     progress:setCaption('Reading matching photos…')
 
-    local photos = {}
-    for i, target in ipairs(targets) do photos[i] = target.photo end
+    local photos, imported = {}, 0
+    for i, target in ipairs(targets) do
+        if target.staged then
+            if progress:isCanceled() then break end
+            progress:setCaption('Importing ' .. target.dec.fname)
+            try('import merged DNG', target.key, function()
+                target.photo = importMerge(catalog, target)
+            end)
+            work.photos[#work.photos + 1] = target.photo
+            imported = imported + 1
+            LrTasks.yield()
+        end
+        photos[i] = target.photo
+    end
     local total = #photos
     local fmt, props = {}, {}
     if total > 0 then
@@ -305,11 +345,13 @@ local function apply(context, work)
         target.peopleSet = p.peopleSet
     end
 
-    local burstKw, collectionNote
+    local rejectKeywords, collectionNote = {}
     if decRows > 0 then
-        catalog:withWriteAccessDo('AI Cull: burst-reject keyword', function()
+        catalog:withWriteAccessDo('AI Cull: reject keywords', function()
             local parent = catalog:createKeyword('Cull', {}, false, nil, true)
-            burstKw = catalog:createKeyword('Burst reject', {}, true, parent, true)
+            for _, name in ipairs({ 'Burst reject', 'Merged source' }) do
+                rejectKeywords[name] = catalog:createKeyword(name, {}, true, parent, true)
+            end
         end, { timeout = 60 })
         local ok, err = LrTasks.pcall(function()
             catalog:withWriteAccessDo('AI Cull: burst-rejects collection', function()
@@ -398,8 +440,8 @@ local function apply(context, work)
             end
         end
 
-        -- A hand-set flag also keeps the burst note and keyword off the photo.
-        local fa, sa, flagNow, starsNow
+        -- A hand-set flag also protects the decision note and keywords.
+        local fa, sa, flagNow, starsNow, note
         if dec then
             counts.dec = counts.dec + 1
             seenDec[s.key] = true
@@ -435,19 +477,21 @@ local function apply(context, work)
                 end)
                 wrote = true
             end
-            if burstKw and fa ~= 'kept' then
-                if dec.note ~= '' then
-                    try('addKeyword(Burst reject)', s.key, function() photo:addKeyword(burstKw) end)
-                    wrote = true
-                elseif LrTasks.pcall(function() photo:removeKeyword(burstKw) end) then
-                    -- Non-fatal: most photos never had it, and a no-op removal must not stop the sync.
-                    -- A removal that fails is one that had nothing to take off, so it wrote nothing.
-                    wrote = true
+            if fa ~= 'kept' then
+                note = Core.decisionNote(dec)
+                local wanted = Core.rejectKeyword(note)
+                for name, keyword in pairs(rejectKeywords) do
+                    if name == wanted then
+                        try('addKeyword(' .. name .. ')', s.key, function() photo:addKeyword(keyword) end)
+                        wrote = true
+                    elseif LrTasks.pcall(function() photo:removeKeyword(keyword) end) then
+                        -- Removing an absent keyword can throw.
+                        wrote = true
+                    end
                 end
             end
         end
 
-        local note = (dec and fa ~= 'kept') and dec.note or nil
         if s.repair then
             -- Read again under write access in case the caption changed during the sync.
             try('read caption for repair', s.key, function()
@@ -565,6 +609,9 @@ local function apply(context, work)
             .. 'Captions left as yours: %d.',
         total, work.aiRows, counts.ai, decRows, counts.dec, counts.flags, counts.flagKept, counts.starsKept,
         counts.captionLeft)
+    if imported > 0 then
+        summary = summary .. string.format('\nMerged DNGs imported: %d.', imported)
+    end
     if work.repair.path or work.repairCount + work.missingRepairs > 0 then
         summary = summary .. string.format('\n29 Nov captions: %d repaired, %d left as yours, %d without an AI sentence.',
             counts.captionRepaired, counts.captionRepairLeft, work.missingRepairs)
@@ -649,7 +696,7 @@ local function apply(context, work)
         work.emit('completed', {
             catalog_path = work.catalogPath, total = total, processed = i - 1, changed = counts.changed,
             ai_rows = work.aiRows, ai_applied = counts.ai,
-            phone_rows = decRows, phone_applied = counts.dec,
+            phone_rows = decRows, phone_applied = counts.dec, imported_merges = imported,
             flags_set = counts.flags, flags_kept = counts.flagKept, stars_kept = counts.starsKept,
             captions_left = counts.captionLeft, captions_repaired = counts.captionRepaired,
             captions_repair_left = counts.captionRepairLeft,
@@ -750,12 +797,39 @@ local function check(context, opts)
     end
     local raw = catalog:batchGetRawMetadata(photos, { 'path', 'isVirtualCopy' })
     local captionProps = catalog:batchGetPropertyForPlugin(photos, _PLUGIN, { 'aiCaption' })
+    local missingMerges, shootPaths = {}, {}
+    for key, dec in pairs(decisions.rows) do
+        local staged = Core.stagedMergePath(M.INBOX, dec.folder, dec.fname)
+        if staged then
+            missingMerges[key] = staged
+            shootPaths[dec.folder] = {}
+        end
+    end
     local keysByPhoto, catalogKeys = {}, {}
     for _, photo in ipairs(photos) do
-        local folder, file = ((raw[photo] or {}).path or ''):match('([^/\\]+)[/\\]([^/\\]+)$')
+        local path = (raw[photo] or {}).path or ''
+        local folder, file = path:match('([^/\\]+)[/\\]([^/\\]+)$')
         if folder then
             local key = folder .. '/' .. file
             keysByPhoto[photo] = key
+            catalogKeys[#catalogKeys + 1] = key
+            local paths = shootPaths[folder]
+            if paths then
+                missingMerges[key] = nil
+                paths[#paths + 1] = path
+            end
+        end
+    end
+    -- Plan only. Declining the offer must leave both disk and catalog untouched.
+    local merges, mergeDirs = {}, {}
+    for folder, paths in pairs(shootPaths) do
+        mergeDirs[folder] = Core.targetFolderPath(paths)
+    end
+    for key, staged in pairs(missingMerges) do
+        local dec = decisions.rows[key]
+        local dir = mergeDirs[dec.folder]
+        if dir and LrFileUtils.exists(staged) == 'file' then
+            merges[#merges + 1] = { key = key, dec = dec, staged = staged, dest = LrPathUtils.child(dir, dec.fname) }
             catalogKeys[#catalogKeys + 1] = key
         end
     end
@@ -796,6 +870,17 @@ local function check(context, opts)
     end
 
     local peopleCount = peopleWaiting(catalog, peoplePhotos, namesByPhoto)
+    for _, target in ipairs(merges) do
+        local key = target.key
+        target.ai = aiByKey[key]
+        if target.ai then
+            matchedAI[key] = true
+            aiCount = aiCount + 1
+        end
+        target.names = people.rows[key] and people.rows[key].names or twins[key]
+        if target.names and #target.names > 0 then peopleCount = peopleCount + 1 end
+        targets[#targets + 1] = target
+    end
     if decCount + aiCount + peopleCount + repairCount == 0 then
         nothingWaiting(missingRepairs)
         return

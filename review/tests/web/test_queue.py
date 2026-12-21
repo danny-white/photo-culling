@@ -112,7 +112,8 @@ class Offline(QueueCase):
 
     def test_a_pc_that_does_not_answer_is_offline_after_15_s(self):
         self.page.clock.install()
-        self.page.route("**/m/api/decide", lambda route: None)   # never answers
+        pending = []
+        self.page.route("**/m/api/decide", lambda route: pending.append(route))   # held until timeout
         self.open_day()
         self.key("x")
         self.wait_toast("Rejected")
@@ -120,6 +121,8 @@ class Offline(QueueCase):
         self.assertEqual(self.net(), "", "still waiting for an answer")
         self.page.clock.run_for(11000)
         self.wait_net("Offline · 1 waiting to save")
+        for route in pending:
+            route.abort()  # release Playwright's route callback before tearing down the browser
 
 
 class Refused(QueueCase):

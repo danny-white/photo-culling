@@ -260,7 +260,31 @@ public struct Progress: Codable, Sendable, Hashable {
     }
 }
 
-/// Frames taken together: one shutter press, or a single shot.
+/// The merged DNG that precedes its source RAWs in a stack.
+public struct CullMerged: Codable, Sendable, Hashable {
+    public let id: Int
+    public let file: String
+    public let kind: String
+    public let staged: Bool
+    public let status: String
+    public let sourceCount: Int
+
+    public init(id: Int, file: String, kind: String, staged: Bool, status: String, sourceCount: Int) {
+        self.id = id
+        self.file = file
+        self.kind = kind
+        self.staged = staged
+        self.status = status
+        self.sourceCount = sourceCount
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, file, kind, staged, status
+        case sourceCount = "source_count"
+    }
+}
+
+/// Frames reviewed together, or a single shot.
 public struct Stack: Codable, Sendable, Hashable, Identifiable {
     /// Position in this response (0, 1, 2, ...). What `Progress.cursor` refers to. It isn't
     /// stable if photos are added to the day.
@@ -268,14 +292,16 @@ public struct Stack: Codable, Sendable, Hashable, Identifiable {
     public let kind: StackKind
     /// The `Frame.id` to show first: the sharpest frame, or a bracket's base exposure.
     public let lead: Int
-    /// In shot order.
+    /// In shot order, preceded by the merged DNG when present.
     public let frames: [Frame]
+    public let merged: CullMerged?
 
-    public init(id: Int, kind: StackKind, lead: Int, frames: [Frame]) {
+    public init(id: Int, kind: StackKind, lead: Int, frames: [Frame], merged: CullMerged? = nil) {
         self.id = id
         self.kind = kind
         self.lead = lead
         self.frames = frames
+        self.merged = merged
     }
 }
 
@@ -308,13 +334,14 @@ public struct Frame: Codable, Sendable, Hashable, Identifiable {
     public let meanLum: Double?
     /// Nearest town, as in `Day.place`.
     public let place: String?
+    public let isMerged: Bool?
 
     public init(
         id: Int, file: String, partners: [String] = [], partnerIDs: [Int] = [],
         sharpness: Double? = nil, af: [Double]? = nil, badges: [String] = [],
         lr: LightroomState? = nil, decision: Decision? = nil, lens: String? = nil,
         caption: String? = nil, blownPct: Double? = nil, meanLum: Double? = nil,
-        place: String? = nil
+        place: String? = nil, isMerged: Bool? = nil
     ) {
         self.id = id
         self.file = file
@@ -330,6 +357,7 @@ public struct Frame: Codable, Sendable, Hashable, Identifiable {
         self.blownPct = blownPct
         self.meanLum = meanLum
         self.place = place
+        self.isMerged = isMerged
     }
 
     enum CodingKeys: String, CodingKey {
@@ -339,6 +367,7 @@ public struct Frame: Codable, Sendable, Hashable, Identifiable {
         case blownPct = "blown_pct"
         case meanLum = "mean_lum"
         case place
+        case isMerged = "is_merged"
     }
 }
 

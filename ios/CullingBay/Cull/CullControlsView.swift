@@ -109,7 +109,11 @@ struct CullControlsView: View {
             session.undo()
         }
         .disabled(!session.canUndo)
-        if card.isBurst {
+        if card.stack.merged != nil {
+            CullControlButton(
+                title: card.keepAllLabel, systemImage: "rectangle.stack", tint: .accentColor, isOn: false
+            ) { session.openPicker() }
+        } else if card.isBurst {
             CullControlButton(
                 title: card.keepAllLabel, systemImage: "rectangle.stack", tint: .accentColor,
                 isOn: card.pressed.keepAll, isSuggested: card.suggestsKeepAll

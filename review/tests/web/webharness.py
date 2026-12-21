@@ -14,6 +14,7 @@ Nothing here talks to the live server, and search never reaches Ollama. CB_WEB_S
 another copy of static/m (say an older commit's, from `git archive`) to see a test fail there.
 """
 import atexit
+from contextlib import closing
 import io
 import json
 import os
@@ -93,6 +94,9 @@ class Server:
             return resp
         self.srv = make_server("127.0.0.1", PORT, app, threaded=True)
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        # The throwaway state starts without panorama measurements. Build the day
+        # index once before browser timeouts and per-test request counts start.
+        self.get("/m/api/days")
 
     def stop(self):
         self.srv.shutdown()
@@ -100,7 +104,7 @@ class Server:
 
     def write_practice(self):
         """Three challenges on one photo of DAY: a phone one, a Needs Desktop one and its companion."""
-        with sqlite3.connect(f"file:{TRIAL_DB}?mode=ro", uri=True) as con:
+        with closing(sqlite3.connect(f"file:{TRIAL_DB}?mode=ro", uri=True)) as con:
             path = con.execute("SELECT path FROM images WHERE filename='DSC05036.ARW' AND path LIKE ? LIMIT 1",
                                (f"%/{DAY}/%",)).fetchone()[0]
         base = {"path": path, "mode": "phone", "minutes": 10, "aim": "Keep the light warm.",

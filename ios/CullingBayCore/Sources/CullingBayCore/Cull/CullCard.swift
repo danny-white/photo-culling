@@ -69,10 +69,10 @@ public struct CullBudgetBar: Sendable, Hashable {
 /// `CullSessionModel.card` whenever the model changes.
 public struct CullCard: Sendable, Hashable {
     public let stack: Stack
-    /// The frame the card shows: the kept one, else the lead.
+    /// The merged DNG, otherwise the kept frame or the lead.
     public let frame: Frame
     public let status: StackStatus
-    /// A stack of more than one frame.
+    /// Keep opens the burst picker. Merged stacks have a separate Sources button.
     public let isBurst: Bool
     /// A bracket or panorama that is still open: Keep all is suggested.
     public let suggestsKeepAll: Bool
@@ -87,7 +87,7 @@ public struct CullCard: Sendable, Hashable {
     public let pressed: CullPressed
     /// Stars lit on the star row of a single card (a burst has none).
     public let stars: Int
-    /// `Keep all 7`; a burst only.
+    /// The secondary stack action, Keep all or Sources.
     public let keepAllLabel: String
     /// `Choose` on a burst card, which opens the picker; `Keep` on a single.
     public let keepLabel: String
@@ -151,6 +151,8 @@ public struct CullSummary: Sendable, Hashable {
     /// Rejected frames (not those Lightroom overruled) that were rejected with a burst note:
     /// "From bursts · similar frame kept".
     public let rejectsFromBursts: [Frame]
+    /// Rejected DNGs and source RAWs from merged stacks.
+    public let rejectsFromMerges: [Frame]
     /// The other rejects: "Rejected outright".
     public let rejectsOutright: [Frame]
 
