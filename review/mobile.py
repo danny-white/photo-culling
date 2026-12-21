@@ -2847,6 +2847,78 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
             return decode_failed(pc, rowid, path, e)
         return None
 
+    @bp.route("/api/hdr-map/<int:rowid>")
+    def api_hdr_map(rowid):
+        """Transparent RGBA overlay PNG showing where -EV (highlights, amber) and +EV (shadows, cyan)
+        contributed relative to the 0 EV base RAW. Computed from the 0 EV cached preview and cached."""
+        out_path = cache_dir / f"hdrmap-{rowid}.png"
+        if not out_path.exists():
+            # Find the 0 EV base RAW for this merged HDR rowid (or treat rowid itself as the base RAW)
+            base_path = None
+            con = db_ro()
+            try:
+                r = con.execute("SELECT path, filename FROM images WHERE rowid=?", (rowid,)).fetchone()
+                if r is None:
+                    return jsonify(error="not found"), 404
+                p = r["path"]
+                try:
+                    m = con.execute(
+                        "SELECT source_ids FROM merges WHERE (staged_path=? OR final_path=?) AND kind='hdr' AND status='ok' LIMIT 1",
+                        (p, p),
+                    ).fetchone()
+                except sqlite3.OperationalError:
+                    m = None
+                if m and m["source_ids"]:
+                    sids = json.loads(m["source_ids"])
+                    if sids:
+                        br = con.execute("SELECT path FROM images WHERE rowid=?", (sids[0],)).fetchone()
+                        if br:
+                            base_path = br["path"]
+                if base_path is None:
+                    # Fallback: pre-existing Lightroom -HDR.dng matched by stem in same folder
+                    stem = re.sub(r"-hdr(?:-\d+)?$", "", Path(r["filename"]).stem, flags=re.IGNORECASE)
+                    folder = str(Path(p).parent)
+                    br = con.execute(
+                        "SELECT path FROM images WHERE status='ok' AND path LIKE ? AND filename NOT LIKE '%-HDR.%' ORDER BY filename LIMIT 1",
+                        (f"{folder}/{stem}.%",),
+                    ).fetchone()
+                    base_path = br["path"] if br else p
+            finally:
+                con.close()
+
+            src_prev = previews.preview_path(cache_dir, base_path, IMG_EDGE["view"])
+            if not src_prev.exists():
+                src_prev = previews.preview_path(cache_dir, base_path, IMG_EDGE["thumb"])
+            if not src_prev.exists():
+                return jsonify(error="preview unavailable"), 404
+            with Image.open(src_prev) as im:
+                rgb = np.asarray(im.convert("RGB"), dtype=np.float32)
+            luma = 0.2126 * rgb[..., 0] + 0.7152 * rgb[..., 1] + 0.0722 * rgb[..., 2]
+            maxc = rgb.max(axis=-1)
+            # Highlight recovery (-EV): clipped or near-clipped pixels in 0 EV
+            hi = np.clip((np.maximum(maxc - 228.0, luma - 216.0)) / 27.0, 0.0, 1.0)
+            # Shadow lift (+EV): deep crushed shadows in 0 EV
+            sh = np.clip((34.0 - luma) / 28.0, 0.0, 1.0)
+            h, w = luma.shape
+            rgba = np.zeros((h, w, 4), dtype=np.uint8)
+            # Amber/orange for -EV highlights, cyan/blue for +EV shadows
+            hi_mask = hi > 0.08
+            sh_mask = (sh > 0.08) & (~hi_mask)
+            rgba[hi_mask, 0] = 255
+            rgba[hi_mask, 1] = 107
+            rgba[hi_mask, 2] = 43
+            rgba[hi_mask, 3] = (hi[hi_mask] * 165.0).astype(np.uint8)
+            rgba[sh_mask, 0] = 56
+            rgba[sh_mask, 1] = 189
+            rgba[sh_mask, 2] = 248
+            rgba[sh_mask, 3] = (sh[sh_mask] * 150.0).astype(np.uint8)
+            tmp = out_path.with_name(f"{out_path.name}.{uuid.uuid4().hex}.tmp")
+            Image.fromarray(rgba, mode="RGBA").save(tmp, format="PNG", optimize=True)
+            tmp.replace(out_path)
+        resp = send_file(out_path, mimetype="image/png", max_age=86400)
+        resp.headers["Cache-Control"] = "public, max-age=86400"
+        return resp
+
     @bp.route("/api/img/<int:rowid>")
     def api_img(rowid):
         edge = IMG_EDGE.get(request.args.get("s", "view"), IMG_EDGE["view"])

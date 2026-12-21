@@ -838,7 +838,8 @@ function vCull() {
   const compareId = s.merged && s.merged.kind === 'hdr' ? ((hv && hv.base_id) || (s.frames[1] && s.frames[1].id)) : null;
   const badges = (s.merged ? '<button class="merge-pill" data-act="picker">' + mergeTag(s) + ' RAWs ▸</button>' +
       (hv ? '<span class="bd hdr-val hdr-val-' + esc(hv.verdict) + '">' + esc(hv.summary) + '</span>' : '') +
-      (compareId ? '<button class="merge-pill compare-0ev" data-base-id="' + compareId + '">Hold 0 EV</button>' : '')
+      (compareId ? '<button class="merge-pill compare-0ev" data-base-id="' + compareId + '">Hold 0 EV</button>' +
+        '<button class="merge-pill hdr-map-btn" data-act="toggle-hdr-map" data-hdr-id="' + s.merged.id + '" aria-pressed="false">Map</button>' : '')
     : s.kind === 'pano' ? '<span class="bd bd-dot">Looks like a panorama</span>'
     : s.kind === 'bracket' ? '<span class="bd bd-dot">Looks like a bracket</span>'
     : burst && f.id === s.lead ? '<span class="bd bd-dot">Sharpest</span>' : '') +
@@ -1817,6 +1818,30 @@ document.addEventListener('click', e => {
     case 'retry-paused': return retryPaused();
     case 'lost-ok': localStorage.removeItem(LOST); return showNet();
     case 'send-all': return openSendAll();
+    case 'toggle-hdr-map': {
+      const box = $('#stage .photo');
+      if (!box) return;
+      const existing = $('.hdr-map-ov', box);
+      if (existing) {
+        existing.remove();
+        const lg = $('.hdr-map-legend', box); if (lg) lg.remove();
+        b.classList.remove('active');
+        b.setAttribute('aria-pressed', 'false');
+      } else {
+        const ov = document.createElement('img');
+        ov.className = 'hdr-map-ov';
+        ov.alt = '';
+        ov.src = '/m/api/hdr-map/' + b.dataset.hdrId;
+        box.append(ov);
+        const lg = document.createElement('span');
+        lg.className = 'hdr-map-legend';
+        lg.innerHTML = '<i class="hi">● -EV hi</i> <i class="sh">● +EV sh</i>';
+        box.append(lg);
+        b.classList.add('active');
+        b.setAttribute('aria-pressed', 'true');
+      }
+      return;
+    }
     case 'sa-tick': { const A = S.sendAll, d = b.dataset.day; if (A.sel.has(d)) A.sel.delete(d); else A.sel.add(d); return drawSendAll(); }
     case 'sa-all': {
       const A = S.sendAll, all = A.finished.concat(A.unfinished).map(x => x.d.day);

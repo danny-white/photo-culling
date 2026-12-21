@@ -378,6 +378,10 @@ public actor CullingBayClient {
         }
     }
 
+    public nonisolated func hdrMapURL(id: Int) -> URL {
+        URLBuilding.url(base: baseURL, path: "/m/api/hdr-map/\(id)")
+    }
+
     /// A full-resolution crop. `centerX`/`centerY` are fractions of the upright frame (clamped to
     /// 0...1); `width`/`height` are source pixels (clamped to 64...2400 and rounded).
     public nonisolated func cropURL(

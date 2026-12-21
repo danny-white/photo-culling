@@ -37,6 +37,8 @@ struct CullCardPage: View {
     @State private var hasFullSize: Bool
     @State private var loadFailed = false
     @State private var baseImage: UIImage?
+    @State private var hdrMapImage: UIImage?
+    @State private var showHDRMap = false
     @GestureState private var isHoldingCompare = false
 
     @GestureState private var isTouching = false
@@ -93,6 +95,7 @@ struct CullCardPage: View {
         .task(id: viewURL) { await loadFullSize() }
         .task(id: thumbURL) { await loadThumb() }
         .task(id: compareBaseID) { await loadCompareBase() }
+        .task(id: showHDRMap) { if showHDRMap { await loadHDRMap() } }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(card.fileLine)
         .accessibilityValue(statusValue)
@@ -116,18 +119,35 @@ struct CullCardPage: View {
         .overlay(alignment: .topLeading) {
             if chrome, let merged = card.stack.merged {
                 VStack(alignment: .leading, spacing: 5) {
-                    Button { onDecide(.choose) } label: {
-                        Label(merged.badge, systemImage: "rectangle.stack")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 7)
-                            .background(.black.opacity(0.75), in: Capsule())
-                            .frame(minHeight: 36)
-                            .contentShape(Rectangle())
+                    HStack(spacing: 6) {
+                        Button { onDecide(.choose) } label: {
+                            Label(merged.badge, systemImage: "rectangle.stack")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 7)
+                                .background(.black.opacity(0.75), in: Capsule())
+                                .frame(minHeight: 36)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityHint("Review the merged photo and its source RAWs")
+
+                        if merged.kind == "hdr" {
+                            Button { showHDRMap.toggle() } label: {
+                                Label("Map", systemImage: showHDRMap ? "eye.fill" : "eye")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(showHDRMap ? .black : .white)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 7)
+                                    .background(showHDRMap ? Color.cyan : Color.black.opacity(0.75), in: Capsule())
+                                    .frame(minHeight: 36)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(showHDRMap ? "Hide HDR contribution map" : "Show HDR contribution map")
+                        }
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityHint("Review the merged photo and its source RAWs")
 
                     if let hv = merged.hdrValue {
                         Text(hdrRecommendationText(hv))
@@ -174,6 +194,12 @@ struct CullCardPage: View {
                         .scaledToFit()
                         .grayscale(greyed ? 1 : 0)
                         .brightness(greyed ? -0.28 : 0)
+                    if showHDRMap, !isHoldingCompare, let mapImg = hdrMapImage {
+                        Image(uiImage: mapImg)
+                            .resizable()
+                            .scaledToFit()
+                            .allowsHitTesting(false)
+                    }
                 } else if loadFailed {
                     Text("Couldn’t load this photo. Tap to try again.")
                         .font(.footnote)
@@ -228,6 +254,17 @@ struct CullCardPage: View {
                     .background(Color.yellow, in: Capsule())
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
                     .padding(8)
+            } else if showHDRMap {
+                HStack(spacing: 8) {
+                    Label("-EV hi", systemImage: "circle.fill").foregroundStyle(.orange)
+                    Label("+EV sh", systemImage: "circle.fill").foregroundStyle(.cyan)
+                }
+                .font(.caption2.weight(.bold))
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .background(.black.opacity(0.8), in: Capsule())
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                .padding(8)
             }
             if let af = card.frame.afPoint {
                 CullAFBoxView(point: af)
@@ -456,6 +493,18 @@ struct CullCardPage: View {
         }
         if let loaded = await ImagePipeline.load(url, maxPixel: ImagePixels.view, loader: services.loader) {
             baseImage = loaded.image
+        }
+    }
+
+    private func loadHDRMap() async {
+        guard let merged = card.stack.merged, merged.kind == "hdr", hdrMapImage == nil else { return }
+        let url = services.client.hdrMapURL(id: merged.id)
+        if let cached = DecodedImageCache.shared.image(for: url, maxPixel: ImagePixels.view) {
+            hdrMapImage = cached
+            return
+        }
+        if let loaded = await ImagePipeline.load(url, maxPixel: ImagePixels.view, loader: services.loader) {
+            hdrMapImage = loaded.image
         }
     }
 

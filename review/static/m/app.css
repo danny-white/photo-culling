@@ -257,4 +257,10 @@ html:not(.wide) #app{padding-bottom:env(safe-area-inset-bottom)}
 .hdr-val-caution{color:var(--hint)}
 .hdr-val-optional{color:var(--muted)}
 .compare-0ev.active{background:var(--hint);color:#1A1200}
+.hdr-map-btn.active{background:#38BDF8;color:#05141C}
+.hdr-map-ov{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;pointer-events:none;z-index:2}
+.hdr-map-legend{position:absolute;right:8px;top:8px;z-index:3;display:inline-flex;gap:8px;font:700 11px/1 var(--body);padding:5px 9px;border-radius:999px;background:rgba(0,0,0,.78);pointer-events:none}
+.hdr-map-legend i{font-style:normal}
+.hdr-map-legend .hi{color:#FF6B2B}
+.hdr-map-legend .sh{color:#38BDF8}
 .pk-ev{background:rgba(0,0,0,.78);color:var(--ink)}

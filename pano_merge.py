@@ -858,26 +858,43 @@ def _stitch(arw_paths: list[Path], out_dng: Path, half_size: bool, device: torch
 
     # 3. Auto-projection + Greedy overlap keyframe pruning
     fov_deg = estimate_horizontal_fov_deg(cameras, w0, work_scale)
-    proj = "plane" if fov_deg < 95.0 else "cylindrical"
+    proj = "plane" if fov_deg < 80.0 else "cylindrical"
     kept_local = greedy_keyframe_prune(cameras, (h0, w0), work_scale, warped_scale, min_overlap=0.28)
     sub_lins = [cam_lins[indices[k]] for k in kept_local]
     sub_bgrs = [bgrs[indices[k]] for k in kept_local]
     sub_cams = [cameras[k] for k in kept_local]
 
-    if proj == "plane":
-        mid = len(sub_cams) // 2
-        R_ref = sub_cams[mid].R.copy()
-        new_cams = []
-        for c in sub_cams:
+    def _recenter_plane(cams):
+        mid = len(cams) // 2
+        R_ref = cams[mid].R.copy()
+        out = []
+        for c in cams:
             c2 = cv2.detail.CameraParams()
             c2.focal, c2.aspect, c2.ppx, c2.ppy, c2.t = c.focal, c.aspect, c.ppx, c.ppy, c.t
             c2.R = (R_ref.T @ c.R).astype(np.float32)
-            new_cams.append(c2)
-        sub_cams = new_cams
+            out.append(c2)
+        return out
 
     # 4. Seam-res warps -> BlocksGainCompensator -> Motion-Blob Deghosting -> GraphCut Seam
     seam_scale = min(1.0, math.sqrt(0.25e6 / (w0 * h0)))
     swa = seam_scale / work_scale
+    if proj == "plane":
+        plane_cams = _recenter_plane(sub_cams)
+        test_warper = cv2.PyRotationWarper("plane", float(warped_scale * swa))
+        sw_sz = (int(round(w0 * seam_scale)), int(round(h0 * seam_scale)))
+        too_wide = False
+        for cam in plane_cams:
+            K = cam.K().astype(np.float32)
+            K[0, 0] *= swa; K[0, 2] *= swa; K[1, 1] *= swa; K[1, 2] *= swa
+            roi = test_warper.warpRoi(sw_sz, K, cam.R)
+            if roi[2] > 16000 or roi[3] > 16000 or roi[2] <= 0 or roi[3] <= 0:
+                too_wide = True
+                break
+        if too_wide:
+            proj = "cylindrical"
+        else:
+            sub_cams = plane_cams
+
     warper_seam = cv2.PyRotationWarper(proj, float(warped_scale * swa))
     corners_s, imgs_warped_s, masks_warped_s = [], [], []
     for img, cam in zip(sub_bgrs, sub_cams):
