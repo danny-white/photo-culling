@@ -533,12 +533,18 @@ def _hdr_value_of(source_frames: list[dict], stats_json: str | None) -> dict:
     base_crushed = float(base.get("crushed_pct") or 0.0)
     hdr_max = None
     max_motion = None
+    base_iso = None
+    base_dark_pct = None
     if stats_json:
         try:
             st = _json.loads(stats_json) if isinstance(stats_json, str) else stats_json
             if isinstance(st, dict):
                 if st.get("hdr_max") is not None:
                     hdr_max = round(float(st["hdr_max"]), 3)
+                if st.get("base_iso") is not None:
+                    base_iso = int(round(float(st["base_iso"])))
+                if st.get("base_dark_pct") is not None:
+                    base_dark_pct = round(float(st["base_dark_pct"]), 1)
                 mp = st.get("motion_pct")
                 if isinstance(mp, dict) and mp:
                     vals = [float(v) for v in mp.values() if v is not None]
@@ -549,11 +555,13 @@ def _hdr_value_of(source_frames: list[dict], stats_json: str | None) -> dict:
 
     highlights_helped = base_blown >= 1.0 or (hdr_max is not None and hdr_max > 0.95)
     shadows_helped = base_crushed >= 5.0
+    iso_shadow_helped = (base_iso is not None and base_iso >= 800
+                         and ((base_dark_pct is not None and base_dark_pct >= 15.0) or base_crushed >= 1.5))
     high_motion = max_motion is not None and max_motion >= 15.0
 
-    if high_motion and not highlights_helped:
+    if high_motion and not highlights_helped and not iso_shadow_helped:
         verdict, summary = "caution", f"{round(max_motion)}% motion"
-    elif highlights_helped and shadows_helped:
+    elif highlights_helped and (shadows_helped or iso_shadow_helped):
         verdict = "worth"
         summary = f"+{base_blown:.1f}% hi · {round(base_crushed)}% sh" if base_blown >= 1.0 else f"Hi + {round(base_crushed)}% sh"
     elif highlights_helped:
@@ -561,6 +569,8 @@ def _hdr_value_of(source_frames: list[dict], stats_json: str | None) -> dict:
         summary = f"+{base_blown:.1f}% highlights" if base_blown >= 1.0 else "Highlights recovered"
     elif shadows_helped:
         verdict, summary = "worth", f"{round(base_crushed)}% shadows lifted"
+    elif iso_shadow_helped:
+        verdict, summary = "worth", f"cleaner shadows (ISO {base_iso})"
     elif high_motion:
         verdict, summary = "caution", f"{round(max_motion)}% motion"
     else:

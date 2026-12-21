@@ -47,10 +47,11 @@ class FrameInfo:
     model: str
     as_shot_neutral: list[float]
     rgb_xyz_matrix: np.ndarray | None
+    iso: float = 100.0
     img: np.ndarray | None = None
 
 
-def read_exif_meta(path: Path) -> tuple[float, str, str]:
+def read_exif_meta(path: Path) -> tuple[float, str, str, float]:
     out = subprocess.check_output(
         ["exiftool", "-j", "-n", "-ExposureTime", "-FNumber", "-ISO", "-Make", "-Model", str(path)],
         text=True,
@@ -60,7 +61,7 @@ def read_exif_meta(path: Path) -> tuple[float, str, str]:
     f = float(d.get("FNumber", 1.0))
     iso = float(d.get("ISO", 100.0))
     ev_log2 = float(np.log2(max(t * iso / max(f * f, 1e-6), 1e-12)))
-    return ev_log2, str(d.get("Make", "UNKNOWN")).strip(), str(d.get("Model", "UNKNOWN")).strip()
+    return ev_log2, str(d.get("Make", "UNKNOWN")).strip(), str(d.get("Model", "UNKNOWN")).strip(), iso
 
 
 def decode_camera_linear(path: Path) -> tuple[np.ndarray, list[float], np.ndarray | None]:
@@ -591,12 +592,16 @@ def merge_bracket_to_dng(raw_paths: list[Path], out_path: Path, device: str = "c
     t_decode = time.perf_counter() - t0
 
     frames = []
-    for p, (ev_log2, make, model), (img, asn, xyz) in zip(raw_paths, metas, decoded):
+    for p, (ev_log2, make, model, iso), (img, asn, xyz) in zip(raw_paths, metas, decoded):
         frames.append(FrameInfo(path=p, ev_log2=ev_log2, make=make, model=model,
-                                as_shot_neutral=asn, rgb_xyz_matrix=xyz, img=img))
+                                as_shot_neutral=asn, rgb_xyz_matrix=xyz, iso=iso, img=img))
 
     hdr_cam, stats = merge_n_frames_gpu(frames, dev)
     ref = sorted(frames, key=lambda f: f.ev_log2)[len(frames) // 2]
+    stats["base_iso"] = int(round(ref.iso))
+    if ref.img is not None:
+        ref_luma = ref.img[::4, ::4].mean(axis=-1)
+        stats["base_dark_pct"] = round(float((ref_luma < 0.03).mean() * 100.0), 1)
 
     t_w = time.perf_counter()
     write_compressed_float16_dng(out_path, hdr_cam, ref)
