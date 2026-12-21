@@ -196,7 +196,7 @@ def solve_homography_gpu(
     return H_np, info
 
 
-def warp_strip_homography_gpu(mov_np: np.ndarray, H_np: np.ndarray, y0: int, y1: int, dev: torch.device) -> torch.Tensor:
+def warp_strip_homography_gpu(mov_np: np.ndarray, H_np: np.ndarray, y0: int, y1: int, dev: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
     """Warp rows [y0:y1] of mov_np using 8-DOF homography H_np, uploading only needed source rows."""
     H, W = mov_np.shape[:2]
     sh = y1 - y0
@@ -642,7 +642,8 @@ def merge_bracket_to_dng(raw_paths: list[Path], out_path: Path, device: str = "c
         frames.append(FrameInfo(path=p, ev_log2=ev_log2, make=make, model=model,
                                 as_shot_neutral=asn, rgb_xyz_matrix=xyz, iso=iso, img=img))
 
-    hdr_cam, stats = merge_n_frames_gpu(frames, dev)
+    evidence = []
+    hdr_cam, stats = merge_n_frames_gpu(frames, dev, evidence=evidence)
     ref = sorted(frames, key=lambda f: f.ev_log2)[len(frames) // 2]
     stats["base_iso"] = int(round(ref.iso))
     if ref.img is not None:
@@ -653,6 +654,10 @@ def merge_bracket_to_dng(raw_paths: list[Path], out_path: Path, device: str = "c
     write_compressed_float16_dng(out_path, hdr_cam, ref)
     t_write = time.perf_counter() - t_w
 
+    from review.hdr_render import save_pair
+    from review.hdr_evidence import summarize
+    key = save_pair(ref.img, hdr_cam, ref.as_shot_neutral, ref.rgb_xyz_matrix)
+    stats["inspection"] = summarize(evidence, key, stats["excluded"])
     stats["decode_s"] = round(t_decode, 2)
     stats["write_dng_s"] = round(t_write, 2)
     stats["total_s"] = round(time.perf_counter() - t_total, 2)

@@ -595,62 +595,34 @@ def _hdr_value_of(source_frames: list[dict], stats_json: str | None) -> dict:
     """Summarize whether an HDR merge is meaningfully helping vs. the 0 EV base RAW."""
     import json as _json
     base = next((f for f in source_frames if f.get("ev_offset") == 0.0), source_frames[0])
-    base_blown = float(base.get("blown_pct") or 0.0)
-    base_crushed = float(base.get("crushed_pct") or 0.0)
-    hdr_max = None
-    max_motion = None
-    base_iso = None
-    base_dark_pct = None
-    if stats_json:
-        try:
-            st = _json.loads(stats_json) if isinstance(stats_json, str) else stats_json
-            if isinstance(st, dict):
-                if st.get("hdr_max") is not None:
-                    hdr_max = round(float(st["hdr_max"]), 3)
-                if st.get("base_iso") is not None:
-                    base_iso = int(round(float(st["base_iso"])))
-                if st.get("base_dark_pct") is not None:
-                    base_dark_pct = round(float(st["base_dark_pct"]), 1)
-                mp = st.get("motion_pct")
-                if isinstance(mp, dict) and mp:
-                    vals = [float(v) for v in mp.values() if v is not None]
-                    if vals:
-                        max_motion = round(max(vals), 1)
-        except (ValueError, TypeError):
-            pass
-
-    highlights_helped = base_blown >= 1.0 or (hdr_max is not None and hdr_max > 0.95)
-    shadows_helped = base_crushed >= 5.0
-    iso_shadow_helped = (base_iso is not None and base_iso >= 800
-                         and ((base_dark_pct is not None and base_dark_pct >= 15.0) or base_crushed >= 1.5))
-    high_motion = max_motion is not None and max_motion >= 15.0
-
-    if high_motion and not highlights_helped and not iso_shadow_helped:
-        verdict, summary = "caution", f"{round(max_motion)}% motion"
-    elif highlights_helped and (shadows_helped or iso_shadow_helped):
-        verdict = "worth"
-        summary = f"+{base_blown:.1f}% hi · {round(base_crushed)}% sh" if base_blown >= 1.0 else f"Hi + {round(base_crushed)}% sh"
-    elif highlights_helped:
-        verdict = "worth"
-        summary = f"+{base_blown:.1f}% highlights" if base_blown >= 1.0 else "Highlights recovered"
-    elif shadows_helped:
-        verdict, summary = "worth", f"{round(base_crushed)}% shadows lifted"
-    elif iso_shadow_helped:
-        verdict, summary = "worth", f"cleaner shadows (ISO {base_iso})"
-    elif high_motion:
-        verdict, summary = "caution", f"{round(max_motion)}% motion"
-    else:
-        verdict, summary = "optional", "0 EV clean"
-
-    return {
-        "verdict": verdict,
-        "summary": summary,
-        "base_id": base["id"],
-        "base_blown_pct": round(base_blown, 2),
-        "base_crushed_pct": round(base_crushed, 2),
-        "hdr_max": hdr_max,
-        "max_motion_pct": max_motion,
-    }
+    try:
+        stats = _json.loads(stats_json) if isinstance(stats_json, str) else stats_json
+    except (TypeError, ValueError):
+        stats = None
+    stats = stats if isinstance(stats, dict) else {}
+    base = next((f for f in source_frames if f.get("file") == stats.get("ref_frame")), base)
+    info = stats.get("inspection")
+    result = dict(base_id=base["id"], base_blown_pct=base.get("blown_pct"),
+                  base_crushed_pct=base.get("crushed_pct"), hdr_max=stats.get("hdr_max"))
+    if not isinstance(info, dict) or not info.get("key"):
+        # A camera JPEG and a single peak cannot establish recovered detail.
+        return dict(result, verdict="optional", summary="Preview only · recovery unknown")
+    highlight = info["recovered_pct"] >= .1
+    shadow = info["shadow_pct"] >= 5 and info["shadow_stops"] >= 1
+    warning = (info["protected_pct"] >= 15 or info["excluded_count"] > 0
+               or info["remaining_pct"] >= .1)
+    worth = highlight or shadow
+    verdict = "worth" if worth else "caution" if warning else "optional"
+    summary = []
+    if highlight:
+        summary.append(f"{info['recovered_pct']:.1f}% recovered")
+    if shadow:
+        summary.append(f"~{info['shadow_stops']:.1f} stops in shadows")
+    if not worth:
+        summary.append("Little gain over base")
+    if warning:
+        summary.append("Check merge")
+    return dict(result, verdict=verdict, summary=" · ".join(summary), warning=warning, inspection=info)
 
 
 def attach_merges(day_stacks: list[dict], merges_by_key: dict[tuple[str, str], dict] | None = None) -> list[dict]:
@@ -718,7 +690,11 @@ def attach_merges(day_stacks: list[dict], merges_by_key: dict[tuple[str, str], d
             "source_count": len(source_frames),
         }
         if mkind == "hdr" and source_frames:
-            merged_info["hdr_value"] = _hdr_value_of(source_frames, rec.get("stats_json") if rec else None)
+            exact = rec and rec.get("status") == "ok" and rec.get("output_file") == merged_frame["file"]
+            value = _hdr_value_of(source_frames, rec.get("stats_json") if exact else None)
+            merged_info["hdr_value"] = value
+            if value.get("inspection"):
+                merged_frame["hdr_key"] = value["inspection"]["key"]
         s["merged"] = merged_info
 
     if not consumed:

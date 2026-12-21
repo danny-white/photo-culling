@@ -41,16 +41,24 @@ def transform(base, neutral, matrix):
     return (color * np.clip(0.18 / max(grey, 0.001), 0.5, 5)).astype(np.float32)
 
 
+def _tone_curve():
+    x = np.arange(262144, dtype=np.float32) / 16384
+    x /= 1 + x
+    srgb = np.where(x < .0031308, x * 12.92, 1.055 * x ** (1 / 2.4) - .055)
+    return np.rint(255 * srgb).astype(np.uint8)
+
+
+_TONE = _tone_curve()
+
+
 def render(linear, color, ev):
     """Shared shoulder and sRGB transfer. Limit working memory to a strip."""
     out = np.empty(linear.shape, np.uint8)
-    m = (color * (2.0 ** ev)).T
+    m = (color * (16384 * 2.0 ** ev)).T
     for start in range(0, len(linear), 256):
         sl = slice(start, start + 256)
-        rgb = np.maximum(linear[sl] @ m, 0)
-        rgb /= 1 + rgb
-        srgb = np.where(rgb < 0.0031308, 12.92 * rgb, 1.055 * rgb ** (1 / 2.4) - 0.055)
-        out[sl] = np.rint(255 * srgb).clip(0, 255).astype(np.uint8)
+        rgb = linear[sl] @ m
+        out[sl] = _TONE[rgb.clip(0, len(_TONE)-1).astype(np.int32)]
     return Image.fromarray(out)
 
 

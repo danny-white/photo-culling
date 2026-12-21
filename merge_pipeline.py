@@ -16,7 +16,7 @@ from pathlib import Path
 from review import previews, stacks
 
 ROOT = Path(__file__).resolve().parent
-VERSIONS = {"hdr": "hdr-v1", "pano": "pano-v3"}
+VERSIONS = {"hdr": "hdr-v2", "pano": "pano-v3"}
 MERGED = re.compile(r"(.+)-(hdr|pano)(?:-\d+)?$", re.IGNORECASE)
 log = logging.getLogger(__name__)
 
@@ -269,7 +269,16 @@ def run_merge_for_folder(conn, folder, inbox_dir, *, measure=None, dry_run=False
             continue
         summary["ok"] += 1
         try:
-            preview_fn(staged)
+            key = json.loads(stats_json).get("inspection", {}).get("key")
+            if candidate["kind"] == "hdr" and key and preview_fn is _preview:
+                from PIL import Image
+                from review.hdr_render import asset_dir
+                with Image.open(asset_dir(key) / "hdr-view.jpg") as im:
+                    for edge in sorted(previews.SIZES.values(), reverse=True):
+                        im.thumbnail((edge, edge), Image.Resampling.LANCZOS)
+                        previews.write_atomic(im, previews.preview_path(previews.CACHE, str(staged), edge), quality=93)
+            else:
+                preview_fn(staged)
         except Exception as exc:
             log.warning("Preview failed for %s (%s)", staged, exc)
     return summary

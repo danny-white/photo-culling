@@ -2897,6 +2897,11 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
         - `mode=clipped`: Lightroom-style hard out-of-range warning on the 0 EV base shot
           (red = blown highlights maxc>=253, blue = crushed shadows luma<=6 & minc<=2)."""
         mode = "clipped" if request.args.get("mode") == "clipped" else "map"
+        if "hdr" in request.args:
+            directory, role = inspection(rowid)
+            if role != "hdr":
+                abort(404)
+            return send_from_directory(directory, mode + ".png", max_age=86400)
         out_path = cache_dir / (f"hdrclip-{rowid}.png" if mode == "clipped" else f"hdrmap-{rowid}.png")
         if not out_path.exists():
             # Find the 0 EV base RAW for this merged HDR rowid (or treat rowid itself as the base RAW)
