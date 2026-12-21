@@ -2872,9 +2872,12 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
 
     @bp.route("/api/hdr-map/<int:rowid>")
     def api_hdr_map(rowid):
-        """Transparent RGBA overlay PNG showing where -EV (highlights, amber) and +EV (shadows, cyan)
-        contributed relative to the 0 EV base RAW. Computed from the 0 EV cached preview and cached."""
-        out_path = cache_dir / f"hdrmap-{rowid}.png"
+        """Transparent RGBA overlay PNG for a merged HDR:
+        - default (`mode=map`): soft amber (-EV highlights) and cyan (+EV shadows) contribution map.
+        - `mode=clipped`: Lightroom-style hard out-of-range warning on the 0 EV base shot
+          (red = blown highlights maxc>=253, blue = crushed shadows luma<=6 & minc<=2)."""
+        mode = "clipped" if request.args.get("mode") == "clipped" else "map"
+        out_path = cache_dir / (f"hdrclip-{rowid}.png" if mode == "clipped" else f"hdrmap-{rowid}.png")
         if not out_path.exists():
             # Find the 0 EV base RAW for this merged HDR rowid (or treat rowid itself as the base RAW)
             base_path = None
@@ -2918,23 +2921,37 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
                 rgb = np.asarray(im.convert("RGB"), dtype=np.float32)
             luma = 0.2126 * rgb[..., 0] + 0.7152 * rgb[..., 1] + 0.0722 * rgb[..., 2]
             maxc = rgb.max(axis=-1)
-            # Highlight recovery (-EV): clipped or near-clipped pixels in 0 EV
-            hi = np.clip((np.maximum(maxc - 228.0, luma - 216.0)) / 27.0, 0.0, 1.0)
-            # Shadow lift (+EV): deep crushed shadows in 0 EV
-            sh = np.clip((34.0 - luma) / 28.0, 0.0, 1.0)
             h, w = luma.shape
             rgba = np.zeros((h, w, 4), dtype=np.uint8)
-            # Amber/orange for -EV highlights, cyan/blue for +EV shadows
-            hi_mask = hi > 0.08
-            sh_mask = (sh > 0.08) & (~hi_mask)
-            rgba[hi_mask, 0] = 255
-            rgba[hi_mask, 1] = 107
-            rgba[hi_mask, 2] = 43
-            rgba[hi_mask, 3] = (hi[hi_mask] * 165.0).astype(np.uint8)
-            rgba[sh_mask, 0] = 56
-            rgba[sh_mask, 1] = 189
-            rgba[sh_mask, 2] = 248
-            rgba[sh_mask, 3] = (sh[sh_mask] * 150.0).astype(np.uint8)
+            if mode == "clipped":
+                minc = rgb.min(axis=-1)
+                blown = maxc >= 253.0
+                crushed = (~blown) & (luma <= 6.0) & (minc <= 2.0)
+                # Lightroom-style bright red for blown highlights, vivid blue for crushed blacks
+                rgba[blown, 0] = 255
+                rgba[blown, 1] = 45
+                rgba[blown, 2] = 45
+                rgba[blown, 3] = 215
+                rgba[crushed, 0] = 37
+                rgba[crushed, 1] = 99
+                rgba[crushed, 2] = 235
+                rgba[crushed, 3] = 215
+            else:
+                # Highlight recovery (-EV): clipped or near-clipped pixels in 0 EV
+                hi = np.clip((np.maximum(maxc - 228.0, luma - 216.0)) / 27.0, 0.0, 1.0)
+                # Shadow lift (+EV): deep crushed shadows in 0 EV
+                sh = np.clip((34.0 - luma) / 28.0, 0.0, 1.0)
+                # Amber/orange for -EV highlights, cyan/blue for +EV shadows
+                hi_mask = hi > 0.08
+                sh_mask = (sh > 0.08) & (~hi_mask)
+                rgba[hi_mask, 0] = 255
+                rgba[hi_mask, 1] = 107
+                rgba[hi_mask, 2] = 43
+                rgba[hi_mask, 3] = (hi[hi_mask] * 165.0).astype(np.uint8)
+                rgba[sh_mask, 0] = 56
+                rgba[sh_mask, 1] = 189
+                rgba[sh_mask, 2] = 248
+                rgba[sh_mask, 3] = (sh[sh_mask] * 150.0).astype(np.uint8)
             tmp = out_path.with_name(f"{out_path.name}.{uuid.uuid4().hex}.tmp")
             Image.fromarray(rgba, mode="RGBA").save(tmp, format="PNG", optimize=True)
             tmp.replace(out_path)

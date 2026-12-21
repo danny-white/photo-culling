@@ -36,9 +36,14 @@ struct CullCardPage: View {
     @State private var image: UIImage?
     @State private var hasFullSize: Bool
     @State private var loadFailed = false
+    private enum HDROverlay: Equatable {
+        case none, map, clipped
+    }
+
     @State private var baseImage: UIImage?
     @State private var hdrMapImage: UIImage?
-    @State private var showHDRMap = false
+    @State private var hdrClipImage: UIImage?
+    @State private var hdrOverlay: HDROverlay = .none
     @GestureState private var isHoldingCompare = false
 
     @GestureState private var isTouching = false
@@ -95,7 +100,13 @@ struct CullCardPage: View {
         .task(id: viewURL) { await loadFullSize() }
         .task(id: thumbURL) { await loadThumb() }
         .task(id: compareBaseID) { await loadCompareBase() }
-        .task(id: showHDRMap) { if showHDRMap { await loadHDRMap() } }
+        .task(id: hdrOverlay) {
+            switch hdrOverlay {
+            case .map: await loadHDRMap()
+            case .clipped: await loadHDRClipped()
+            case .none: break
+            }
+        }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(card.fileLine)
         .accessibilityValue(statusValue)
@@ -134,18 +145,31 @@ struct CullCardPage: View {
                         .accessibilityHint("Review the merged photo and its source RAWs")
 
                         if merged.kind == "hdr" {
-                            Button { showHDRMap.toggle() } label: {
-                                Label("Map", systemImage: showHDRMap ? "eye.fill" : "eye")
+                            Button { hdrOverlay = hdrOverlay == .map ? .none : .map } label: {
+                                Label("Map", systemImage: hdrOverlay == .map ? "eye.fill" : "eye")
                                     .font(.caption.weight(.bold))
-                                    .foregroundStyle(showHDRMap ? .black : .white)
+                                    .foregroundStyle(hdrOverlay == .map ? .black : .white)
                                     .padding(.horizontal, 10)
                                     .padding(.vertical, 7)
-                                    .background(showHDRMap ? Color.cyan : Color.black.opacity(0.75), in: Capsule())
+                                    .background(hdrOverlay == .map ? Color.cyan : Color.black.opacity(0.75), in: Capsule())
                                     .frame(minHeight: 36)
                                     .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
-                            .accessibilityLabel(showHDRMap ? "Hide HDR contribution map" : "Show HDR contribution map")
+                            .accessibilityLabel(hdrOverlay == .map ? "Hide HDR contribution map" : "Show HDR contribution map")
+
+                            Button { hdrOverlay = hdrOverlay == .clipped ? .none : .clipped } label: {
+                                Label("Clipped", systemImage: hdrOverlay == .clipped ? "exclamationmark.triangle.fill" : "exclamationmark.triangle")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(hdrOverlay == .clipped ? .white : .white)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 7)
+                                    .background(hdrOverlay == .clipped ? Color.red : Color.black.opacity(0.75), in: Capsule())
+                                    .frame(minHeight: 36)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(hdrOverlay == .clipped ? "Hide 0 EV clipped overlay" : "Show where 0 EV clipped")
                         }
                     }
 
@@ -194,11 +218,14 @@ struct CullCardPage: View {
                         .scaledToFit()
                         .grayscale(greyed ? 1 : 0)
                         .brightness(greyed ? -0.28 : 0)
-                    if showHDRMap, !isHoldingCompare, let mapImg = hdrMapImage {
-                        Image(uiImage: mapImg)
-                            .resizable()
-                            .scaledToFit()
-                            .allowsHitTesting(false)
+                    if !isHoldingCompare {
+                        let overlayImg = hdrOverlay == .map ? hdrMapImage : (hdrOverlay == .clipped ? hdrClipImage : nil)
+                        if let overlayImg {
+                            Image(uiImage: overlayImg)
+                                .resizable()
+                                .scaledToFit()
+                                .allowsHitTesting(false)
+                        }
                     }
                 } else if loadFailed {
                     Text("Couldn’t load this photo. Tap to try again.")
@@ -254,10 +281,21 @@ struct CullCardPage: View {
                     .background(Color.yellow, in: Capsule())
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
                     .padding(8)
-            } else if showHDRMap {
+            } else if hdrOverlay == .map {
                 HStack(spacing: 8) {
                     Label("-EV hi", systemImage: "circle.fill").foregroundStyle(.orange)
                     Label("+EV sh", systemImage: "circle.fill").foregroundStyle(.cyan)
+                }
+                .font(.caption2.weight(.bold))
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .background(.black.opacity(0.8), in: Capsule())
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                .padding(8)
+            } else if hdrOverlay == .clipped {
+                HStack(spacing: 8) {
+                    Label("Blown", systemImage: "circle.fill").foregroundStyle(.red)
+                    Label("Crushed", systemImage: "circle.fill").foregroundStyle(.blue)
                 }
                 .font(.caption2.weight(.bold))
                 .padding(.horizontal, 9)
@@ -505,6 +543,18 @@ struct CullCardPage: View {
         }
         if let loaded = await ImagePipeline.load(url, maxPixel: ImagePixels.view, loader: services.loader) {
             hdrMapImage = loaded.image
+        }
+    }
+
+    private func loadHDRClipped() async {
+        guard let merged = card.stack.merged, merged.kind == "hdr", hdrClipImage == nil else { return }
+        let url = services.client.hdrMapURL(id: merged.id, clipped: true)
+        if let cached = DecodedImageCache.shared.image(for: url, maxPixel: ImagePixels.view) {
+            hdrClipImage = cached
+            return
+        }
+        if let loaded = await ImagePipeline.load(url, maxPixel: ImagePixels.view, loader: services.loader) {
+            hdrClipImage = loaded.image
         }
     }
 
