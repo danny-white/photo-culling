@@ -281,11 +281,24 @@ def compute_v1_region_mask_gpu(
             | ((rel_grad > 0.55) & (diff_grad > 0.045))
         )).float()
 
+        if is_brighter:
+            # A narrow moving edge may be only a couple of samples wide, or
+            # cross the donor's saturation boundary. The 5x5 opening below
+            # erases those edges. Keep coherent discrepancies on the usable
+            # side, including where the reference is in deep shadow.
+            visible = (b_max < .88) & (mov_4_max < .98) & (torch.maximum(by, my) > .004)
+            different = (visible & (diff_lum > .20)).float()
+            support = F.avg_pool2d(different, 3, stride=1, padding=1)
+            thin = different * (support >= 4/9)
+            raw_m = torch.maximum(raw_m, thin)
+
         if raw_m.sum() < 16:
             return np.zeros(raw_m.shape[2:], dtype=np.float32)
 
         # GPU morphological opening (kill specks) + closing (bridge object edges)
         opened = gpu_disk_dilate(gpu_disk_erode(raw_m, 2), 2)
+        if is_brighter:
+            opened = torch.maximum(opened, thin)
         if opened.sum() < 16:
             return np.zeros(raw_m.shape[2:], dtype=np.float32)
         closed = gpu_disk_erode(gpu_disk_dilate(opened, 14), 14)
@@ -297,6 +310,11 @@ def compute_v1_region_mask_gpu(
         # GPU dilation + smooth Gaussian feather
         dilated = gpu_disk_dilate(filled, 10)
         soft = blur2d(dilated, sigma=8.0)
+        if is_brighter:
+            # A +3 EV sample can still dominate after 80% suppression. Keep
+            # a base-only margin, then feather outside it in static texture.
+            core = gpu_disk_dilate(filled, 5)
+            soft = torch.maximum(core, 1 - (1 - soft).square())
         mask = torch.clamp(torch.maximum(filled, soft), 0.0, 1.0)
         return mask.squeeze().cpu().numpy()
 

@@ -30,6 +30,18 @@ class FusionTests(unittest.TestCase):
         _, ok = h.warp_strip_homography_gpu(scene, shift, 0, 128, torch.device("cpu"))
         self.assertFalse(ok[:,:,:,-1].any())
 
+    def test_thin_moving_shadow_edge_excludes_bright_donor(self):
+        # The shifted boundary is narrower than the old morphological opening.
+        # The rest of the wall should still benefit from the long exposure.
+        ref = torch.full((1, 3, 128, 160), .016)
+        ref[:, :, :, :80] = .006
+        moved = ref.clone()
+        moved[:, :, :, 80:83] = .006
+        mask = h.compute_v1_region_mask_gpu(ref, moved, moved[:, :1] * 8, True)
+        np.testing.assert_allclose(mask[20:-20, 79:84], 1, atol=1e-6)
+        self.assertLess(mask[:, :35].max(), .01)
+        self.assertLess(mask[:, -35:].max(), .01)
+
     def test_iso_does_not_buy_photons(self):
         scene = np.zeros((4,4,3))
         base = self.frame(0,scene)
@@ -59,7 +71,15 @@ class InspectionTests(unittest.TestCase):
         info = dict(key='a'*32, recovered_pct=2, shadow_pct=0, shadow_stops=0,
                     protected_pct=18, excluded_count=0, remaining_pct=0)
         value = _hdr_value_of(sources, dict(ref_frame='b', inspection=info))
-        self.assertEqual((value['base_id'], value['verdict'], value['warning']), (2, 'worth', True))
+        self.assertEqual((value['base_id'], value['verdict'], value['warning']), (2, 'caution', True))
+        self.assertIn('2.0% recovered', value['summary'])
+        info.update(protected_pct=2, recovered_pct=0, shadow_pct=48, shadow_stops=2.9, excluded_count=1)
+        risk = _hdr_value_of(sources, dict(inspection=info))
+        self.assertEqual(risk['verdict'], 'caution')
+        self.assertTrue(risk['summary'].startswith('Check alignment'))
+        self.assertIn('2.9 stops', risk['summary'])
+        info.update(excluded_count=0)
+        self.assertEqual(_hdr_value_of(sources, dict(inspection=info))['verdict'], 'worth')
         legacy = _hdr_value_of(sources, dict(hdr_max=9))
         self.assertNotIn('inspection', legacy)
         self.assertIn('unknown', legacy['summary'])

@@ -612,7 +612,9 @@ def _hdr_value_of(source_frames: list[dict], stats_json: str | None) -> dict:
     warning = (info["protected_pct"] >= 15 or info["excluded_count"] > 0
                or info["remaining_pct"] >= .1)
     worth = highlight or shadow
-    verdict = "worth" if worth else "caution" if warning else "optional"
+    # The collapsed badge communicates risk first. Exposure benefits still
+    # belong in the details even when the merge needs a closer look.
+    verdict = "caution" if warning else "worth" if worth else "optional"
     summary = []
     if highlight:
         summary.append(f"{info['recovered_pct']:.1f}% recovered")
@@ -621,7 +623,7 @@ def _hdr_value_of(source_frames: list[dict], stats_json: str | None) -> dict:
     if not worth:
         summary.append("Little gain over base")
     if warning:
-        summary.append("Check merge")
+        summary.insert(0, "Check alignment" if info["excluded_count"] else "Check merge")
     return dict(result, verdict=verdict, summary=" · ".join(summary), warning=warning, inspection=info)
 
 
