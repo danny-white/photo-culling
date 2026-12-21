@@ -1317,7 +1317,8 @@ background: #2055ae; color: white; font-weight: bold; text-decoration: none; }
 dt { font-weight: bold; } dd { margin: 0 0 .6rem; }
 li { margin: .6rem 0; }
 </style></head><body><h1>Culling Bay builds</h1>
-{% if latest %}<dl><dt>Version</dt><dd>{{ latest.version }}</dd>
+{% if latest %}<dl><dt>App</dt><dd>{{ latest.get('display_name', 'Culling Bay') }}</dd>
+<dt>Version</dt><dd>{{ latest.version }}</dd>
 <dt>Build</dt><dd>{{ latest.build }}</dd><dt>Git commit</dt><dd>{{ latest.git }}</dd>
 <dt>Built (server local time)</dt><dd>{{ built }}</dd>
 <dt>Size</dt><dd>{{ '%.1f'|format(latest.bytes / 1048576) }} MiB ({{ latest.bytes }} bytes)</dd></dl>
@@ -1359,7 +1360,8 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
         version = {"version": data["version"], "buildVersion": str(data["build"]),
                    "date": data["built_at"], "downloadURL": download, "size": data["bytes"]}
         return jsonify(name="Culling Bay", identifier="co.dannywhite.cullingbay.source", news=[],
-                       apps=[{"name": "Culling Bay", "bundleIdentifier": "co.dannywhite.cullingbay",
+                       apps=[{"name": data.get("display_name", "Culling Bay"),
+                              "bundleIdentifier": data.get("bundle_id", "co.dannywhite.cullingbay"),
                               "developerName": "Danny White",
                               "localizedDescription": "Browse and cull your photos with Culling Bay.",
                               "versions": [version], "version": data["version"],

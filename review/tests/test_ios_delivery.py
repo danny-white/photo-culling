@@ -2,6 +2,8 @@
 import hashlib
 import json
 import os
+import plistlib
+import zipfile
 import subprocess
 import sys
 import tempfile
@@ -123,6 +125,15 @@ class IosDelivery(unittest.TestCase):
             self.assertEqual(app[name], version[name])
         self.assertEqual(app["versionDate"], version["date"])
 
+    def test_separate_app_identity_on_page_and_in_source(self):
+        self.build()
+        self.metadata.update(display_name="Bay HDR", bundle_id="co.dannywhite.cullingbay.hdrtest")
+        (self.ios / "latest.json").write_text(json.dumps(self.metadata))
+        self.assertIn(b"<dd>Bay HDR</dd>", self.client.get("/m/ios/").data)
+        app, = self.client.get("/m/ios/source.json").json["apps"]
+        self.assertEqual(app["name"], "Bay HDR")
+        self.assertEqual(app["bundleIdentifier"], self.metadata["bundle_id"])
+
     def test_path_tricks_and_unknown_files_do_not_fall_through(self):
         self.build()
         for path in ("../server.py", "CullingBay-1.ipa/../x", "%2e%2e/server.py",
@@ -201,15 +212,20 @@ class IpaBuildScript(unittest.TestCase):
             (out / "CullingBay-not-a-build.ipa").write_bytes(b"keep me")
             stage = out / ".delivery.test"
             stage.mkdir()
-            payload = b"unsigned ipa payload"
             for number in (8, 8, 2):  # A rebuild, then an older branch must remain downloadable.
-                (stage / "CullingBay.ipa").write_bytes(payload)
+                info = dict(CFBundleVersion=str(number), CFBundleDisplayName="Bay HDR",
+                            CFBundleIdentifier="co.dannywhite.cullingbay.hdrtest")
+                with zipfile.ZipFile(stage / "CullingBay.ipa", "w") as package:
+                    package.writestr("Payload/CullingBay.app/Info.plist", plistlib.dumps(info))
+                payload = (stage / "CullingBay.ipa").read_bytes()
                 (stage / "version.txt").write_text("0.1\n")
                 subprocess.run([sys.executable, "-", str(out), str(stage), str(number), "abc123-dirty"],
                                input=publish, text=True, check=True, capture_output=True)
                 metadata = json.loads((out / "latest.json").read_text())
                 self.assertEqual(metadata["version"], "0.1")
                 self.assertEqual(metadata["build"], number)
+                self.assertEqual(metadata["display_name"], info["CFBundleDisplayName"])
+                self.assertEqual(metadata["bundle_id"], info["CFBundleIdentifier"])
                 self.assertEqual(metadata["file"], f"CullingBay-{number}.ipa")
                 self.assertEqual(metadata["git"], "abc123-dirty")
                 self.assertEqual(metadata["bytes"], len(payload))

@@ -119,6 +119,8 @@ run scp "${ssh_opts[@]}" "$host:photo-culling-ios/build/CullingBay.ipa" "$stage/
 run scp "${ssh_opts[@]}" "$host:photo-culling-ios/build/version.txt" "$stage/version.txt"
 run_stdin python3 - "$out" "$stage" "$build" "$revision" <<'PUBLISH'
 import fcntl
+import plistlib
+import zipfile
 import hashlib
 import json
 import os
@@ -133,12 +135,19 @@ version = (stage / "version.txt").read_text().strip()
 if not version:
     raise SystemExit("Built app has no marketing version; nothing published")
 ipa = stage / "CullingBay.ipa"
+# Test builds may install alongside Culling Bay under their own bundle ID.
+with zipfile.ZipFile(ipa) as package:
+    info = plistlib.loads(package.read("Payload/CullingBay.app/Info.plist"))
+if str(info["CFBundleVersion"]) != str(build):
+    raise SystemExit("IPA build number mismatch")
 digest = hashlib.sha256()
 with ipa.open("rb") as stream:
     for chunk in iter(lambda: stream.read(1024 * 1024), b""):
         digest.update(chunk)
 name = f"CullingBay-{build}.ipa"
 metadata = {"version": version, "build": build, "git": sys.argv[4],
+            "bundle_id": info["CFBundleIdentifier"],
+            "display_name": info.get("CFBundleDisplayName") or info["CFBundleName"],
             "built_at": datetime.now().astimezone().isoformat(timespec="seconds"),
             "bytes": ipa.stat().st_size, "sha256": digest.hexdigest(), "file": name}
 (stage / "latest.json").write_text(json.dumps(metadata, indent=2) + "\n")
