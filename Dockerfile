@@ -22,6 +22,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libglib2.0-0 \
         libgomp1 \
         findutils \
+        hugin-tools \
+        enblend \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 1000 app \
     && useradd --uid 1000 --gid 1000 --create-home --shell /usr/sbin/nologin app \
@@ -30,7 +32,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY --from=deps /opt/venv /opt/venv
 WORKDIR /app
-COPY photo_cull.py gpu_queue.py hdr_merge.py pano_merge.py merge_pipeline.py ./
+COPY photo_cull.py gpu_queue.py hdr_merge.py pano_merge.py pano_hugin.py merge_pipeline.py ./
 COPY eval/evalcommon.py ./eval/evalcommon.py
 COPY review/ ./review/
 COPY ops/ ./ops/

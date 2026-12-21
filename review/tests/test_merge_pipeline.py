@@ -12,6 +12,10 @@ from unittest.mock import Mock, patch
 import merge_pipeline as pipeline
 
 
+def previews_path(cache, path, edge):
+    return pipeline.previews.preview_path(cache, str(path), edge)
+
+
 def frames(folder, kind, count):
     rows = []
     bracket = kind == "hdr"
@@ -102,6 +106,8 @@ class PipelineTests(unittest.TestCase):
         self.folder = root / "Pictures/2026/2026-10-01"
         self.folder.mkdir(parents=True)
         self.inbox = root / "inbox"
+        self.cache = root / "cache"
+        self.cache.mkdir()
         self.db = root / "test.db"
         self.conn = sqlite3.connect(self.db)
         self.addCleanup(self.conn.close)
@@ -126,7 +132,7 @@ class PipelineTests(unittest.TestCase):
 
     def run_folder(self, **kwargs):
         options = dict(measure=sweep, hdr_fn=write_dng, pano_fn=write_dng,
-                       use_gpu_lease=False, preview_fn=self.preview)
+                       use_gpu_lease=False, preview_fn=self.preview, cache_dir=self.cache)
         options.update(kwargs)
         return pipeline.run_merge_for_folder(self.conn, str(self.folder), self.inbox, **options)
 
@@ -156,7 +162,7 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(replace.call_count, 2)
         self.assertEqual(len(self.records()), 2)
         for record, fn, rows, version in zip(self.records(), [hdr, pano], [self.hdr, self.pano],
-                                             ["hdr-v2", "pano-v3"]):
+                                             ["hdr-v2", "pano-v4"]):
             staged = self.inbox / "merges/2026/2026-10-01" / record["output_file"]
             tmp = Path(str(staged) + ".tmp.dng")
             fn.assert_called_once_with([Path(r["path"]) for r in rows], tmp)
@@ -183,6 +189,47 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(self.run_folder(hdr_fn=hdr, pano_fn=pano)["candidates"], 0)
         self.assertEqual(len(self.records()), 2)
         self.assertEqual((hdr.call_count, pano.call_count, self.preview.call_count), (1, 1, 2))
+
+    def test_redo_restages_one_kind_in_place_and_drops_stale_previews(self):
+        self.assertEqual(self.run_folder()["ok"], 2)
+        before = {r["kind"]: dict(r) for r in self.records()}
+        pano_staged = Path(before["pano"]["staged_path"])
+        image_id = self.image(pano_staged)["rowid"]
+        stale = [previews_path(self.cache, pano_staged, e) for e in pipeline.previews.SIZES.values()]
+        for f in stale:
+            f.write_bytes(b"old preview")
+
+        def restitch(paths, output):
+            Path(output).write_bytes(b"new pano")
+            return {"ok": True, "pipeline": "hugin", "dng_path": str(output)}
+        hdr = Mock(side_effect=write_dng)
+        result = self.run_folder(hdr_fn=hdr, pano_fn=restitch, redo=("pano",))
+        self.assertEqual((result["candidates"], result["ok"]), (1, 1))
+        hdr.assert_not_called()
+        after = {r["kind"]: dict(r) for r in self.records()}
+        self.assertEqual(after["hdr"], before["hdr"])
+        self.assertEqual(after["pano"]["id"], before["pano"]["id"])
+        self.assertEqual(after["pano"]["version"], "pano-v4")
+        self.assertEqual(json.loads(after["pano"]["stats_json"])["pipeline"], "hugin")
+        self.assertEqual(pano_staged.read_bytes(), b"new pano")
+        self.assertEqual(self.image(pano_staged)["rowid"], image_id)
+        self.assertFalse(any(f.exists() for f in stale))
+        self.assertEqual(self.run_folder()["candidates"], 0)
+
+    def test_pano_falls_back_to_opencv_when_hugin_fails(self):
+        import types
+        out = self.inbox / "x.dng"
+        hugin = types.SimpleNamespace(stitch_panorama_dng=Mock(side_effect=RuntimeError("alignment diverged\nlog")))
+        legacy = types.SimpleNamespace(stitch_panorama_16bit_dng=Mock(return_value={"ok": True, "frames_used": 3}))
+        with patch.dict(sys.modules, pano_hugin=hugin, pano_merge=legacy):
+            stats = pipeline._pano(["a", "b", "c"], out)
+        legacy.stitch_panorama_16bit_dng.assert_called_once_with(["a", "b", "c"], out, half_size=True)
+        self.assertEqual(stats, {"ok": True, "frames_used": 3, "pipeline": "opencv-fallback",
+                                 "hugin_error": "alignment diverged"})
+        good = types.SimpleNamespace(stitch_panorama_dng=Mock(return_value={"ok": True, "pipeline": "hugin"}))
+        with patch.dict(sys.modules, pano_hugin=good, pano_merge=legacy):
+            self.assertEqual(pipeline._pano(["a", "b"], out)["pipeline"], "hugin")
+        self.assertEqual(legacy.stitch_panorama_16bit_dng.call_count, 1)
 
     def test_only_direct_children_and_existing_image_updated_in_place(self):
         nested = frames(self.folder / "subfolder", "hdr", 3)

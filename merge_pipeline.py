@@ -16,7 +16,7 @@ from pathlib import Path
 from review import previews, stacks
 
 ROOT = Path(__file__).resolve().parent
-VERSIONS = {"hdr": "hdr-v2", "pano": "pano-v3"}
+VERSIONS = {"hdr": "hdr-v2", "pano": "pano-v4"}
 MERGED = re.compile(r"(.+)-(hdr|pano)(?:-\d+)?$", re.IGNORECASE)
 log = logging.getLogger(__name__)
 
@@ -133,7 +133,7 @@ def _thumbnail_measure():
     return measure
 
 
-def _folder_candidates(conn, folder, measure):
+def _folder_candidates(conn, folder, measure, redo=()):
     prefix = folder.rstrip("/") + "/"
     cur = conn.cursor()
     cur.row_factory = sqlite3.Row
@@ -143,7 +143,7 @@ def _folder_candidates(conn, folder, measure):
     """, (prefix, prefix[:-1] + "0", prefix))]
     existing = {(kind, key) for kind, key in conn.execute(
         "SELECT kind, source_key FROM merges WHERE folder=? AND status='ok'", (folder,)
-    )}
+    ) if kind not in redo}
     return eligible_merge_candidates(rows, existing, measure=measure)
 
 
@@ -174,8 +174,18 @@ def _hdr(paths, output):
 
 
 def _pano(paths, output):
+    """Hugin first (DAN-474). If it fails, the OpenCV stitcher still stages a panorama, and the
+    stats say why."""
+    from pano_hugin import stitch_panorama_dng
+    try:
+        return stitch_panorama_dng(paths, output, half_size=True)
+    except Exception as exc:
+        reason = (str(exc) or type(exc).__name__).splitlines()[0][:300]
+        log.warning("Hugin panorama failed for %s, using the OpenCV stitcher (%s)", output, reason)
+        Path(output).unlink(missing_ok=True)
     from pano_merge import stitch_panorama_16bit_dng
-    return stitch_panorama_16bit_dng(paths, output, half_size=True)
+    stats = stitch_panorama_16bit_dng(paths, output, half_size=True) or {}
+    return dict(stats, pipeline="opencv-fallback", hugin_error=reason)
 
 
 def _preview(path):
@@ -242,11 +252,14 @@ def _record(conn, candidate, staged, *, stats_json=None, info=None, error=None):
 
 def run_merge_for_folder(conn, folder, inbox_dir, *, measure=None, dry_run=False,
                          hdr_fn=None, pano_fn=None, preview_fn=None, use_gpu_lease=True,
-                         limit=0) -> dict:
-    """Run independent merges. Successful rows suppress repeats, errors are retryable."""
+                         limit=0, redo=(), cache_dir=None) -> dict:
+    """Run independent merges. Successful rows suppress repeats, errors are retryable.
+    redo: kinds to merge again even where a successful row exists. The row and its image row are
+    updated in place, so ids, stacks and decisions carry over."""
     ensure_merges_schema(conn)
     folder = str(Path(folder))
-    candidates = _folder_candidates(conn, folder, measure or _thumbnail_measure())
+    cache_dir = Path(cache_dir) if cache_dir else previews.CACHE
+    candidates = _folder_candidates(conn, folder, measure or _thumbnail_measure(), redo)
     if limit:
         candidates = candidates[:limit]
     summary = {"folder": folder, "candidates": len(candidates), "ok": 0, "errors": 0,
@@ -268,6 +281,9 @@ def run_merge_for_folder(conn, folder, inbox_dir, *, measure=None, dry_run=False
             summary["errors"] += 1
             continue
         summary["ok"] += 1
+        # Previews are keyed by path, and a redo writes the same path: drop the old merge's.
+        for edge in previews.SIZES.values():
+            previews.preview_path(cache_dir, str(staged), edge).unlink(missing_ok=True)
         try:
             key = json.loads(stats_json).get("inspection", {}).get("key")
             if candidate["kind"] == "hdr" and key and preview_fn is _preview:
@@ -276,7 +292,7 @@ def run_merge_for_folder(conn, folder, inbox_dir, *, measure=None, dry_run=False
                 with Image.open(asset_dir(key) / "hdr-view.jpg") as im:
                     for edge in sorted(previews.SIZES.values(), reverse=True):
                         im.thumbnail((edge, edge), Image.Resampling.LANCZOS)
-                        previews.write_atomic(im, previews.preview_path(previews.CACHE, str(staged), edge), quality=93)
+                        previews.write_atomic(im, previews.preview_path(cache_dir, str(staged), edge), quality=93)
             else:
                 preview_fn(staged)
         except Exception as exc:
@@ -319,6 +335,8 @@ def main():
     parser.add_argument("--dry-run", action="store_true", help="List outputs without running merges or reconciliation")
     parser.add_argument("--limit", type=int, default=0, help="Maximum candidates across all folders (0 for all)")
     parser.add_argument("--no-gpu-lease", action="store_true")
+    parser.add_argument("--redo", action="append", choices=sorted(VERSIONS), default=[],
+                        help="Merge this kind again where it already succeeded (repeatable)")
     args = parser.parse_args()
     if args.limit < 0:
         parser.error("--limit must be nonnegative")
@@ -338,7 +356,8 @@ def main():
         for folder in folders:
             moved = 0 if args.dry_run else reconcile_moved_merges(conn, folder)
             result = run_merge_for_folder(conn, folder, args.inbox, dry_run=args.dry_run,
-                                          use_gpu_lease=not args.no_gpu_lease, limit=remaining)
+                                          use_gpu_lease=not args.no_gpu_lease, limit=remaining,
+                                          redo=tuple(args.redo))
             print(json.dumps(dict(result, reconciled=moved, dry_run=args.dry_run)), flush=True)
             errors += result["errors"]
             if args.limit:
