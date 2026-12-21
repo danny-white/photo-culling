@@ -114,3 +114,6 @@ html.wide .film-thumb.st-keep,html.wide .film-thumb.st-hero{background:color-mix
 html.wide .film-thumb.st-reject{background:color-mix(in srgb,var(--reject) 12%,var(--bg))}
 html.wide #view[data-screen="focus"],html.wide #view[data-screen="large"]{max-width:none}
 html.wide .toast{transition:none}
+html.wide #view .detail-rail:has(.hdr-details) .band{height:clamp(100px,calc(100vh - 625px),32vh)}
+html.wide #view .detail-rail:has(.hdr-details[open]) .band{height:clamp(100px,calc(100vh - 785px),24vh)}
+html.wide .hdr-jump{min-height:32px}

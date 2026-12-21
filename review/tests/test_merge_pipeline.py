@@ -156,7 +156,7 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(replace.call_count, 2)
         self.assertEqual(len(self.records()), 2)
         for record, fn, rows, version in zip(self.records(), [hdr, pano], [self.hdr, self.pano],
-                                             ["hdr-v1", "pano-v3"]):
+                                             ["hdr-v2", "pano-v3"]):
             staged = self.inbox / "merges/2026/2026-10-01" / record["output_file"]
             tmp = Path(str(staged) + ".tmp.dng")
             fn.assert_called_once_with([Path(r["path"]) for r in rows], tmp)

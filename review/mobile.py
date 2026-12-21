@@ -1422,6 +1422,8 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
             stack_paths = {}
             for d, rows in by_day.items():
                 st = day_stacks_of(rows)
+                if any(r["filename"].lower().endswith("-hdr.dng") for r in rows):
+                    st = stacks.attach_merges(st, day_merges(d))
                 stack_paths[d] = [[f["path"] for f in s["frames"]] for s in st]
                 towns = {}
                 for r in rows:

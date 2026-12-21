@@ -32,7 +32,8 @@ const S = {
 
 /* ---------------------------------------------------------------- server */
 const img = (id, size) => '/m/api/img/' + id + '?s=' + size;
-const viewImage = f => img(f.id, 'view') + (f.is_merged ? '&warm=0' : '');
+const hdrRevision = key => key ? '&hdr=' + encodeURIComponent(key) : '';
+const viewImage = f => img(f.id, 'view') + (f.is_merged ? '&warm=0' : '') + hdrRevision(f.hdr_key);
 const dayPath = day => day.split('/').map(encodeURIComponent).join('/');
 function newId() {
   const b = new Uint8Array(12);
@@ -830,6 +831,21 @@ function budgetBar() {
 }
 const overNote = () => { const b = budgetOf(), over = keptCount() - b; return b && over > 0 ? ' · ' + over + ' over this shoot’s ' + b : ''; };
 
+function hdrDetails(hv) {
+  const data = hv.inspection;
+  if (!data) return '<span class="bd">' + esc(hv.summary) + '</span>';
+  const percent = n => n > 0 && n < .1 ? '&lt;0.1%' : n.toFixed(1) + '%';
+  const link = (region, title, value) => '<button class="hdr-jump" data-act="hdr-inspect" data-region="' + region + '"' +
+    (data[region] ? '' : ' disabled') + '>' + title + '<b>' + value + (data[region] ? ' ›' : '') + '</b></button>';
+  return '<details class="hdr-details"><summary class="hdr-val-' + esc(hv.verdict) + '">' +
+    (hv.warning ? '<span class="warning">⚠</span> ' : '') + esc(hv.summary) + '</summary>' +
+    link('highlights', 'Highlights', percent(data.recovered_pct) + ' recovered') +
+    link('shadows', 'Shadows', data.shadow_pct >= .1 ? '~' + data.shadow_stops.toFixed(1) + ' stops' : 'Little gain') +
+    link('motion', 'Protected', percent(data.protected_pct)) +
+    (data.remaining_pct ? link('remaining', 'Unresolved', percent(data.remaining_pct)) : '') +
+    (data.excluded_count ? '<small>Skipped for alignment · ' + Number(data.excluded_count) + '</small>' : '') + '</details>';
+}
+
 function vCull() {
   const s = S.stacks[S.cursor], f = shown(s), st = status(s), n = S.stacks.length;
   const burst = isBurst(), sugg = s.kind === 'pano' || s.kind === 'bracket';
@@ -837,9 +853,10 @@ function vCull() {
   const hv = s.merged && s.merged.hdr_value;
   const compareId = s.merged && s.merged.kind === 'hdr' ? ((hv && hv.base_id) || (s.frames[1] && s.frames[1].id)) : null;
   const badges = (s.merged ? '<button class="merge-pill" data-act="picker">' + mergeTag(s) + ' RAWs ▸</button>' +
-      (hv ? '<span class="bd hdr-val hdr-val-' + esc(hv.verdict) + '">' + esc(hv.summary) + '</span>' : '') +
+      (hv ? hdrDetails(hv) : '') +
       (compareId ? '<button class="merge-pill compare-0ev" data-base-id="' + compareId + '">Hold 0 EV</button>' +
-        '<button class="merge-pill hdr-map-btn" data-act="toggle-hdr-map" data-hdr-id="' + s.merged.id + '" aria-pressed="false">Map</button>' : '')
+        '<button class="merge-pill hdr-map-btn" data-act="toggle-hdr-map" data-hdr-id="' + s.merged.id + '" aria-pressed="false">Map</button>' +
+        (hv?.inspection ? '<button class="merge-pill hdr-map-btn" data-act="toggle-hdr-map" data-mode="clipped" data-hdr-id="' + s.merged.id + '" aria-pressed="false">Clipped</button>' : '') : '')
     : s.kind === 'pano' ? '<span class="bd bd-dot">Looks like a panorama</span>'
     : s.kind === 'bracket' ? '<span class="bd bd-dot">Looks like a bracket</span>'
     : burst && f.id === s.lead ? '<span class="bd bd-dot">Sharpest</span>' : '') +
@@ -874,7 +891,7 @@ function vCull() {
     '<div class="hint">' + (burst ? 'P choose · A keep all' : 'P keep · 1–5 stars') + (s.merged ? ' · B sources' : '') + ' · X reject · ← → browse · Z focus</div>';
 }
 
-function sourceFooter(fr, sel) {
+function sourceFooter(fr, sel, baseId) {
   const merged = sel.has(fr[0].id), n = fr.length - 1, k = sel.size - Number(merged);
   const raws = k + (k === 1 ? ' RAW' : ' RAWs');
   const label = !sel.size ? 'Reject all ' + fr.length
@@ -882,6 +899,7 @@ function sourceFooter(fr, sel) {
     : k ? 'Keep merged + ' + raws : 'Keep merged (reject ' + n + ' RAWs)';
   return '<div class="pk-presets">' +
     '<button class="pb2" data-act="merged-only" aria-pressed="' + (merged && !k) + '">Merged only (default)</button>' +
+    (baseId ? '<button class="pb2" data-act="base-only" aria-pressed="' + (sel.size === 1 && sel.has(baseId)) + '">Base only</button>' : '') +
     '<button class="pb2" data-act="raws-only" aria-pressed="' + (!merged && k === n) + '">Keep all ' + n + ' RAWs (manual LR)</button></div>' +
     '<div class="foot"><button class="pb2 pri' + (sel.size ? '' : ' danger') + '" data-act="pk-keep">' + label + '</button></div>';
 }
@@ -913,7 +931,7 @@ function vStrip() {
     '<div class="pk-strip">' + strip + '</div>' +
     starRow(pk.rate[f.id] || 0, 'Rate this frame') +
     '<p class="pk-note">← → browse · 1–5 rate · ' + (s.merged ? 'Space toggle' : 'P keep · X leave out') + ' · Z focus · Enter save</p>' +
-    (s.merged ? sourceFooter(fr, pk.sel) :
+    (s.merged ? sourceFooter(fr, pk.sel, s.merged.hdr_value?.base_id) :
       '<div class="foot"><button class="pb2" data-act="pk-reject">Reject all ' + fr.length + '</button>' +
       '<button class="pb2 pri" data-act="pk-keep"' + (n ? '' : ' disabled') + '>' + (n ? 'Keep ' + n + ' · reject ' + (fr.length - n) : 'Tick a keeper') + '</button></div>');
 }
@@ -926,8 +944,8 @@ function imagePoint(el, cx, cy) {
   const sc = Math.min(r.width / nw, r.height / nh), dw = nw * sc, dh = nh * sc;
   return { u: clamp01((cx - r.left - (r.width - dw) / 2) / dw), v: clamp01((cy - r.top - (r.height - dh) / 2) / dh) };
 }
-function openFocus(id, u, v) {
-  S.focus = { id, u, v, ret: S.screen };
+function openFocus(id, u, v, ev = 0) {
+  S.focus = { id, u, v, ev, ret: S.screen };
   S.screen = 'focus';
   draw();
 }
@@ -936,10 +954,14 @@ function openFocus(id, u, v) {
 function vFocus() {
   const f = frameById(S.focus.id), fromCard = S.focus.ret === 'cull', m = frameMark(f);
   const atAF = f.af && Math.abs(f.af[0] - S.focus.u) < 1e-3 && Math.abs(f.af[1] - S.focus.v) < 1e-3;
-  return top(backBtn('close-focus', 'Back'), 'Focus · ' + stem(f.file), (atAF ? 'At the camera’s AF point' : '1:1 from the RAW') + ' · drag to look around') +
+  return top(backBtn('close-focus', 'Back'), 'Focus · ' + stem(f.file), (f.hdr_key ? 'Matched HDR and base · 1:1' : atAF ? 'At the camera’s AF point' : '1:1 from the RAW') + ' · drag to look around') +
     (m ? '<div class="fz-st ' + m.v + '">' + (m.v === 'reject' ? '✕ ' : '✓ ') + esc(m.text) + (m.stars ? ' ' + starText(m.stars) : '') + '</div>' : '') +
-    '<div class="fz" id="fz"><img alt="" draggable="false"><div class="fz-load">Decoding the RAW…</div></div>' +
-    '<div class="fz-cap">Wheel to zoom · drag to pan · Esc to go back</div>' +
+    '<div class="fz" id="fz"><img alt="" draggable="false"><div class="fz-load">Loading detail…</div></div>' +
+    (f.hdr_key ? '<div class="hdr-tools">' + [-2, 0, 2.5].map(ev =>
+      '<button class="merge-pill" data-act="hdr-shift" data-ev="' + ev + '" aria-pressed="' + (S.focus.ev === ev) + '">' +
+      (ev > 0 ? '+' : '') + ev + ' EV</button>').join('') +
+      '<button class="merge-pill compare-crop" disabled>Hold for base</button></div>' : '') +
+    '<div class="fz-cap">' + (document.documentElement.classList.contains('wide') ? 'Wheel to zoom · drag to pan · Esc to go back' : 'Drag to pan') + '</div>' +
     (fromCard ? '<div class="foot"><button class="pb2' + (m && m.v === 'reject' ? ' on-rej' : '') + '" data-act="reject">' +
       (S.stacks[S.cursor].frames.length > 1 ? 'Reject all ' + S.stacks[S.cursor].frames.length : 'Reject') + '</button>' +
       '<button class="pb2 pri' + (m && m.v !== 'reject' ? ' on-keep' : '') + '" data-act="keep">Keep</button></div>' : '');
@@ -964,8 +986,33 @@ function loadFocus() {
   };
   im.onerror = () => { load.textContent = 'Could not decode this frame.'; };
   const url = '/m/api/crop/' + id + '?x=' + u.toFixed(4) + '&y=' + v.toFixed(4) + '&w=' + w + '&h=' + h;
-  keepCrops([url]);
-  getCrop(url, true).then(src => { if (box.isConnected) im.src = src; }).catch(e => {
+  const key = frameById(id)?.hdr_key;
+  const main = key ? url + hdrRevision(key) + '&ev=' + S.focus.ev : url;
+  const compare = $('.compare-crop', view);
+  const base = key && main.replace('/crop/' + id + '?', '/crop/' + S.stacks[S.cursor].merged.hdr_value.base_id + '?');
+  keepCrops(base ? [main, base] : [main]);
+  getCrop(main, true).then(src => {
+    if (!box.isConnected) return;
+    im.src = src;
+    if (!base) return;
+    getCrop(base).then(async other => {
+      const preload = new Image();
+      preload.src = other;
+      await preload.decode();
+      if (!box.isConnected) return;
+      compare.disabled = false;
+      const swap = held => {
+        if (!im.complete) return;
+        im.onload = null;
+        im.src = held ? other : src;
+        compare.textContent = held ? 'Base' : 'Hold for base';
+      };
+      compare.onpointerdown = e => { compare.setPointerCapture(e.pointerId); swap(true); };
+      compare.onlostpointercapture = () => { im.src = src; compare.textContent = 'Hold for base'; };
+      compare.onkeydown = e => { if (e.key === ' ' && !e.repeat) swap(true); };
+      compare.onkeyup = compare.onblur = () => swap(false);
+    }).catch(() => { compare.textContent = 'Base unavailable'; });
+  }).catch(e => {
     if (!box.isConnected || e.message === 'cancelled' || e.name === 'AbortError') return;
     const f = frameById(id);
     if (!f?.is_merged) return im.onerror();
@@ -1124,6 +1171,7 @@ function bindLarge() {
 }
 
 function draw() {
+  setCompare0EV(false);
   const perfT = performance.now();
   rememberStrip();
   const list = view.dataset.screen === 'days' && $('#days-list', view);
@@ -1248,8 +1296,8 @@ function restoreStrip() {
 function bindPhotoClick(stage, f) {
   let start = null;
   stage.addEventListener('pointerdown', e => {
-    if (e.button !== 0 || e.target.closest('button') || !e.target.closest('.photo')) return;
-    start = { x: e.clientX, y: e.clientY, moved: false };
+    if (e.button !== 0 || e.target.closest('button, details') || !e.target.closest('.photo')) return;
+    start = { x: e.clientX, y: e.clientY, moved: false, time: performance.now() };
     stage.setPointerCapture(e.pointerId);
   });
   stage.addEventListener('pointermove', e => {
@@ -1258,7 +1306,7 @@ function bindPhotoClick(stage, f) {
   stage.addEventListener('pointercancel', () => { start = null; });
   stage.addEventListener('pointerup', e => {
     const down = start; start = null;
-    if (!down || down.moved || Math.hypot(e.clientX - down.x, e.clientY - down.y) > 6) return;
+    if (!down || down.moved || (f.hdr_key && performance.now() - down.time > 220) || Math.hypot(e.clientX - down.x, e.clientY - down.y) > 6) return;
     const p = imagePoint($('.photo img', stage), e.clientX, e.clientY);
     openFocus(f.id, p.u, p.v);
   });
@@ -1786,6 +1834,12 @@ document.addEventListener('click', e => {
     case 'close-picker': S.picker = null; S.screen = 'cull'; return draw();
     case 'view': return stripView(+b.dataset.i);
     case 'tick': return toggleFrame(s);
+    case 'base-only': {
+      const i = s.frames.findIndex(f => f.id === s.merged.hdr_value?.base_id);
+      if (i < 1) return;
+      S.picker.sel = new Set([s.frames[i].id]);
+      return stripView(i);
+    }
     case 'merged-only': case 'raws-only': {
       const frames = a === 'merged-only' ? s.frames.slice(0, 1) : s.frames.slice(1);
       S.picker.sel = new Set(frames.map(f => f.id));
@@ -1818,28 +1872,41 @@ document.addEventListener('click', e => {
     case 'retry-paused': return retryPaused();
     case 'lost-ok': localStorage.removeItem(LOST); return showNet();
     case 'send-all': return openSendAll();
+    case 'hdr-inspect': {
+      const region = b.dataset.region;
+      const target = s.merged.hdr_value.inspection[region];
+      if (target) openFocus(s.lead, ...target, region === 'shadows' ? 2.5 : region === 'motion' ? 0 : -2);
+      return;
+    }
+    case 'hdr-shift':
+      S.focus.ev = Number(b.dataset.ev);
+      return draw();
     case 'toggle-hdr-map': {
       const box = $('#stage .photo');
       if (!box) return;
-      const existing = $('.hdr-map-ov', box);
-      if (existing) {
-        existing.remove();
-        const lg = $('.hdr-map-legend', box); if (lg) lg.remove();
-        b.classList.remove('active');
-        b.setAttribute('aria-pressed', 'false');
-      } else {
-        const ov = document.createElement('img');
-        ov.className = 'hdr-map-ov';
-        ov.alt = '';
-        ov.src = '/m/api/hdr-map/' + b.dataset.hdrId;
-        box.append(ov);
-        const lg = document.createElement('span');
-        lg.className = 'hdr-map-legend';
-        lg.innerHTML = '<i class="hi">● -EV hi</i> <i class="sh">● +EV sh</i>';
-        box.append(lg);
-        b.classList.add('active');
-        b.setAttribute('aria-pressed', 'true');
-      }
+      const active = b.classList.contains('active');
+      box.querySelectorAll('.hdr-map-ov,.hdr-map-legend').forEach(el => el.remove());
+      view.querySelectorAll('.hdr-map-btn').forEach(el => {
+        el.classList.remove('active');
+        el.setAttribute('aria-pressed', 'false');
+      });
+      if (active) return;
+      const key = s.merged.hdr_value?.inspection?.key, clipped = b.dataset.mode === 'clipped';
+      const ov = new Image(), legend = document.createElement('span');
+      ov.className = 'hdr-map-ov';
+      ov.alt = '';
+      legend.className = 'hdr-map-legend';
+      legend.textContent = 'Loading…';
+      ov.onload = () => {
+        legend.innerHTML = !key ? 'Preview estimate' : clipped
+          ? '<i style="color:#ff7676">Base white</i><i style="color:#96b5ff">Deep shadows</i><i style="color:#ff89b6">Unresolved</i>'
+          : '<i class="hi">Darker</i><i class="sh">Brighter</i><i style="color:#dca7ff">Protected</i>';
+      };
+      ov.onerror = () => { legend.textContent = 'Overlay unavailable'; };
+      ov.src = '/m/api/hdr-map/' + b.dataset.hdrId + '?mode=' + (clipped ? 'clipped' : 'map') + hdrRevision(key);
+      box.append(ov, legend);
+      b.classList.add('active');
+      b.setAttribute('aria-pressed', 'true');
       return;
     }
     case 'sa-tick': { const A = S.sendAll, d = b.dataset.day; if (A.sel.has(d)) A.sel.delete(d); else A.sel.add(d); return drawSendAll(); }
@@ -1858,35 +1925,47 @@ document.addEventListener('input', e => {
   runSearch();
 });
 document.addEventListener('keydown', onKey);
-let _compareOrigSrc = null;
+let releaseBase, compareTimer;
 function setCompare0EV(active, btn) {
-  const img = $('#stage .photo > img');
-  const b = btn || $('.compare-0ev');
-  if (!img || !b) return;
-  const baseId = b.dataset.baseId;
-  if (!baseId) return;
-  if (active) {
-    if (!_compareOrigSrc) _compareOrigSrc = img.src;
-    img.src = imgUrl(baseId, 'view');
-    b.classList.add('active');
-    b.textContent = '0 EV (original)';
-  } else if (_compareOrigSrc) {
-    img.src = _compareOrigSrc;
-    _compareOrigSrc = null;
-    b.classList.remove('active');
-    b.textContent = 'Hold 0 EV';
-  }
+  clearTimeout(compareTimer);
+  if (releaseBase) releaseBase();
+  if (!active) return;
+  const picture = $('#stage .photo > img'), button = btn || $('.compare-0ev');
+  if (!picture || !button) return;
+  const original = picture.src;
+  const base = new Image();
+  const box = picture.parentElement;
+  const release = () => {
+    picture.src = original;
+    box.classList.remove('comparing');
+    button.classList.remove('active');
+    button.textContent = 'Hold 0 EV';
+    releaseBase = null;
+  };
+  releaseBase = release;
+  button.textContent = 'Loading…';
+  base.onload = () => {
+    if (!picture.isConnected || releaseBase !== release) return;
+    picture.src = base.src;
+    box.classList.add('comparing');
+    button.classList.add('active');
+    button.textContent = 'Base · 0 EV';
+  };
+  base.onerror = () => { if (releaseBase === release) button.textContent = 'Base unavailable'; };
+  base.src = img(button.dataset.baseId, 'view') + hdrRevision(S.stacks[S.cursor].merged.hdr_value?.inspection?.key);
 }
 document.addEventListener('pointerdown', e => {
   const b = e.target.closest('.compare-0ev');
   if (b) { e.preventDefault(); setCompare0EV(true, b); return; }
-  if (S.screen === 'cull' && !S.sheet && e.target.closest('#stage .photo') && $('.compare-0ev')) {
-    setCompare0EV(true);
+  if (S.screen === 'cull' && !S.sheet && e.target.closest('#stage .photo') &&
+      !e.target.closest('button,details') && $('.compare-0ev')) {
+    compareTimer = setTimeout(() => setCompare0EV(true), 220);
   }
 });
 for (const ev of ['pointerup', 'pointercancel', 'pointerleave']) {
   document.addEventListener(ev, () => setCompare0EV(false));
 }
+window.addEventListener('blur', () => setCompare0EV(false));
 document.addEventListener('keydown', e => {
   if (S.screen === 'cull' && !S.sheet && !e.repeat && (e.key === 'c' || e.key === 'C') && !/INPUT|TEXTAREA/.test(document.activeElement?.tagName || '')) {
     setCompare0EV(true);

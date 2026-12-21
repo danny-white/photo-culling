@@ -62,6 +62,11 @@ class MobileApi(unittest.TestCase):
         cls.inbox = tmp / "inbox"
         cls.anno_path = tmp / "annotations.db"
         cls.db_ro = staticmethod(db_ro)
+        # This shoot has 32 source frames. Some snapshots also contain its Lightroom DNG.
+        with closing(db_ro()) as con:
+            cls.has_lr_hdr = bool(con.execute(
+                "SELECT 1 FROM images WHERE filename='DSC05040-HDR.dng' AND path LIKE ? AND status='ok'",
+                (f"%/{DAY}/%",)).fetchone())
         cls.anno = staticmethod(anno)
         cls.client = app.test_client()
         cls.state_dir = tmp / "state"
@@ -82,7 +87,8 @@ class MobileApi(unittest.TestCase):
         dated = [d["date"] for d in days if d["date"]]
         self.assertEqual(dated, sorted(dated, reverse=True))
         d = next(d for d in days if d["day"] == DAY)
-        self.assertEqual(d["frames"], 32)
+        self.assertEqual(d["frames"], 32 + self.has_lr_hdr)
+        self.assertEqual(d["stacks"], 16)
         self.assertEqual(d["decided"], 0)
         self.assertEqual(len(d["thumbs"]), 3)
         self.assertIn("place", d)          # filled once photo_cull.py geotag has run
@@ -92,12 +98,17 @@ class MobileApi(unittest.TestCase):
     def test_day_stacks(self):
         body = self.client.get(f"/m/api/day/{DAY}").get_json()
         st = body["stacks"]
-        self.assertEqual(sum(len(s["frames"]) for s in st), 32)
+        self.assertEqual(sum(len(s["frames"]) for s in st), 32 + self.has_lr_hdr)
         by_file = {f["file"]: s for s in st for f in s["frames"]}
         bracket = by_file["DSC05040.ARW"]
         self.assertEqual(bracket["kind"], "bracket")
         lead = next(f for f in bracket["frames"] if f["id"] == bracket["lead"])
-        self.assertEqual(lead["file"], "DSC05040.ARW")          # the normal exposure, not the brightest
+        if self.has_lr_hdr:
+            self.assertEqual(lead["file"], "DSC05040-HDR.dng")
+            value = bracket["merged"]["hdr_value"]
+            self.assertNotIn("inspection", value)
+            lead = next(f for f in bracket["frames"] if f["id"] == value["base_id"])
+        self.assertEqual(lead["file"], "DSC05040.ARW")
         # DSC05036 was its own press: the camera's sequence numbers split it from the burst after it,
         # which the 2-second gap rule had joined
         self.assertEqual(by_file["DSC05036.ARW"]["kind"], "single")
@@ -107,9 +118,9 @@ class MobileApi(unittest.TestCase):
         lead = next(f for f in burst["frames"] if f["id"] == burst["lead"])
         self.assertEqual(lead["file"], "DSC05039.ARW")          # sharpness 445, the burst's highest
         five = by_file["DSC05051.ARW"]                          # numbered 1, 2, 3, 2, 5 by the camera
-        self.assertEqual((five["kind"], len(five["frames"])), ("bracket", 5))
+        self.assertEqual((five["kind"], sum(not f.get("is_merged") for f in five["frames"])), ("bracket", 5))
         self.assertEqual(len(st), 16)
-        self.assertTrue(all(f["af"] and 0 <= f["af"][0] <= 1 for s in st for f in s["frames"]))
+        self.assertTrue(all(f["af"] and 0 <= f["af"][0] <= 1 for s in st for f in s["frames"] if not f.get("is_merged")))
         self.assertIsNone(body["progress"])
         self.assertEqual(body["budget"], {"stacks": 5, "per_hour": 10, "hours": 0.19,   # an 11-minute shoot
                                           "basis": "the minimum of 5, for 11 min of shooting"})
@@ -281,7 +292,7 @@ class MobileApi(unittest.TestCase):
         self.assertTrue(all(p["raw"] and p["date"] == "2026-10-01" for p in photos))
         self.assertNotIn("path", photos[0])
         every = self.client.get(f"/m/api/gallery/day/{DAY}?bursts=0").get_json()["photos"]
-        self.assertEqual(len(every), 32)
+        self.assertEqual(len(every), 32 + self.has_lr_hdr)
         self.assertEqual(self.client.get("/m/api/gallery/day/1999/nope").status_code, 404)
 
     def test_gallery_search_by_file_name(self):

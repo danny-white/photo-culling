@@ -564,3 +564,27 @@ to it for over 2 hours. The watcher writes a `poll: ...` line at least once an h
 changed. The log file's own modification time counts as activity too, because one long run can go hours
 without a timestamped line while it writes the log all the time. `last_poll` is the time of the newest
 timestamped line in the log (ISO, or `null` when there is no log). `poll:` lines are never read as failures.
+
+## HDR inspection
+
+An HDR stack with a matched pair has `merged.hdr_value.inspection`. Use its
+`key` (also `hdr_key` on the merged frame) on **both** sides of a comparison.
+The IDs are the merged frame and `merged.hdr_value.base_id`. A revision is
+valid only for the indexed pair. Missing or stale pairs should show an
+unavailable state. Older merges have no inspection data.
+
+* `GET /m/api/img/<id>?hdr=<key>&ev=0` returns a fit preview.
+* `GET /m/api/crop/<id>?hdr=<key>&ev=0&x=0.5&y=0.5&w=900&h=900` returns a source-resolution crop. Request the same coordinates and shift for both images. Available shifts are −2, 0 and +2.5 EV.
+* `GET /m/api/hdr-map/<merged-id>?hdr=<key>&mode=map` returns a transparent PNG. Orange shows the darker exposures’ contribution, cyan the brighter exposures’ contribution in shadows and purple the contribution suppressed by motion protection. With `mode=clipped`, red marks base saturation, blue marks deep shadows and pink marks saturation with no usable replacement.
+
+The four optional normalized targets are `highlights`, `shadows`, `motion` and
+`remaining`. Each is an [x, y] pair or null. Percentages cover the whole image.
+Recovered area counts saturated base pixels with donor support. Shadow stops
+estimate the benefit from collected light under a shot-noise model. Neither
+measure verifies that detail is sharp. The separate `warning` can accompany
+a useful merge.
+
+The merge worker and review server must share `CULL_HDR_ASSETS` (default
+`trial_out/hdr-assets`). Each revision contains six full-resolution JPEGs,
+fit previews and two overlays. Keep referenced revisions alongside the index.
+Budget disk space and plan retention before reprocessing a library.

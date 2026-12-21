@@ -40,3 +40,45 @@ class FusionTests(unittest.TestCase):
         H = np.eye(3)
         H[0,2] = .5
         self.assertEqual(h.alignment_check(H, None, None, None, None, 1), "insufficient overlap")
+
+
+class InspectionTests(unittest.TestCase):
+    def test_same_transform_preserves_midtones_across_shifts(self):
+        from review.hdr_render import render, transform, SHIFTS
+        base = np.full((32, 48, 3), .08, np.float32)
+        hdr = base.copy()
+        hdr[-1] = 12
+        color = transform(base, [1, 1, 1], None)
+        for ev in SHIFTS:
+            np.testing.assert_array_equal(np.asarray(render(hdr, color, ev))[:-1],
+                                          np.asarray(render(base, color, ev))[:-1])
+
+    def test_warning_is_independent_and_unknown_does_not_claim_gain(self):
+        from review.stacks import _hdr_value_of
+        sources = [dict(file='a', id=1), dict(file='b', id=2)]
+        info = dict(key='a'*32, recovered_pct=2, shadow_pct=0, shadow_stops=0,
+                    protected_pct=18, excluded_count=0, remaining_pct=0)
+        value = _hdr_value_of(sources, dict(ref_frame='b', inspection=info))
+        self.assertEqual((value['base_id'], value['verdict'], value['warning']), (2, 'worth', True))
+        legacy = _hdr_value_of(sources, dict(hdr_max=9))
+        self.assertNotIn('inspection', legacy)
+        self.assertIn('unknown', legacy['summary'])
+
+    def test_revision_is_bound_to_exact_pair(self):
+        import sqlite3
+        from review.hdr_render import lookup
+        db = sqlite3.connect(':memory:')
+        self.addCleanup(db.close)
+        db.executescript("""
+            CREATE TABLE images(filename,path);
+            INSERT INTO images VALUES ('a','/a'),('b','/b'),('out','/out');
+            CREATE TABLE merges(kind,status,staged_path,final_path,source_ids,stats_json);
+            INSERT INTO merges VALUES ('hdr','ok','/out',NULL,'[1,2]',
+              '{"ref_frame":"b","inspection":{"key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}');
+        """)
+        key = 'a'*32
+        self.assertEqual(lookup(db, 2, key)[1], 'base')
+        self.assertEqual(lookup(db, 3, key)[1], 'hdr')
+        for row, rev in [(1, key), (2, 'b'*32), (3, '../')]:
+            with self.assertRaises(ValueError):
+                lookup(db, row, rev)
