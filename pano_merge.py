@@ -390,7 +390,8 @@ def calibrate_cameras_robust(bgrs: list[np.ndarray], focal_35mm: float, work_meg
                 small = cv2.cvtColor(lab, cv2.COLOR_LAB2BGR)
             feats.append(cv2.detail.computeImageFeatures2(finder, small))
         if len(bgrs) > 6:
-            matcher = cv2.detail_BestOf2NearestRangeMatcher(range_width=4, try_use_gpu=False, match_conf=0.3)
+            # range_width=2 bridges a weak frame without allowing spurious non-adjacent wave/sky matches
+            matcher = cv2.detail_BestOf2NearestRangeMatcher(range_width=2, try_use_gpu=False, match_conf=0.3)
         else:
             matcher = cv2.detail_BestOf2NearestMatcher(False, 0.3)
         p = matcher.apply2(feats)
@@ -422,46 +423,95 @@ def calibrate_cameras_robust(bgrs: list[np.ndarray], focal_35mm: float, work_meg
     ok, cameras_init = est.apply(feats, p, None)
     if not ok:
         return None, "HomographyBasedEstimator failed"
+
+    w_work, h_work = w0 * work_scale, h0 * work_scale
     for c in cameras_init:
+        # Anchor intrinsics to EXIF focal length and centered principal point.
+        # Allowing free per-frame (focal, skew, ppx, aspect, ppy) drifts to degenerate
+        # cones/infinity on low-texture ocean or sky frames.
+        c.focal = float(f_exif)
+        c.aspect = 1.0
+        c.ppx = float(w_work * 0.5)
+        c.ppy = float(h_work * 0.5)
         c.R = c.R.astype(np.float32)
 
-    def run_adjuster(kind: str):
+    def run_adjuster(kind: str, refine_focal: bool):
         cams = []
         for c in cameras_init:
             c2 = cv2.detail.CameraParams()
             c2.focal = c.focal
-            c2.aspect = c.aspect
-            c2.ppx = c.ppx
-            c2.ppy = c.ppy
+            c2.aspect = 1.0
+            c2.ppx = float(w_work * 0.5)
+            c2.ppy = float(h_work * 0.5)
             c2.R = c.R.copy()
             c2.t = c.t.copy()
             cams.append(c2)
         adj = cv2.detail_BundleAdjusterReproj() if kind == "reproj" else cv2.detail_BundleAdjusterRay()
-        adj.setConfThresh(0.75)
+        adj.setConfThresh(0.5 if used_clahe else 0.65)
         rmask = np.zeros((3, 3), np.uint8)
-        rmask[0, 0] = rmask[0, 1] = rmask[0, 2] = rmask[1, 1] = rmask[1, 2] = 1
+        if refine_focal:
+            rmask[0, 0] = 1  # focal only; never drift skew, aspect, ppx, or ppy
         adj.setRefinementMask(rmask)
         ok_a, cams = adj.apply(feats, p, cams)
         if not ok_a:
             return None, 0.0
-        med_f = float(np.median([c.focal for c in cams]))
+        # Reject if ANY camera's focal drifted outside 0.65x..1.45x of EXIF or frames disagree wildly
+        focals = [float(c.focal) for c in cams]
+        if any(not (0.65 * f_exif <= f <= 1.45 * f_exif) for f in focals):
+            return None, 0.0
+        if min(focals) <= 0 or (max(focals) / min(focals)) > 1.35:
+            return None, 0.0
+        med_f = float(np.median(focals))
         return cams, med_f
 
-    # Primary: BundleAdjusterReproj; check EXIF focal-length sanity (must be within 0.65x..1.55x of EXIF!)
-    cameras, med_f = run_adjuster("reproj")
-    ba_used = "reproj"
-    if cameras is None or not (0.65 * f_exif <= med_f <= 1.55 * f_exif):
-        cams_ray, med_f_ray = run_adjuster("ray")
-        if cams_ray is not None and (cameras is None or abs(med_f_ray - f_exif) < abs(med_f - f_exif)):
-            cameras, med_f = cams_ray, med_f_ray
-            ba_used = "ray_fallback"
+    # Primary: BundleAdjusterRay with EXIF-locked intrinsics (rotations only) — well-conditioned
+    # on wide sweeps and low-texture ocean/sky scenes without roll kinks or focal collapse.
+    # Fall back to Reproj (focal-refined, then EXIF-locked) if Ray fails.
+    cameras, med_f = run_adjuster("ray", refine_focal=False)
+    ba_used = "ray_exif_locked"
+    if cameras is None:
+        cameras, med_f = run_adjuster("reproj", refine_focal=True)
+        ba_used = "reproj_focal"
+    if cameras is None:
+        cameras, med_f = run_adjuster("reproj", refine_focal=False)
+        ba_used = "reproj_exif_locked"
 
     if cameras is None:
-        return None, "Both BundleAdjusterReproj and Ray failed"
+        return None, "Bundle adjustment failed"
 
     rmats = cv2.detail.waveCorrect([np.copy(c.R) for c in cameras], cv2.detail.WAVE_CORRECT_HORIZ)
     for c, R in zip(cameras, rmats):
         c.R = R
+
+    # Drop outlier cameras whose pitch or roll snapped to a bogus wave/sky match
+    if len(cameras) >= 3:
+        pitches, rolls = [], []
+        for c in cameras:
+            z = c.R @ np.array([0.0, 0.0, 1.0], dtype=np.float32)
+            x = c.R @ np.array([1.0, 0.0, 0.0], dtype=np.float32)
+            pitches.append(math.degrees(math.asin(max(-1.0, min(1.0, float(-z[1]))))))
+            rolls.append(math.degrees(math.atan2(float(x[1]), float(x[0]))))
+        med_p = float(np.median(pitches))
+        med_r = float(np.median(rolls))
+        good = [
+            k for k in range(len(cameras))
+            if abs(pitches[k] - med_p) <= 22.0 and abs(rolls[k] - med_r) <= 22.0
+        ]
+        if len(good) >= 2 and len(good) < len(cameras):
+            indices = [indices[k] for k in good]
+            cameras = [cameras[k] for k in good]
+            rmats = cv2.detail.waveCorrect([np.copy(c.R) for c in cameras], cv2.detail.WAVE_CORRECT_HORIZ)
+            for c, R in zip(cameras, rmats):
+                c.R = R
+            med_f = float(np.median([c.focal for c in cameras]))
+
+    # Final pitch sanity guard: a horizontal sweep should never have all cameras pitched > 35 deg
+    final_pitches = [
+        abs(math.degrees(math.asin(max(-1.0, min(1.0, float(-(c.R @ np.array([0.0, 0.0, 1.0]))[1]))))))
+        for c in cameras
+    ]
+    if float(np.median(final_pitches)) > 35.0:
+        return None, f"Degenerate camera pitch ({np.median(final_pitches):.1f} deg)"
 
     dt = time.perf_counter() - t0
     return {
@@ -827,6 +877,7 @@ def _stitch(arw_paths: list[Path], out_dng: Path, half_size: bool, device: torch
     import cv2
 
     cv2.ocl.setUseOpenCL(False)
+    cv2.setRNGSeed(42)
     t_total0 = time.perf_counter()
     lens = read_sony_lens_and_exif(arw_paths[0])
 
@@ -858,7 +909,7 @@ def _stitch(arw_paths: list[Path], out_dng: Path, half_size: bool, device: torch
 
     # 3. Auto-projection + Greedy overlap keyframe pruning
     fov_deg = estimate_horizontal_fov_deg(cameras, w0, work_scale)
-    proj = "plane" if fov_deg < 80.0 else "cylindrical"
+    proj = "plane" if fov_deg < 45.0 else "cylindrical"
     kept_local = greedy_keyframe_prune(cameras, (h0, w0), work_scale, warped_scale, min_overlap=0.28)
     sub_lins = [cam_lins[indices[k]] for k in kept_local]
     sub_bgrs = [bgrs[indices[k]] for k in kept_local]
