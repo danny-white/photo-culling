@@ -433,10 +433,24 @@ def make_blueprint(*, db_ro, anno, pc, cache_dir: Path, static_dir: Path, state_
     warm_pending: collections.deque[str] = collections.deque(maxlen=WARM_QUEUE)
     warm_cond = threading.Condition()
 
-    def decode_raw(path: Path) -> Image.Image:
+    def decode_raw(path: Path, ev: float = 0.0) -> Image.Image:
         if raw_decoder is not None:
+            if abs(ev) >= 0.05:
+                try:
+                    return raw_decoder(path, ev=ev)
+                except TypeError:
+                    pass
             return raw_decoder(path)
-        return raw_render.decode_raw(path)
+        return raw_render.decode_raw(path, ev=ev)
+
+    def apply_ev_shift(im: Image.Image, ev: float) -> Image.Image:
+        if abs(ev) < 0.05:
+            return im
+        import numpy as np
+        arr = np.asarray(im, dtype=np.float32) / 255.0
+        lin = np.power(np.clip(arr, 0.0, 1.0), 2.2) * float(2.0 ** ev)
+        out = np.power(np.clip(lin, 0.0, 1.0), 1.0 / 2.2) * 255.0
+        return Image.fromarray(np.clip(out, 0.0, 255.0).astype(np.uint8))
     people_index = people.PeopleIndex(db_ro=db_ro, anno=anno, pc=pc, refresh_s=people_refresh_s)
     finder = search.Search(db_ro=db_ro, pc=pc, day_of=day_of, day_date=day_date, ollama_url=ollama_url,
                            library_root=LIBRARY_ROOT, people=people_index.name_photos)
@@ -473,28 +487,30 @@ def make_blueprint(*, db_ro, anno, pc, cache_dir: Path, static_dir: Path, state_
         finally:
             offline_slots.release()
 
-    def full_decode(path: str, background: bool = False) -> Image.Image:
+    def full_decode(path: str, background: bool = False, ev: float = 0.0) -> Image.Image:
         """The whole frame at full resolution, upright. RAWs go through a full rawpy decode
         (about 2.5 s for a 42 MP ARW); anything else is opened directly. One decode per photo
         at a time: a request for a photo already being decoded (often decode-ahead's) waits for
         that decode instead of starting another. background: a decode-ahead, which neither
         records timings nor uses the slots kept for decodes someone is waiting for."""
+        ev_key = 0.0 if abs(ev) < 0.05 else round(max(-2.0, min(3.0, float(ev))), 1)
+        cache_key = path if ev_key == 0.0 else f"{path}@ev={ev_key:+.1f}"
         waited = False
         while True:
             with full_lock:
-                im = full_cache.pop(path, None)
+                im = full_cache.pop(cache_key, None)
                 if im is not None:
-                    full_cache[path] = im             # most recently used goes last
+                    full_cache[cache_key] = im        # most recently used goes last
                     if not background:
                         # hit: decoded for an earlier request; ahead: decode-ahead had it ready;
                         # ahead-wait: decode-ahead was still running and this waited for it.
-                        first_use = path in ahead
-                        ahead.discard(path)
+                        first_use = cache_key in ahead
+                        ahead.discard(cache_key)
                         perf.note(decode_cache=("ahead-wait" if waited else "ahead") if first_use else "hit")
                     return im
-                running = decoding.get(path)
+                running = decoding.get(cache_key)
                 if running is None:
-                    decoding[path] = done = threading.Event()
+                    decoding[cache_key] = done = threading.Event()
                     break
             if background:
                 return None                           # someone else is decoding it already
@@ -510,16 +526,18 @@ def make_blueprint(*, db_ro, anno, pc, cache_dir: Path, static_dir: Path, state_
                 src = Path(path)
                 with (perf.stage("full_decode") if not background else contextlib.nullcontext()):
                     if src.suffix.lower() in stacks.RAW_EXTENSIONS:
-                        im = decode_raw(src)
+                        im = decode_raw(src, ev=ev_key)
                     else:
                         im = ImageOps.exif_transpose(Image.open(src)).convert("RGB")
+                        if ev_key != 0.0:
+                            im = apply_ev_shift(im, ev_key)
             finally:
                 if not background:
                     decode_slots.release()
             with full_lock:
-                full_cache[path] = im
+                full_cache[cache_key] = im
                 if background:
-                    ahead.add(path)
+                    ahead.add(cache_key)
                 while len(full_cache) > FULL_CACHE_FRAMES:
                     oldest = next(iter(full_cache))
                     del full_cache[oldest]
@@ -527,7 +545,7 @@ def make_blueprint(*, db_ro, anno, pc, cache_dir: Path, static_dir: Path, state_
             return im
         finally:
             with full_lock:
-                decoding.pop(path, None)
+                decoding.pop(cache_key, None)
             done.set()
 
     def warm_decode(path: str) -> None:
@@ -1793,10 +1811,12 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
             x, y = float(request.args["x"]), float(request.args["y"])
             w = max(64, min(CROP_MAX, int(request.args.get("w", 1200))))
             h = max(64, min(CROP_MAX, int(request.args.get("h", 1200))))
+            ev = float(request.args.get("ev", 0.0))
         except (KeyError, ValueError):
-            return jsonify(error="numeric x and y are required, with optional integer w and h"), 400
-        if not math.isfinite(x) or not math.isfinite(y):
-            return jsonify(error="x and y must be finite"), 400
+            return jsonify(error="numeric x and y are required, with optional integer w, h and float ev"), 400
+        if not math.isfinite(x) or not math.isfinite(y) or not math.isfinite(ev):
+            return jsonify(error="x, y and ev must be finite"), 400
+        ev = 0.0 if abs(ev) < 0.05 else round(max(-2.0, min(3.0, ev)), 1)
         con = db_ro()
         try:
             r = con.execute("SELECT path FROM images WHERE rowid=?", (rowid,)).fetchone()
@@ -1804,7 +1824,7 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
             con.close()
         if not r:
             return jsonify({"error": "not found"}), 404
-        if request.args.get("keep") == "0":
+        if ev == 0.0 and request.args.get("keep") == "0":
             # The phone saving a day for offline: a RAW not already in memory is decoded for the
             # crop's area only (region_decode, ~0.35 s against ~1.4 s for the whole frame).
             made = offline_region(r["path"], x, y, w, h)
@@ -1813,7 +1833,10 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
                 return crop_response(crop, left, top_, w, h, W, H)
         try:
             # keep=0 otherwise: the whole frame decoded aside, not cached
-            im = offline_decode(r["path"]) if request.args.get("keep") == "0" else full_decode(r["path"])
+            if ev == 0.0 and request.args.get("keep") == "0":
+                im = offline_decode(r["path"])
+            else:
+                im = full_decode(r["path"], ev=ev)
         except Exception as e:
             return decode_failed(pc, rowid, r["path"], e)
         W, H = im.size

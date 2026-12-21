@@ -691,10 +691,18 @@ public final class CullSessionModel {
         }
         guard frames.indices.contains(index) else { return }
         let linked = picker?.linkedFocus ?? false
+        var compareBaseIDs: [Int: Int] = [:]
+        if let merged = stack.merged, merged.kind == "hdr", let dng = stack.frames.first {
+            let baseID = merged.hdrValue?.baseID ?? stack.frames.dropFirst().first?.id
+            if let baseID, baseID != dng.id {
+                compareBaseIDs[dng.id] = baseID
+            }
+        }
         focus = CullFocusModel(
             frames: frames, index: index, point: frames[index].afPoint ?? tapped ?? frames[index].focusSpot,
             returnScreen: screen, linked: linked,
-            marks: Dictionary(uniqueKeysWithValues: frames.compactMap { f in board.frameMark(f).map { (f.id, $0) } }))
+            marks: Dictionary(uniqueKeysWithValues: frames.compactMap { f in board.frameMark(f).map { (f.id, $0) } }),
+            compareBaseIDs: compareBaseIDs)
         screen = .focus
     }
 

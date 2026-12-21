@@ -18,6 +18,8 @@ struct CullFocusView: View {
     @State private var placed = false
     /// Frames to step on by itself once the first page is in place: `-CBFocusStep`.
     @State private var launchSteps = LaunchOptions.focusSteps
+    /// Exposure shift in stops for 1:1 RAW highlight/shadow inspection (`-2`, `0`, `+2.5`).
+    @State private var evShift: Double = 0
 
     var body: some View {
         VStack(spacing: 0) {
@@ -32,12 +34,15 @@ struct CullFocusView: View {
             }
             CullFocusPage(
                 focus: focus, frame: focus.frame, zoom: zoom, placed: $placed,
+                evShift: evShift, compareBaseID: focus.compareBaseID,
                 viewURL: services.client.imageURL(id: focus.frame.id, size: .view),
                 thumbURL: services.client.imageURL(id: focus.frame.id, size: .thumb),
                 onStep: step, onClose: { session.closeFocus() }
             )
             .id(focus.frame.id)
-            Text("Double-tap the photo to go back.")
+            Text(focus.isMergedHDR
+                ? "Hold photo for 0 EV · Double-tap to go back."
+                : "Double-tap the photo to go back.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .padding(.vertical, 6)
@@ -68,12 +73,49 @@ struct CullFocusView: View {
     @ViewBuilder
     private var controls: some View {
         VStack(spacing: 8) {
+            if focus.isMergedHDR { evShiftBar }
             if focus.canStep { stepRow }
             if focus.returnScreen == .cards { decideRow }
         }
         .padding(.horizontal, 14)
         .padding(.bottom, 8)
         .dynamicTypeSize(...DynamicTypeSize.accessibility2)
+    }
+
+    private var evShiftBar: some View {
+        let choices: [(label: String, ev: Double, tint: Color)] = [
+            ("−2 EV", -2.0, Color.orange),
+            ("0 EV", 0.0, Color.white),
+            ("+2.5 EV", 2.5, Color.cyan),
+        ]
+        return HStack(spacing: 6) {
+            ForEach(choices, id: \.ev) { choice in
+                let active = abs(evShift - choice.ev) < 0.05
+                Button {
+                    evShift = choice.ev
+                } label: {
+                    Text(choice.label)
+                        .font(.caption.weight(.bold))
+                        .monospacedDigit()
+                        .foregroundStyle(active ? Color.black : choice.tint.opacity(0.9))
+                        .frame(maxWidth: .infinity)
+                        .frame(minHeight: 36)
+                        .background(
+                            active ? choice.tint : Color.white.opacity(0.10),
+                            in: Capsule()
+                        )
+                        .overlay(
+                            Capsule().strokeBorder(
+                                active ? Color.clear : choice.tint.opacity(0.35),
+                                lineWidth: 1
+                            )
+                        )
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(active ? .isSelected : [])
+                .accessibilityLabel("Inspect at \(choice.label)")
+            }
+        }
     }
 
     /// Back and forward through the burst, and the Linked switch.
@@ -135,6 +177,7 @@ struct CullFocusView: View {
         next.resize(viewport)
         zoom = next
         placed = false
+        evShift = 0
     }
 }
 
@@ -143,12 +186,19 @@ struct CullFocusView: View {
 /// gate, a couple at a time and nearest the middle first, and are let go when they leave the screen.
 @MainActor
 private struct CullFocusPage: View {
+    private struct TileTaskID: Equatable {
+        let level: TilePlan.Level
+        let evShift: Double
+    }
+
     @Environment(AppServices.self) private var services
     @Environment(\.displayScale) private var displayScale
     let focus: CullFocusModel
     let frame: Frame
     let zoom: ViewerZoomModel
     @Binding var placed: Bool
+    let evShift: Double
+    let compareBaseID: Int?
     let onStep: (Int) -> Void
     let onClose: () -> Void
     @AppStorage(CullPreferences.showAFPoint) private var showAF = false
@@ -158,20 +208,25 @@ private struct CullFocusPage: View {
     @State private var thumb: UIImage?
     @State private var sharp: UIImage?
     @State private var tiles: [String: UIImage] = [:]
+    @State private var compareTiles: [String: UIImage] = [:]
     @State private var haveImage = false
     @State private var failure: String?
     /// The 1:1 crop the phone saved at the AF point, shown when the PC cannot make one now.
     @State private var savedCrop: UIImage?
     @State private var isDragging = false
+    @GestureState private var isHoldingCompare = false
 
     init(
         focus: CullFocusModel, frame: Frame, zoom: ViewerZoomModel, placed: Binding<Bool>,
+        evShift: Double, compareBaseID: Int?,
         viewURL: URL, thumbURL: URL, onStep: @escaping (Int) -> Void, onClose: @escaping () -> Void
     ) {
         self.focus = focus
         self.frame = frame
         self.zoom = zoom
         _placed = placed
+        self.evShift = evShift
+        self.compareBaseID = compareBaseID
         self.viewURL = viewURL
         self.thumbURL = thumbURL
         self.onStep = onStep
@@ -182,6 +237,19 @@ private struct CullFocusPage: View {
 
     private var plan: TilePlan { zoom.plan(screenScale: Double(displayScale)) }
 
+    private func tileKey(_ tileID: String, ev: Double = 0) -> String {
+        let rounded = abs(ev) < 0.05 ? 0.0 : (ev * 10).rounded() / 10
+        return "\(rounded):\(tileID)"
+    }
+
+    private var hasVisibleTiles: Bool {
+        plan.tiles.contains { tiles[tileKey($0.id, ev: evShift)] != nil }
+    }
+
+    private var hasVisibleCompareTiles: Bool {
+        plan.tiles.contains { compareTiles[tileKey($0.id, ev: evShift)] != nil }
+    }
+
     var body: some View {
         GeometryReader { geometry in
             ZStack {
@@ -191,12 +259,14 @@ private struct CullFocusPage: View {
                     .offset(x: zoom.offset.x, y: zoom.offset.y)
                 afBox
                 status
+                compareBadge
             }
             .frame(width: geometry.size.width, height: geometry.size.height)
             .clipped()
             .contentShape(Rectangle())
             .gesture(TapGesture(count: 2).onEnded { onClose() })
             .gesture(drag.simultaneously(with: magnify))
+            .simultaneousGesture(holdCompare)
             // The saved crop has its own gestures; these would move a picture that is not shown.
             .allowsHitTesting(savedCrop == nil)
             .onAppear { resize(geometry.size) }
@@ -209,7 +279,9 @@ private struct CullFocusPage: View {
         }
         .task { await loadBase() }
         .task { await loadSourceSize() }
-        .task(id: plan.level) { await loadTiles(for: plan.level) }
+        .task(id: TileTaskID(level: plan.level, evShift: evShift)) {
+            await loadTiles(for: plan.level, ev: evShift)
+        }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("1:1 view of \(frame.file)")
         .accessibilityHint("Drag to look around, pinch to zoom, double-tap to go back")
@@ -222,6 +294,7 @@ private struct CullFocusPage: View {
     /// The picture at its fit size, with any full-resolution tiles laid over it.
     private var pictureStack: some View {
         let fit = zoom.fitSize
+        let showingCompare = isHoldingCompare && compareBaseID != nil
         return ZStack(alignment: .topLeading) {
             if let base = sharp ?? thumb {
                 Image(uiImage: base)
@@ -229,7 +302,9 @@ private struct CullFocusPage: View {
                     .frame(width: fit.width, height: fit.height)
             }
             ForEach(plan.tiles) { tile in
-                if let image = tiles[tile.id] {
+                let key = tileKey(tile.id, ev: evShift)
+                let image = showingCompare ? (compareTiles[key] ?? tiles[key]) : tiles[key]
+                if let image {
                     Image(uiImage: image)
                         .resizable()
                         .frame(
@@ -240,6 +315,56 @@ private struct CullFocusPage: View {
             }
         }
         .frame(width: fit.width, height: fit.height, alignment: .topLeading)
+    }
+
+    @ViewBuilder
+    private var compareBadge: some View {
+        if compareBaseID != nil, isHoldingCompare || abs(evShift) >= 0.05 {
+            VStack {
+                HStack {
+                    Spacer()
+                    if isHoldingCompare {
+                        HStack(spacing: 6) {
+                            if !hasVisibleCompareTiles {
+                                ProgressView().controlSize(.mini).tint(.black)
+                            }
+                            Text(evShiftLabel(prefix: "0 EV"))
+                                .font(.caption.weight(.bold))
+                                .monospacedDigit()
+                                .foregroundStyle(.black)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color.yellow.opacity(0.95), in: Capsule())
+                    } else {
+                        Text(evShiftLabel(prefix: "HDR"))
+                            .font(.caption.weight(.bold))
+                            .monospacedDigit()
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(
+                                (evShift < 0 ? Color.orange : Color.cyan).opacity(0.92),
+                                in: Capsule()
+                            )
+                    }
+                }
+                .padding(.top, 10)
+                .padding(.trailing, 12)
+                Spacer()
+            }
+            .allowsHitTesting(false)
+        }
+    }
+
+    private func evShiftLabel(prefix: String) -> String {
+        if abs(evShift) < 0.05 {
+            return prefix == "0 EV" ? "0 EV (original)" : prefix
+        }
+        let evText = evShift < 0
+            ? String(format: "−%.0f EV", abs(evShift))
+            : String(format: "+%.1f EV", evShift)
+        return "\(prefix) · \(evText)"
     }
 
     /// The camera's AF box, at the size of the zoomed frame but with a line of its own width, so
@@ -273,10 +398,12 @@ private struct CullFocusPage: View {
                 .foregroundStyle(.secondary)
                 .padding(10)
                 .background(Color.black.opacity(0.7), in: RoundedRectangle(cornerRadius: 10))
-        } else if tiles.isEmpty && (!placed || !plan.tiles.isEmpty) {
+        } else if !hasVisibleTiles && (!placed || !plan.tiles.isEmpty) {
             HStack(spacing: 8) {
                 ProgressView().tint(.white)
-                Text("Decoding the RAW…").font(.footnote).foregroundStyle(.secondary)
+                Text(abs(evShift) >= 0.05 ? "Applying \(evShiftLabel(prefix: "RAW"))…" : "Decoding the RAW…")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
             }
             .padding(10)
             .background(Color.black.opacity(0.7), in: RoundedRectangle(cornerRadius: 10))
@@ -286,10 +413,23 @@ private struct CullFocusPage: View {
 
     // MARK: Gestures
 
+    /// Press and hold anywhere on a zoomed merged HDR to flip to the 0 EV original at the same spot.
+    private var holdCompare: some Gesture {
+        LongPressGesture(minimumDuration: 0.22, maximumDistance: 12)
+            .sequenced(before: DragGesture(minimumDistance: 0))
+            .updating($isHoldingCompare) { value, state, _ in
+                guard compareBaseID != nil else { return }
+                if case .second(true, _) = value {
+                    state = true
+                }
+            }
+    }
+
     /// One finger pans; a sideways swipe with the frame at fit size steps to the next one.
     private var drag: some Gesture {
         DragGesture(minimumDistance: 10, coordinateSpace: .global)
             .onChanged { value in
+                guard !isHoldingCompare else { return }
                 if !isDragging {
                     isDragging = true
                     zoom.beginDrag()
@@ -297,6 +437,7 @@ private struct CullFocusPage: View {
                 zoom.pan(Point(x: value.translation.width, y: value.translation.height))
             }
             .onEnded { value in
+                guard isDragging else { return }
                 isDragging = false
                 let delta = zoom.endPan(Point(x: value.translation.width, y: value.translation.height))
                 if delta != 0, focus.canStep { onStep(delta) }
@@ -422,19 +563,26 @@ private struct CullFocusPage: View {
 
     /// Full-resolution tiles, nearest the middle first. Tiles that have left the screen are
     /// dropped, and a task for tiles no longer wanted is cancelled, which stops their requests.
-    private func loadTiles(for level: TilePlan.Level) async {
+    private func loadTiles(for level: TilePlan.Level, ev: Double) async {
         guard case .tiles(let wanted) = level, placed else { return }
-        let keep = Set(wanted.map(\.id))
-        tiles = tiles.filter { keep.contains($0.key) }
+        let keepWantedIDs = Set(wanted.map(\.id))
+        tiles = tiles.filter { entry in
+            guard let colon = entry.key.firstIndex(of: ":") else { return false }
+            return keepWantedIDs.contains(String(entry.key[entry.key.index(after: colon)...]))
+        }
+        compareTiles = compareTiles.filter { entry in
+            guard let colon = entry.key.firstIndex(of: ":") else { return false }
+            return keepWantedIDs.contains(String(entry.key[entry.key.index(after: colon)...]))
+        }
         let client = services.client, loader = services.loader, gate = services.cropGate
         let id = frame.id
-        let missing = wanted.filter { tiles[$0.id] == nil }
+        let missing = wanted.filter { tiles[tileKey($0.id, ev: ev)] == nil }
         await withTaskGroup(of: (String, LoadedImage?).self) { group in
             for tile in missing {
                 let url = client.cropURL(
                     id: id, centerX: tile.centerX, centerY: tile.centerY,
-                    width: Double(tile.width), height: Double(tile.height))
-                let key = tile.id
+                    width: Double(tile.width), height: Double(tile.height), ev: ev)
+                let key = tileKey(tile.id, ev: ev)
                 group.addTask {
                     // Not kept decoded: a crop is large, and the compressed data is cached by the loader.
                     let loaded = try? await gate.run(urgent: true) {
@@ -448,7 +596,29 @@ private struct CullFocusPage: View {
             }
         }
         guard !Task.isCancelled else { return }
-        if tiles.isEmpty && !wanted.isEmpty { await useSavedCropOrFail() }
+        if !hasVisibleTiles && !wanted.isEmpty && abs(ev) < 0.05 { await useSavedCropOrFail() }
+        // Preload matching 0 EV tiles at the same spot & EV shift so press-and-hold flips instantly.
+        if let baseID = compareBaseID {
+            let missingCompare = wanted.filter { compareTiles[tileKey($0.id, ev: ev)] == nil }
+            await withTaskGroup(of: (String, LoadedImage?).self) { group in
+                for tile in missingCompare {
+                    let url = client.cropURL(
+                        id: baseID, centerX: tile.centerX, centerY: tile.centerY,
+                        width: Double(tile.width), height: Double(tile.height), ev: ev)
+                    let key = tileKey(tile.id, ev: ev)
+                    group.addTask {
+                        let loaded = try? await gate.run {
+                            await ImagePipeline.load(url, maxPixel: ImagePixels.tile, loader: loader, cacheDecoded: false)
+                        }
+                        return (key, loaded)
+                    }
+                }
+                for await (key, loaded) in group {
+                    if let loaded { compareTiles[key] = loaded.image }
+                }
+            }
+            guard !Task.isCancelled else { return }
+        }
         await warmNeighbours()
     }
 

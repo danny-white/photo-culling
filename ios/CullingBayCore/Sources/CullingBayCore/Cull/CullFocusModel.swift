@@ -61,11 +61,12 @@ public final class CullFocusModel {
     /// Whether stepping to another frame keeps the point and the zoom.
     public private(set) var linked: Bool
     @ObservationIgnored private let marks: [Int: FrameMark]
+    @ObservationIgnored private let compareBaseIDs: [Int: Int]
     @ObservationIgnored private var sourceSizes: [Int: Size] = [:]
 
     init(
         frames: [Frame], index: Int, point: Point, returnScreen: CullSessionModel.Screen, linked: Bool,
-        marks: [Int: FrameMark]
+        marks: [Int: FrameMark], compareBaseIDs: [Int: Int] = [:]
     ) {
         self.frames = frames
         self.index = min(max(index, 0), max(frames.count - 1, 0))
@@ -73,11 +74,16 @@ public final class CullFocusModel {
         self.returnScreen = returnScreen
         self.linked = linked
         self.marks = marks
+        self.compareBaseIDs = compareBaseIDs
     }
 
     public var frame: Frame { frames[index] }
     /// Whether the burst's other frames can be reached from here.
     public var canStep: Bool { frames.count > 1 }
+    /// For a merged HDR frame, the rowid of its 0 EV base RAW to compare against on press-and-hold.
+    public var compareBaseID: Int? { compareBaseIDs[frame.id] }
+    /// Whether the current frame is a merged HDR with a 0 EV base RAW for side-by-side inspection.
+    public var isMergedHDR: Bool { compareBaseID != nil }
 
     // MARK: Words
 

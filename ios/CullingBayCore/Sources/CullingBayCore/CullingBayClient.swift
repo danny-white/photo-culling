@@ -383,20 +383,24 @@ public actor CullingBayClient {
     }
 
     /// A full-resolution crop. `centerX`/`centerY` are fractions of the upright frame (clamped to
-    /// 0...1); `width`/`height` are source pixels (clamped to 64...2400 and rounded).
+    /// 0...1); `width`/`height` are source pixels (clamped to 64...2400 and rounded). Optional `ev`
+    /// shifts RAW decode exposure in stops (-2...3) for highlight/shadow inspection.
     public nonisolated func cropURL(
-        id: Int, centerX: Double, centerY: Double, width: Double, height: Double
+        id: Int, centerX: Double, centerY: Double, width: Double, height: Double, ev: Double = 0
     ) -> URL {
         let x = URLBuilding.clamp(centerX, 0...1)
         let y = URLBuilding.clamp(centerY, 0...1)
         let w = Int(URLBuilding.clamp(width, 64...2400).rounded())
         let h = Int(URLBuilding.clamp(height, 64...2400).rounded())
-        return URLBuilding.url(
-            base: baseURL, path: "/m/api/crop/\(id)",
-            query: [
-                ("x", URLBuilding.fraction(x)), ("y", URLBuilding.fraction(y)),
-                ("w", String(w)), ("h", String(h)),
-            ])
+        var query: [(name: String, value: String)] = [
+            ("x", URLBuilding.fraction(x)), ("y", URLBuilding.fraction(y)),
+            ("w", String(w)), ("h", String(h)),
+        ]
+        let clampedEV = URLBuilding.clamp(ev, -2.0...3.0)
+        if abs(clampedEV) >= 0.05 {
+            query.append(("ev", String(format: "%.1f", clampedEV)))
+        }
+        return URLBuilding.url(base: baseURL, path: "/m/api/crop/\(id)", query: query)
     }
 
     public nonisolated func saveURL(for photo: Photo, kind: SaveKind, autoLook: Bool = false) -> URL {
