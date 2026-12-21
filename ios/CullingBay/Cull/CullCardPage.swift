@@ -44,6 +44,7 @@ struct CullCardPage: View {
     @State private var hdrMapImage: UIImage?
     @State private var hdrClipImage: UIImage?
     @State private var hdrOverlay: HDROverlay = .none
+    @State private var hdrDetailExpanded = false
     @GestureState private var isHoldingCompare = false
 
     @GestureState private var isTouching = false
@@ -129,8 +130,10 @@ struct CullCardPage: View {
         // has its own tap target, even on a very wide panorama.
         .overlay(alignment: .topLeading) {
             if chrome, let merged = card.stack.merged {
-                VStack(alignment: .leading, spacing: 5) {
-                    HStack(spacing: 6) {
+                Group {
+                    if merged.kind == "hdr" {
+                        hdrControls(merged)
+                    } else {
                         Button { onDecide(.choose) } label: {
                             Label(merged.badge, systemImage: "rectangle.stack")
                                 .font(.caption.weight(.bold))
@@ -143,44 +146,6 @@ struct CullCardPage: View {
                         }
                         .buttonStyle(.plain)
                         .accessibilityHint("Review the merged photo and its source RAWs")
-
-                        if merged.kind == "hdr" {
-                            Button { hdrOverlay = hdrOverlay == .map ? .none : .map } label: {
-                                Label("Map", systemImage: hdrOverlay == .map ? "eye.fill" : "eye")
-                                    .font(.caption.weight(.bold))
-                                    .foregroundStyle(hdrOverlay == .map ? .black : .white)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 7)
-                                    .background(hdrOverlay == .map ? Color.cyan : Color.black.opacity(0.75), in: Capsule())
-                                    .frame(minHeight: 36)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel(hdrOverlay == .map ? "Hide HDR contribution map" : "Show HDR contribution map")
-
-                            Button { hdrOverlay = hdrOverlay == .clipped ? .none : .clipped } label: {
-                                Label("Clipped", systemImage: hdrOverlay == .clipped ? "exclamationmark.triangle.fill" : "exclamationmark.triangle")
-                                    .font(.caption.weight(.bold))
-                                    .foregroundStyle(hdrOverlay == .clipped ? .white : .white)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 7)
-                                    .background(hdrOverlay == .clipped ? Color.red : Color.black.opacity(0.75), in: Capsule())
-                                    .frame(minHeight: 36)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel(hdrOverlay == .clipped ? "Hide 0 EV clipped overlay" : "Show where 0 EV clipped")
-                        }
-                    }
-
-                    if let hv = merged.hdrValue {
-                        Text(hdrRecommendationText(hv))
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(hdrValueColor(hv.verdict))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(.black.opacity(0.75), in: Capsule())
-                            .allowsHitTesting(false)
                     }
                 }
                 .padding(.leading, 8)
@@ -281,28 +246,6 @@ struct CullCardPage: View {
                     .background(Color.yellow, in: Capsule())
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
                     .padding(8)
-            } else if hdrOverlay == .map {
-                HStack(spacing: 8) {
-                    Label("-EV hi", systemImage: "circle.fill").foregroundStyle(.orange)
-                    Label("+EV sh", systemImage: "circle.fill").foregroundStyle(.cyan)
-                }
-                .font(.caption2.weight(.bold))
-                .padding(.horizontal, 9)
-                .padding(.vertical, 5)
-                .background(.black.opacity(0.8), in: Capsule())
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
-                .padding(8)
-            } else if hdrOverlay == .clipped {
-                HStack(spacing: 8) {
-                    Label("Blown", systemImage: "circle.fill").foregroundStyle(.red)
-                    Label("Crushed", systemImage: "circle.fill").foregroundStyle(.blue)
-                }
-                .font(.caption2.weight(.bold))
-                .padding(.horizontal, 9)
-                .padding(.vertical, 5)
-                .background(.black.opacity(0.8), in: Capsule())
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
-                .padding(8)
             }
             if let af = card.frame.afPoint {
                 CullAFBoxView(point: af)
@@ -558,19 +501,161 @@ struct CullCardPage: View {
         }
     }
 
-    private func hdrRecommendationText(_ hv: CullHDRValue) -> String {
-        switch hv.verdict {
-        case "worth": return "Use HDR · \(hv.summary)"
-        case "caution": return "Check 0 EV · \(hv.summary)"
-        default: return "0 EV is fine · \(hv.summary)"
+    /// Upper-left vertical 3-stack for HDR merges: color-coded `HDR` pill (taps to expand detail),
+    /// eye-only Map pill, and hazard-only Clipped pill. Tapping Map or Clipped hides the other two,
+    /// highlights & expands the tapped pill to include its word at the top of the upper-left, and
+    /// shows its legend directly underneath.
+    @ViewBuilder
+    private func hdrControls(_ merged: CullMerged) -> some View {
+        let verdict = merged.hdrValue?.verdict ?? "optional"
+        let tint = hdrValueColor(verdict)
+        let isMap = hdrOverlay == .map
+        let isClipped = hdrOverlay == .clipped
+        let pillTransition: AnyTransition = .opacity.combined(with: .scale(scale: 0.86, anchor: .topLeading))
+
+        VStack(alignment: .leading, spacing: 6) {
+            if hdrOverlay == .none {
+                Button {
+                    guard merged.hdrValue != nil else { return }
+                    hdrDetailExpanded.toggle()
+                } label: {
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(tint)
+                            .frame(width: 7, height: 7)
+                        Text("HDR")
+                        if merged.hdrValue != nil {
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 9, weight: .bold))
+                                .rotationEffect(.degrees(hdrDetailExpanded ? 180 : 0))
+                                .opacity(0.8)
+                        }
+                    }
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(tint)
+                    .padding(.horizontal, 11)
+                    .frame(minHeight: 36)
+                    .background(hdrPillFill(verdict), in: Capsule())
+                    .overlay(Capsule().strokeBorder(hdrPillBorder(verdict), lineWidth: 1))
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("HDR")
+                .accessibilityValue(merged.hdrValue?.summary ?? "")
+                .accessibilityHint(merged.hdrValue == nil ? "" : (hdrDetailExpanded ? "Hide HDR detail" : "Show HDR detail"))
+                .transition(pillTransition)
+
+                if hdrDetailExpanded, let hv = merged.hdrValue {
+                    Text(hv.summary)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(tint)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color.black.opacity(0.78), in: Capsule())
+                        .overlay(Capsule().strokeBorder(tint.opacity(0.4), lineWidth: 1))
+                        .allowsHitTesting(false)
+                        .transition(.opacity.combined(with: .move(edge: .top)).combined(with: .scale(scale: 0.94, anchor: .topLeading)))
+                }
+            }
+
+            if hdrOverlay == .none || isMap {
+                Button { hdrOverlay = isMap ? .none : .map } label: {
+                    HStack(spacing: isMap ? 6 : 0) {
+                        Image(systemName: isMap ? "eye.fill" : "eye")
+                            .font(.caption.weight(.bold))
+                        if isMap {
+                            Text("Map")
+                                .font(.caption.weight(.bold))
+                                .transition(.opacity)
+                        }
+                    }
+                    .foregroundStyle(isMap ? Color.black : Color.white)
+                    .padding(.horizontal, isMap ? 12 : 0)
+                    .frame(minWidth: 36, minHeight: 36)
+                    .background(isMap ? Color.cyan : Color.black.opacity(0.75), in: Capsule())
+                    .overlay {
+                        if !isMap {
+                            Capsule().strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
+                        }
+                    }
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(isMap ? "Hide HDR contribution map" : "Show HDR contribution map")
+                .transition(pillTransition)
+            }
+
+            if hdrOverlay == .none || isClipped {
+                Button { hdrOverlay = isClipped ? .none : .clipped } label: {
+                    HStack(spacing: isClipped ? 6 : 0) {
+                        Image(systemName: isClipped ? "exclamationmark.triangle.fill" : "exclamationmark.triangle")
+                            .font(.caption.weight(.bold))
+                        if isClipped {
+                            Text("Clipped")
+                                .font(.caption.weight(.bold))
+                                .transition(.opacity)
+                        }
+                    }
+                    .foregroundStyle(Color.white)
+                    .padding(.horizontal, isClipped ? 12 : 0)
+                    .frame(minWidth: 36, minHeight: 36)
+                    .background(isClipped ? Color.red : Color.black.opacity(0.75), in: Capsule())
+                    .overlay {
+                        if !isClipped {
+                            Capsule().strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
+                        }
+                    }
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(isClipped ? "Hide 0 EV clipped overlay" : "Show where 0 EV clipped")
+                .transition(pillTransition)
+            }
+
+            if !isHoldingCompare && hdrOverlay != .none {
+                HStack(spacing: 8) {
+                    if isMap {
+                        Label("-EV hi", systemImage: "circle.fill").foregroundStyle(.orange)
+                        Label("+EV sh", systemImage: "circle.fill").foregroundStyle(.cyan)
+                    } else {
+                        Label("Blown", systemImage: "circle.fill").foregroundStyle(.red)
+                        Label("Crushed", systemImage: "circle.fill").foregroundStyle(.blue)
+                    }
+                }
+                .font(.caption2.weight(.bold))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Color.black.opacity(0.8), in: Capsule())
+                .overlay(Capsule().strokeBorder(Color.white.opacity(0.12), lineWidth: 1))
+                .allowsHitTesting(false)
+                .transition(.opacity.combined(with: .move(edge: .top)).combined(with: .scale(scale: 0.94, anchor: .topLeading)))
+            }
         }
+        .animation(reduceMotion ? nil : .spring(duration: 0.32, bounce: 0.14), value: hdrOverlay)
+        .animation(reduceMotion ? nil : .spring(duration: 0.28, bounce: 0.14), value: hdrDetailExpanded)
     }
 
     private func hdrValueColor(_ verdict: String) -> Color {
         switch verdict {
         case "worth": return .green
         case "caution": return .orange
-        default: return .secondary
+        default: return Color(.systemGray2)
+        }
+    }
+
+    private func hdrPillFill(_ verdict: String) -> Color {
+        switch verdict {
+        case "worth": return Color(red: 8 / 255, green: 24 / 255, blue: 14 / 255).opacity(0.78)
+        case "caution": return Color(red: 28 / 255, green: 19 / 255, blue: 6 / 255).opacity(0.8)
+        default: return Color(white: 0.08).opacity(0.78)
+        }
+    }
+
+    private func hdrPillBorder(_ verdict: String) -> Color {
+        switch verdict {
+        case "worth": return Color.green.opacity(0.52)
+        case "caution": return Color.orange.opacity(0.55)
+        default: return Color.gray.opacity(0.42)
         }
     }
 }
