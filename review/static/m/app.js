@@ -33,7 +33,8 @@ const S = {
 /* ---------------------------------------------------------------- server */
 const img = (id, size) => '/m/api/img/' + id + '?s=' + size;
 const hdrRevision = key => key ? '&hdr=' + encodeURIComponent(key) : '';
-const viewImage = f => img(f.id, 'view') + (f.is_merged ? '&warm=0' : '') + hdrRevision(f.hdr_key);
+const panoRevision = f => f.pano_key ? '&pano=' + encodeURIComponent(f.pano_key) : '';
+const viewImage = f => img(f.id, 'view') + (f.is_merged ? '&warm=0' : '') + hdrRevision(f.hdr_key) + panoRevision(f);
 const dayPath = day => day.split('/').map(encodeURIComponent).join('/');
 function newId() {
   const b = new Uint8Array(12);
@@ -431,6 +432,10 @@ function decide(a, stars) {   // stars: from the star row, keeping the photo wit
   if (s.merged) {
     if (a === 'all') return;   // A is a burst shortcut. Source presets require an explicit save.
     const id = s.frames[0].id;
+    if (s.merged.kind === 'pano' && a === 'keep') {
+      const kept = panoKeepers(s), rates = Object.fromEntries(kept.map(f => [f.id,frameMark(f).stars]));
+      return commitMerged(s, new Set([id,...kept.map(f => f.id)]), {...rates,[id]:stars}, 'card');
+    }
     return commitMerged(s, new Set(a === 'keep' ? [id] : []), { [id]: stars }, 'card');
   }
   if (a === 'reject') {
@@ -498,9 +503,17 @@ function noteAR(id, im) { if (im.naturalWidth && im.naturalHeight) AR[id] = im.n
 document.addEventListener('load', e => { const t = e.target; if (t.tagName === 'IMG' && t.dataset.fid) noteAR(t.dataset.fid, t); }, true);
 const photo = (f, inner) => '<div class="photo" data-fid="' + f.id + '"><img src="' + viewImage(f) + '" alt="' + esc(f.file) +
   '" draggable="false" data-fid="' + f.id + '">' + (inner || '') + '</div>';
-const thumb = (f, cls) => '<img src="' + img(f.id, 'thumb') + '" alt="" data-fid="' + f.id + '"' + (cls ? ' class="' + cls + '"' : '') + ' loading="lazy">';
+const thumb = (f, cls) => '<img src="' + img(f.id, 'thumb') + panoRevision(f) + '" alt="" data-fid="' + f.id + '"' + (cls ? ' class="' + cls + '"' : '') + ' loading="lazy">';
 function fitPhoto(p) {
-  const box = p.parentElement, W = box.clientWidth, H = box.clientHeight, ar = AR[p.dataset.fid] || 1.5;
+  const box = p.parentElement, W = box.clientWidth, H = box.clientHeight;
+  const stack = S.stacks[S.cursor], crop = box.classList.contains('card') && stack?.merged?.pano?.crop;
+  let ar = AR[p.dataset.fid] || 1.5;
+  if (crop && !panoFull.has(stack.lead)) {
+    const [x,y,w,h] = crop;
+    ar *= w/h;
+    p.style.overflow = 'hidden';
+    Object.assign($('img',p).style, {position:'absolute',width:100/w+'%',height:100/h+'%',left:-x*100/w+'%',top:-y*100/h+'%'});
+  }
   if (!W || !H) return;
   let w = W, h = W / ar;
   if (h > H) { h = H; w = H * ar; }
@@ -846,13 +859,112 @@ function hdrDetails(hv) {
     (data.excluded_count ? '<small>Skipped for alignment · ' + Number(data.excluded_count) + '</small>' : '') + '</details>';
 }
 
+const panoFull = new Set();
+let stopPano = null;
+function panoKeepers(s) {
+  return s.frames.slice(1).filter(f => ['hero','keep'].includes(frameMark(f)?.v));
+}
+function panoNote(s) {
+  const n = s.frames.length-1, k = panoKeepers(s).length;
+  return '<div class="pano-note">Keep or rate saves the panorama' +
+    (k ? ' and ' + k + ' selected RAW' + (k===1?'':'s') : '') +
+    (k<n ? ' · Rejects ' + (n-k) + ' RAW' + (n-k===1?'':'s') : '') + '</div>';
+}
+function panoActions(s) {
+  const p = s.merged.pano, busy = ['queued','running'].includes(p.job);
+  const warning = p.weak.length ? p.weak.map(id => {
+    const i = s.frames.findIndex(f => f.id === id);
+    return '<button class="warn" data-act="weak-source" data-i="'+i+'">Weak match · Check RAW '+i+'</button>';
+  }).join('') : '';
+  const details = [p.used && p.used+' of '+(s.frames.length-1)+' RAWs used',p.projection,
+    p.width && p.height && p.width+' × '+p.height,p.full && 'Full resolution'].filter(Boolean);
+  const job = {queued:'Queued',running:'Rendering…',failed:'Retry render'}[p.job] || 'Re-stitch';
+  return '<div class="pano-actions"><button class="merge-pill" data-act="pano-inspect">Inspect panorama</button>' +
+    (p.crop ? '<button data-act="pano-crop">'+(panoFull.has(s.lead)?'Show crop':'Full canvas')+'</button>' : '') +
+    warning + (p.retry ? '<button data-act="pano-render" '+(busy?'disabled':'')+'>'+job+'</button>' : '') +
+    '<small>'+esc(details.join(' · '))+'</small>' +
+    (p.fallback || p.job==='failed' ? '<small class="warn">'+
+      (p.job==='failed'?'Render failed. Previous DNG kept.':'Backup stitcher used · Check coverage')+'</small>' : '') +
+    '</div>';
+}
+function panoRender(s) {
+  const p = s.merged.pano, dialog = document.createElement('dialog');
+  dialog.className = 'pano-retry';
+  dialog.setAttribute('aria-labelledby','retry-title');
+  dialog.innerHTML = '<h2 id="retry-title">Re-stitch panorama</h2><p>Select at least 3 overlapping RAWs. This selection won’t change your keepers.</p><section>' +
+    s.frames.slice(1).map(f => '<label><input type="checkbox" value="'+f.id+'" '+(p.included.includes(f.id)?'checked':'')+'>'+
+      thumb(f)+esc(f.file)+(p.weak.includes(f.id)?'<small class="warn">Weak match</small>':'')+'</label>').join('') +
+    '</section><label><input type="checkbox" name="full" '+(p.full?'checked':'')+'>Full resolution · slower, larger DNG</label>' +
+    '<p role="status">A successful render replaces the staged DNG. Source files remain unchanged.</p>'+
+    '<footer><button>Cancel</button><button class="submit">Queue render</button></footer>';
+  document.body.append(dialog);
+  const go = $('.submit',dialog), cancel = $('footer button',dialog);
+  const selected = () => [...dialog.querySelectorAll('section input:checked')].map(e => +e.value);
+  cancel.onclick = () => dialog.close();
+  dialog.onclose = () => dialog.remove();
+  dialog.onchange = () => { go.disabled = selected().length<3; };
+  go.onclick = async () => {
+    go.disabled = cancel.disabled = true;
+    dialog.oncancel = e => e.preventDefault();
+    dialog.onchange = null;
+    for (const input of dialog.querySelectorAll('input')) input.disabled = true;
+    const r = await write('POST','/m/api/pano/'+s.lead,{revision:p.revision,included:selected(),full:$('[name=full]',dialog).checked});
+    if (!r?.ok) {
+      $('[role=status]',dialog).textContent = r ? await errorOf(r) : 'Could not confirm. Reopen the day to check.';
+      cancel.disabled = false;
+      cancel.textContent = 'Close';
+      dialog.oncancel = null;
+      return;
+    }
+    dialog.close();
+    p.job = 'queued';
+    if (S.stacks[S.cursor]===s) draw();
+  };
+  dialog.showModal();
+}
+let pollTimer;
+function watchPano(s) {
+  const p = s?.merged?.pano;
+  if (!['running','queued'].includes(p?.job)) return;
+  const current = () => S.screen==='cull' && S.stacks[S.cursor]===s;
+  pollTimer = setTimeout(async () => {
+    try {
+      const {state} = await getJSON('/m/api/pano/'+s.lead);
+      if (!current()) return;
+      if (state===p.job) { watchPano(s); return; }
+      if (state==='done') {
+        const body = await getJSON('/m/api/day/'+dayPath(S.day.day));
+        const updated = body.stacks.find(x => x.lead===s.lead);
+        if (!current()) return;
+        if (!updated?.merged?.pano) { toast('Panorama moved. Reopen the day.'); return; }
+        s.merged = updated.merged;
+        s.frames[0] = updated.frames[0];
+        delete AR[s.lead];
+        toast('New panorama ready');
+      } else p.job = state;
+      draw();
+    } catch { if (current()) watchPano(s); }
+  }, 8000);
+}
+function panoFocus(s,p) {
+  return top(backBtn('close-focus','Back'),esc(stem(s.merged.file)),p.width+' × '+p.height) +
+    '<div class="fz pano-focus" id="fz"><div class="pano-plane"><img alt=""><svg aria-hidden="true"></svg></div></div>'+
+    '<button class="pano-locator" aria-label="Move around the panorama"><img alt=""><span></span></button>'+
+    '<div class="pano-status" role="status">Loading detail…</div>'+
+    '<div class="pano-tools"><button data-tool="fit">Fit</button><button data-tool="actual">1:1</button>'+
+    (p.seams.length ? '<button data-tool="seams" aria-pressed="false">Seams</button><button data-tool="next">Next seam ›</button>' :
+      '<small>Seams unavailable for this render</small>')+'</div>'+
+    (S.focus.ret==='cull'?panoNote(s)+'<div class="foot"><button class="pb2" data-act="reject">Reject all '+s.frames.length+
+    '</button><button class="pb2 pri" data-act="keep">Keep panorama</button></div>':'');
+}
+
 function vCull() {
   const s = S.stacks[S.cursor], f = shown(s), st = status(s), n = S.stacks.length;
   const burst = isBurst(), sugg = s.kind === 'pano' || s.kind === 'bracket';
   const lrHere = st.src !== 'lr' && lrMark(f) ? '<span class="bd bd-lr">' + esc(lrWord(f)) + '</span>' : '';
   const hv = s.merged && s.merged.hdr_value;
   const compareId = s.merged && s.merged.kind === 'hdr' ? ((hv && hv.base_id) || (s.frames[1] && s.frames[1].id)) : null;
-  const badges = (s.merged ? '<button class="merge-pill" data-act="picker">' + mergeTag(s) + ' RAWs ▸</button>' +
+  const badges = (s.merged?.pano ? '' : s.merged ? '<button class="merge-pill" data-act="picker">' + mergeTag(s) + ' RAWs ▸</button>' +
       (hv ? hdrDetails(hv) : '') +
       (compareId ? '<button class="merge-pill compare-0ev" data-base-id="' + compareId + '">Hold 0 EV</button>' +
         '<button class="merge-pill hdr-map-btn" data-act="toggle-hdr-map" data-hdr-id="' + s.merged.id + '" aria-pressed="false">Map</button>' +
@@ -881,13 +993,14 @@ function vCull() {
     '<div class="prog"><i style="width:' + (doneCount() / n * 100).toFixed(1) + '%"></i></div>' + budgetBar() +
     '<div class="stage" id="stage"><div class="' + cls + '">' +
       photo(f, afBox(f) + stLine(s, st) + '<div class="badges">' + badges + '</div>') + '</div>' + band + '</div>' +
-    '<div class="rcol">' + (burst ? '' : starRow(st.done && st.v !== 'reject' ? (frameMark(f) || {}).stars || 0 : 0)) +
+    (s.merged?.pano ? panoActions(s) : '') +
+    '<div class="rcol">' + (s.merged?.kind==='pano' ? panoNote(s) : '') + (burst ? '' : starRow(st.done && st.v !== 'reject' ? (frameMark(f) || {}).stars || 0 : 0)) +
     '<div class="bar"><button class="pb pb-rej' + on('reject') + '" data-act="reject">' + IC.x + '<span>Reject</span></button>' +
       '<button class="pb pb-undo" data-act="undo"' + (S.hist.length ? '' : ' disabled') + '>' + IC.undo + '<span>Undo</span></button>' +
       (s.merged ? '<button class="pb pb-sources" data-act="picker">' + IC.stack + '<span>Sources (' + (s.frames.length - 1) + ')</span></button>'
         : burst ? '<button class="pb pb-all' + (sugg && !st.done ? ' sugg' : '') + on('keep-all') + '" data-act="keep-all">' + IC.stack + '<span>Keep all ' + s.frames.length + '</span></button>' : '') +
       (burst ? '<button class="pb pb-keep' + on('keep') + '" data-act="choose">' + IC.stack + '<span>Choose</span></button></div>'
-        : '<button class="pb pb-keep' + on('keep') + on('hero') + '" data-act="keep">' + IC.check + '<span>Keep</span></button></div>') + '</div>' +
+        : '<button class="pb pb-keep' + on('keep') + on('hero') + '" data-act="keep">' + IC.check + '<span>'+(s.merged?.kind==='pano'?'Keep pano':'Keep')+'</span></button></div>') + '</div>' +
     '<div class="hint">' + (burst ? 'P choose · A keep all' : 'P keep · 1–5 stars') + (s.merged ? ' · B sources' : '') + ' · X reject · ← → browse · Z focus</div>';
 }
 
@@ -899,6 +1012,7 @@ function sourceFooter(fr, sel, baseId) {
     : k ? 'Keep merged + ' + raws : 'Keep merged (reject ' + n + ' RAWs)';
   return '<div class="pk-presets">' +
     '<button class="pb2" data-act="merged-only" aria-pressed="' + (merged && !k) + '">Merged only (default)</button>' +
+    (S.stacks[S.cursor].merged.kind==='pano' ? '<button class="pb2" data-act="both" aria-pressed="'+(sel.size===fr.length)+'">Keep both</button>' : '') +
     (baseId ? '<button class="pb2" data-act="base-only" aria-pressed="' + (sel.size === 1 && sel.has(baseId)) + '">Base only</button>' : '') +
     '<button class="pb2" data-act="raws-only" aria-pressed="' + (!merged && k === n) + '">Keep all ' + n + ' RAWs (manual LR)</button></div>' +
     '<div class="foot"><button class="pb2 pri' + (sel.size ? '' : ' danger') + '" data-act="pk-keep">' + label + '</button></div>';
@@ -924,7 +1038,7 @@ function vStrip() {
   }).join('');
   return top('<button class="tbtn" data-act="close-picker">Cancel</button>', title, 'Tick the keepers') +
     '<div class="pk-main" id="pk-main"><div class="pk-box">' + photo(f, afBox(f)) + '</div>' +
-      '<div class="pk-bd">' + (f.id === s.lead ? '<span class="bd bd-dot">' + leadTag + '</span>' : '') + f.badges.map(b => '<span class="bd">' + esc(b) + '</span>').join('') + lrBadge + '</div>' +
+      '<div class="pk-bd">' + (s.merged?.pano?.weak.includes(f.id) ? '<span class="bd bd-dot">Weak alignment</span>' : '') + (f.id === s.lead ? '<span class="bd bd-dot">' + leadTag + '</span>' : '') + f.badges.map(b => '<span class="bd">' + esc(b) + '</span>').join('') + lrBadge + '</div>' +
       (m ? '<span class="pk-flag ' + m.v + '">' + esc(m.text) + (m.stars ? ' ' + starText(m.stars) : '') + '</span>' : '') +
       '<button class="pk-tick' + (on ? ' on' : '') + '" data-act="tick" aria-pressed="' + on + '" aria-label="Keep ' + esc(f.file) + '">' + IC.check + '</button>' +
       '<span class="pk-id">' + esc(stem(f.file)) + (f.ev_label ? ' · ' + esc(f.ev_label) : '') + ' · ' + (pk.view + 1) + '/' + fr.length + '</span></div>' +
@@ -953,6 +1067,8 @@ function openFocus(id, u, v, ev = 0) {
 // picker on this frame rather than keeping it and rejecting the rest unseen.
 function vFocus() {
   const f = frameById(S.focus.id), fromCard = S.focus.ret === 'cull', m = frameMark(f);
+  const s = S.stacks[S.cursor], p = s?.merged?.pano;
+  if (p?.width && p.height && f.id===s.lead) return panoFocus(s,p);
   const atAF = f.af && Math.abs(f.af[0] - S.focus.u) < 1e-3 && Math.abs(f.af[1] - S.focus.v) < 1e-3;
   return top(backBtn('close-focus', 'Back'), 'Focus · ' + stem(f.file), (f.hdr_key ? 'Matched HDR and base · 1:1' : atAF ? 'At the camera’s AF point' : '1:1 from the RAW') + ' · drag to look around') +
     (m ? '<div class="fz-st ' + m.v + '">' + (m.v === 'reject' ? '✕ ' : '✓ ') + esc(m.text) + (m.stars ? ' ' + starText(m.stars) : '') + '</div>' : '') +
@@ -969,6 +1085,11 @@ function vFocus() {
 function loadFocus() {
   const box = $('#fz', view);
   if (!box) return;
+  if (box.classList.contains('pano-focus')) {
+    const s = S.stacks[S.cursor];
+    stopPano = window.panoViewer(box,s.merged.pano,S.focus,viewImage(s.frames[0]),getCrop,keepCrops);
+    return;
+  }
   const im = $('img', box), load = $('.fz-load', box), r = box.getBoundingClientRect();
   const dpr = Math.min(3, window.devicePixelRatio || 1);
   const w = Math.min(2400, Math.round(r.width * dpr * 1.6)), h = Math.min(2400, Math.round(r.height * dpr * 1.6));
@@ -1171,6 +1292,8 @@ function bindLarge() {
 }
 
 function draw() {
+  clearTimeout(pollTimer);
+  if (stopPano) { stopPano(); stopPano = null; }
   setCompare0EV(false);
   const perfT = performance.now();
   rememberStrip();
@@ -1198,6 +1321,7 @@ function draw() {
     else view.focus({ preventScroll: true });
   }
   if (scr === 'cull') {
+    watchPano(S.stacks[S.cursor]);
     bindStage();
     loadBand();
     setTimeout(prefetch, 80);
@@ -1229,7 +1353,8 @@ function layoutWide() {
   rail.className = 'detail-rail'; rail.setAttribute('aria-label', 'Photo details');
   rail.innerHTML = details.head;
   const badges = $('.badges, .pk-bd', view);
-  if (s.merged && !picking) {
+  if (s.merged?.pano && !picking) rail.append($('.pano-actions',view));
+  else if (s.merged && !picking) {
     const pill = $('.merge-pill', badges).cloneNode(true);
     pill.classList.add('on-photo');
     badges.before(pill);
@@ -1482,6 +1607,7 @@ function showKeys() {
   $('[data-act="close-sheet"]', el).focus();
 }
 function onKey(e) {
+  if (document.querySelector('.pano-retry[open]')) return;
   const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
   if (e.target.closest('input, textarea, select, [contenteditable="true"]')) return;
   if (e.ctrlKey || e.metaKey || e.altKey) {
@@ -1759,8 +1885,9 @@ const isBurst = () => { const s = S.stacks[S.cursor]; return !!s && !s.merged &&
 function openPicker(fromStart, at) {
   const s = S.stacks[S.cursor];
   if (!s || s.frames.length < 2) return;
-  const picked = s.frames.filter(f => isPick(S.dec[f.id])), rate = {};
-  for (const f of picked) if (S.dec[f.id].stars > 0) rate[f.id] = S.dec[f.id].stars;
+  const picked = s.frames.filter(f => s.merged?.kind==='pano' ?
+    ['hero','keep'].includes(frameMark(f)?.v) : isPick(S.dec[f.id])), rate = {};
+  for (const f of picked) if (frameMark(f)?.stars) rate[f.id] = frameMark(f).stars;
   if (s.merged && !status(s).done) picked.push(s.frames[0]);
   const open = at != null ? at : fromStart ? s.lead : shown(s).id;
   S.picker = { sel: new Set(picked.map(f => f.id)), view: Math.max(0, s.frames.findIndex(f => f.id === open)), rate };
@@ -1774,6 +1901,12 @@ document.addEventListener('click', e => {
   if (!b || b.disabled) return;
   const a = b.dataset.act, s = S.stacks[S.cursor];
   switch (a) {
+    case 'pano-inspect': return openFocus(s.lead,.5,.5);
+    case 'pano-crop':
+      if (panoFull.has(s.lead)) panoFull.delete(s.lead); else panoFull.add(s.lead);
+      return draw();
+    case 'weak-source': return openPicker(false,s.frames[+b.dataset.i].id);
+    case 'pano-render': return panoRender(s);
     case 'open-day': {
       const f = S.like ? S.like.found : S.daySearch.trim() ? S.found : null, h = f && f.days.find(x => x.day === b.dataset.day);
       return openDay(b.dataset.day, h && h.match_ids.length ? { ids: h.match_ids, label: S.like ? 'photos like ' + S.like.name : '“' + S.daySearch.trim() + '”' } : null);
@@ -1840,8 +1973,8 @@ document.addEventListener('click', e => {
       S.picker.sel = new Set([s.frames[i].id]);
       return stripView(i);
     }
-    case 'merged-only': case 'raws-only': {
-      const frames = a === 'merged-only' ? s.frames.slice(0, 1) : s.frames.slice(1);
+    case 'both': case 'merged-only': case 'raws-only': {
+      const frames = a === 'both' ? s.frames : a === 'merged-only' ? s.frames.slice(0, 1) : s.frames.slice(1);
       S.picker.sel = new Set(frames.map(f => f.id));
       return draw();
     }

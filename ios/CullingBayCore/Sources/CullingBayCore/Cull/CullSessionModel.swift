@@ -628,12 +628,36 @@ public final class CullSessionModel {
             stack.frames.map { CullChange(id: $0.id, flag: .pick, note: "", via: .card) })
     }
 
+    private var panoramaSources: [Frame] {
+        guard let stack = currentStack, stack.merged?.kind == "pano" else { return [] }
+        return stack.frames.dropFirst().filter {
+            guard let mark = board.frameMark($0) else { return false }
+            return mark.verdict != .reject
+        }
+    }
+
+    public var panoramaNote: String? {
+        guard let merge = currentStack?.merged, merge.kind == "pano" else { return nil }
+        let kept = panoramaSources.count
+        let rejected = merge.sourceCount - kept
+        var note = "Keep or rate saves the panorama"
+        if kept > 0 { note += " and \(kept) selected RAW\(kept == 1 ? "" : "s")" }
+        if rejected > 0 { note += " · Rejects \(rejected) RAW\(rejected == 1 ? "" : "s")" }
+        return note
+    }
+
     /// Keeps the frame on the card, with `stars` (1 to 5) if given, and moves on. On a burst
     /// the other frames are rejected with a note naming the kept one.
     public func keep(stars: Int? = nil) {
         guard screen == .cards, let stack = currentStack else { return }
         let frame = board.shown(stack)
-        keepFrames(of: stack, [frame], rates: stars.flatMap { (1...5).contains($0) ? [frame.id: $0] : nil }, via: .card)
+        let sources = panoramaSources
+        var rates: [Int: Int] = [:]
+        for source in sources {
+            if let rating = board.frameMark(source)?.stars, rating > 0 { rates[source.id] = rating }
+        }
+        if let stars, (1...5).contains(stars) { rates[frame.id] = stars }
+        keepFrames(of: stack, [frame] + sources, rates: rates, via: .card)
     }
 
     // MARK: Burst picker

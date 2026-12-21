@@ -367,11 +367,12 @@ public actor CullingBayClient {
 
     // MARK: URL builders
 
-    public nonisolated func imageURL(id: Int, size: ImageSize, hdr: String? = nil) -> URL {
+    public nonisolated func imageURL(id: Int, size: ImageSize, hdr: String? = nil, pano: String? = nil) -> URL {
         switch size {
         case .thumb, .view:
             return URLBuilding.url(
-                base: baseURL, path: "/m/api/img/\(id)", query: [("s", size.rawValue)] + (hdr.map { [("hdr", $0)] } ?? []))
+                base: baseURL, path: "/m/api/img/\(id)", query: [("s", size.rawValue)] + (hdr.map { [("hdr", $0)] } ?? [])
+                    + (pano.map { [("pano", $0), ("warm", "0")] } ?? []))
         case .large:
             return URLBuilding.url(
                 base: baseURL, path: "/m/api/export/\(id)", query: [("s", "large")])
@@ -390,7 +391,7 @@ public actor CullingBayClient {
     /// 0...1); `width`/`height` are source pixels (clamped to 64...2400 and rounded). Optional `ev`
     /// shifts RAW decode exposure in stops (-2...3) for highlight/shadow inspection.
     public nonisolated func cropURL(
-        id: Int, centerX: Double, centerY: Double, width: Double, height: Double, ev: Double = 0, hdr: String? = nil
+        id: Int, centerX: Double, centerY: Double, width: Double, height: Double, ev: Double = 0, hdr: String? = nil, pano: String? = nil
     ) -> URL {
         let x = URLBuilding.clamp(centerX, 0...1)
         let y = URLBuilding.clamp(centerY, 0...1)
@@ -401,6 +402,7 @@ public actor CullingBayClient {
             ("w", String(w)), ("h", String(h)),
         ]
         if let hdr { query.append(("hdr", hdr)) }
+        if let pano { query.append(("pano", pano)) }
         let clampedEV = URLBuilding.clamp(ev, -2.0...3.0)
         if abs(clampedEV) >= 0.05 {
             query.append(("ev", String(format: "%.1f", clampedEV)))

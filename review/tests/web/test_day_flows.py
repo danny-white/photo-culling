@@ -29,6 +29,17 @@ class Lightroom(BrowserCase):
         self.assertIn("Picked in Lightroom", self.text(".detail-rail .stline"))
 
     def test_brackets_and_the_budget(self):
+        # Exercise unmerged brackets even after the ingest worker has staged their HDRs.
+        def unmerged(route):
+            body = route.fetch().json()
+            for stack in body["stacks"][3:5]:
+                if stack.get("merged"):
+                    stack["frames"] = [f for f in stack["frames"] if not f.get("is_merged")]
+                    stack["lead"] = stack["merged"]["hdr_value"]["base_id"]
+                    stack["merged"] = None
+            route.fulfill(json=body)
+
+        self.page.route("**/m/api/day/" + DAY, unmerged)
         self.server.lightroom(*CATALOG)
         self.open_day()
         self.key("p")                                   # stack 0 kept: 4 of 5

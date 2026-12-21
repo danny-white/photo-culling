@@ -15,6 +15,7 @@ struct CullCardsView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let session: CullSessionModel
     @State private var chrome = true
+    @State private var fullCanvas = false
     @State private var arrival = CullArrival.decided
     /// The photo the (i) sheet is open for: the frame the card showed when the button was tapped.
     @State private var detailsFor: PhotoInfoTarget?
@@ -23,6 +24,11 @@ struct CullCardsView: View {
         VStack(spacing: 0) {
             if chrome { topBar }
             stage
+                .onChange(of: session.currentStack?.lead) { _, _ in fullCanvas = false }
+            if chrome, let stack = session.currentStack, let pano = stack.merged?.pano {
+                PanoramaActions(session: session, stack: stack, pano: pano, fullCanvas: $fullCanvas)
+                    .id(pano.revision)
+            }
             if let card = session.card, chrome {
                 // The line stays centred and one line tall. The 44 pt button stands on its end and
                 // reaches up over the photo's edge, not down: the star row is right below, and a
@@ -45,6 +51,9 @@ struct CullCardsView: View {
                         .foregroundStyle(.secondary)
                         .padding(.trailing, 4)
                     }
+                if let note = session.panoramaNote {
+                    Text(note).font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                }
                 CullControlsView(session: session, card: card)
                     .padding(.bottom, 4)
             }
@@ -89,9 +98,9 @@ struct CullCardsView: View {
         ZStack {
             if let card = session.card {
                 CullCardPage(
-                    card: card,
-                    viewURL: services.client.imageURL(id: card.frame.id, size: .view, hdr: card.stack.merged?.hdrValue?.inspection?.key),
-                    thumbURL: services.client.imageURL(id: card.frame.id, size: .thumb),
+                    card: card, crop: fullCanvas ? nil : card.stack.merged?.pano?.safeCrop,
+                    viewURL: services.client.imageURL(id: card.frame.id, size: .view, hdr: card.stack.merged?.hdrValue?.inspection?.key, pano: card.stack.merged?.pano?.revision),
+                    thumbURL: services.client.imageURL(id: card.frame.id, size: .thumb, pano: card.stack.merged?.pano?.revision),
                     chrome: chrome,
                     onToggleChrome: toggleChrome,
                     onDecide: { decide(card.stack.id, $0) },
@@ -99,7 +108,7 @@ struct CullCardsView: View {
                     canGoPrevious: session.cursor > 0,
                     onFocus: { session.openFocus(tapped: $0) },
                     inspect: { session.openFocus(region: $0) })
-                    .id(card.frame.id)
+                    .id("\(card.frame.id)-\(card.stack.merged?.pano?.revision ?? "")")
                     .transition(transition)
             }
         }
@@ -170,7 +179,7 @@ struct CullCardsView: View {
         var wanted: [(url: URL, pixels: Int)] = []
         for stack in session.stacks.dropFirst(session.cursor + 1).prefix(2) {
             let frame = Self.shownFrame(of: stack, decisions: session.decisions)
-            wanted.append((client.imageURL(id: frame.id, size: .view, hdr: stack.merged?.hdrValue?.inspection?.key), ImagePixels.view))
+            wanted.append((client.imageURL(id: frame.id, size: .view, hdr: stack.merged?.hdrValue?.inspection?.key, pano: stack.merged?.pano?.revision), ImagePixels.view))
             if stack.frames.count > 1 {
                 for member in stack.frames.prefix(6) {
                     wanted.append((client.imageURL(id: member.id, size: .thumb), ImagePixels.thumb))

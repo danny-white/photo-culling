@@ -51,13 +51,19 @@ public final class CullPickerModel {
     init(stack: Stack, board: CullBoard, fromStart: Bool, warmer: CullWarmer? = nil) {
         self.stack = stack
         self.warmer = warmer
-        let picked = stack.frames.filter { CullBoard.isPick(board.decisions[$0.id]) }
+        let picked = stack.frames.filter {
+            if stack.merged?.kind == "pano", let mark = board.frameMark($0) { return mark.verdict != .reject }
+            return CullBoard.isPick(board.decisions[$0.id])
+        }
         frames = stack.frames.enumerated().map { index, frame in
             var badges: [CullBadge] = []
             let sharpest = stack.merged == nil && frame.id == stack.lead
             if sharpest { badges.append(CullBadge(text: "Sharpest", style: .hint)) }
             if index == 0, let merged = stack.merged {
                 badges.append(CullBadge(text: merged.label, style: .measured))
+            }
+            if stack.merged?.pano?.weak.contains(frame.id) == true {
+                badges.append(CullBadge(text: "Weak alignment", style: .hint))
             }
             badges += frame.badges.map { CullBadge(text: $0, style: .measured) }
             let mark = board.frameMark(frame)
@@ -70,7 +76,7 @@ public final class CullPickerModel {
         selected = Set(picked.map(\.id))
         // The star row shows the stars a kept frame has, so they are what a keep saves.
         rates = Dictionary(uniqueKeysWithValues: picked.compactMap { frame in
-            board.decisions[frame.id]?.stars.flatMap { $0 > 0 ? (frame.id, $0) : nil }
+            board.frameMark(frame).map { $0.stars }.flatMap { $0 > 0 ? (frame.id, $0) : nil }
         })
         let opening = fromStart ? stack.lead : board.shown(stack).id
         viewIndex = stack.frames.firstIndex { $0.id == opening } ?? 0
@@ -117,6 +123,11 @@ public final class CullPickerModel {
     public var viewedStars: Int { rates[viewed.id] ?? 0 }
 
     // MARK: Keeping
+
+    public func selectBoth() {
+        guard stack.merged?.kind == "pano" else { return }
+        selected = Set(stack.frames.map(\.id))
+    }
 
     public func selectMergedOnly() {
         guard stack.merged != nil, let first = stack.frames.first else { return }

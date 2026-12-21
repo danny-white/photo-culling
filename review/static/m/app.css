@@ -284,3 +284,36 @@ html:not(.wide) #app{padding-bottom:env(safe-area-inset-bottom)}
 .hdr-details summary .warning{color:var(--hint)}
 html:not(.wide) .photo .badges:has(.hdr-details){max-width:min(290px,calc(100% - 16px));max-height:calc(100% - 16px);overflow:auto}
 html:not(.wide) .photo .badges:has(.hdr-details) .merge-pill{min-height:44px;padding:0 9px}
+
+/* Panorama review */
+.pano-actions,.pano-tools{display:flex;align-items:center;justify-content:center;flex-wrap:wrap;gap:6px;padding:6px 10px}
+.pano-actions button,.pano-tools button,.pano-retry button{border:1px solid var(--line);border-radius:8px;background:var(--panel);color:var(--accent);font-weight:600;font-size:13px;min-height:44px;padding:6px 11px;cursor:pointer}
+.pano-actions .warn,.pano-status.warn,.pano-retry .warn{color:var(--hint)}
+.pano-actions button:hover,.pano-tools button:hover,.pano-tools [aria-pressed=true]{border-color:var(--accent)}
+.pano-actions button:disabled,.pano-retry button:disabled{opacity:.55;cursor:default}
+.pano-actions small,.pano-note,.pano-status{display:block;width:100%;font-size:12px;color:var(--muted);text-align:center}
+.pano-note{padding:4px 6px}
+.pano-actions small{line-height:1.55}
+.wide .pano-actions{justify-content:flex-start;padding:0}
+.wide .pano-actions small,.wide .pano-note{text-align:left}
+.wide .pano-actions button{min-height:34px;background:var(--raise);padding:6px 10px}
+.pano-focus{cursor:grab;touch-action:none}
+.pano-focus:active{cursor:grabbing}
+.pano-plane{position:absolute;transform-origin:0 0;pointer-events:none}
+.pano-plane>img:first-child,.pano-plane svg{width:100%;height:100%}
+.pano-plane svg{position:absolute;inset:0;display:none;fill:none;stroke:#ffdb68;filter:drop-shadow(0 0 1px black)}
+.pano-plane svg.visible{display:block}
+.pano-plane polyline{vector-effect:non-scaling-stroke;stroke-width:2}
+.pano-locator{position:relative;display:block;margin:8px auto 4px;width:min(240px,54vw);min-height:44px;padding:0;border:0;cursor:crosshair;background:black}
+.pano-locator img{display:block;width:100%}
+.pano-locator span{position:absolute;border:2px solid white;box-shadow:0 0 0 1px black}
+.pano-retry{color:var(--ink);background:var(--panel);border:1px solid var(--line);border-radius:12px;width:min(460px,95vw);padding:18px;max-height:92dvh}
+.pano-retry::backdrop{background:#000b}
+.pano-retry h2{font-size:18px;margin:0}
+.pano-retry p{color:var(--muted);font-size:13px}
+.pano-retry label{display:flex;min-height:44px;align-items:center;gap:10px}
+.pano-retry input{width:20px;height:20px;accent-color:var(--accent)}
+.pano-retry img{width:54px;height:42px;object-fit:contain}
+.pano-retry section{max-height:44dvh;overflow:auto;background:var(--bg);padding:6px}
+.pano-retry footer{display:flex;justify-content:space-between;gap:8px}
+.pano-retry .submit{background:var(--accent);color:var(--on-accent)}

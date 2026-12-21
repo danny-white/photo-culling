@@ -14,6 +14,11 @@ struct CullFocusView: View {
     /// The current page's zoom. A new one for each frame, so a page starts from fit, and the one
     /// being left can still be read for linked zoom as it steps.
     @State private var zoom = ViewerZoomModel()
+    @State private var showSeams = false
+    private var pano: PanoramaReview? {
+        guard let merged = session.currentStack?.merged, focus.frame.id == merged.id else { return nil }
+        return merged.pano
+    }
     /// Whether the page has put itself at its start yet, so there is a zoom worth carrying.
     @State private var placed = false
     /// Frames to step on by itself once the first page is in place: `-CBFocusStep`.
@@ -30,7 +35,7 @@ struct CullFocusView: View {
     var body: some View {
         VStack(spacing: 0) {
             CullDayHeader(title: focus.title, backTitle: "Back", onBack: { session.closeFocus() }) {
-                Text(focus.subtitle)
+                Text(pano == nil ? focus.subtitle : "Panorama · Drag to pan, pinch to zoom")
                     .lineLimit(2)
                     .multilineTextAlignment(.center)
             }
@@ -40,12 +45,19 @@ struct CullFocusView: View {
             }
             CullFocusPage(
                 focus: focus, frame: focus.frame, zoom: zoom, placed: $placed,
+                pano: pano, showSeams: showSeams,
                 evShift: evShift, compareBaseID: focus.compareBaseID,
-                viewURL: services.client.imageURL(id: focus.frame.id, size: .view, hdr: focus.isMergedHDR ? focus.inspection?.key : nil),
-                thumbURL: services.client.imageURL(id: focus.frame.id, size: .thumb),
+                viewURL: services.client.imageURL(id: focus.frame.id, size: .view, hdr: focus.isMergedHDR ? focus.inspection?.key : nil, pano: pano?.revision),
+                thumbURL: services.client.imageURL(id: focus.frame.id, size: .thumb, pano: pano?.revision),
                 onStep: step, onClose: { session.closeFocus() }
             )
             .id(focus.frame.id)
+            if let pano {
+                PanoramaNavigator(pano: pano, id: focus.frame.id, zoom: zoom, showSeams: $showSeams)
+                if focus.returnScreen == .cards, let note = session.panoramaNote {
+                    Text(note).font(.caption).foregroundStyle(.secondary)
+                }
+            }
             Text(focus.isMergedHDR
                 ? "Hold photo for base · Double-tap to go back."
                 : "Double-tap the photo to go back.")
@@ -202,6 +214,8 @@ private struct CullFocusPage: View {
     let focus: CullFocusModel
     let frame: Frame
     let zoom: ViewerZoomModel
+    let pano: PanoramaReview?
+    let showSeams: Bool
     @Binding var placed: Bool
     let evShift: Double
     let compareBaseID: Int?
@@ -228,12 +242,14 @@ private struct CullFocusPage: View {
 
     init(
         focus: CullFocusModel, frame: Frame, zoom: ViewerZoomModel, placed: Binding<Bool>,
-        evShift: Double, compareBaseID: Int?,
+        pano: PanoramaReview?, showSeams: Bool, evShift: Double, compareBaseID: Int?,
         viewURL: URL, thumbURL: URL, onStep: @escaping (Int) -> Void, onClose: @escaping () -> Void
     ) {
         self.focus = focus
         self.frame = frame
         self.zoom = zoom
+        self.pano = pano
+        self.showSeams = showSeams
         _placed = placed
         self.evShift = evShift
         self.compareBaseID = compareBaseID
@@ -331,6 +347,18 @@ private struct CullFocusPage: View {
                             height: fit.height * tile.normalizedRect.height)
                         .offset(x: fit.width * tile.normalizedRect.x, y: fit.height * tile.normalizedRect.y)
                 }
+            }
+            if showSeams, let pano {
+                Path { path in
+                    for line in pano.seams {
+                        for (index, point) in line.enumerated() where point.count == 2 {
+                            let p = CGPoint(x: point[0] * fit.width, y: point[1] * fit.height)
+                            if index == 0 { path.move(to: p) } else { path.addLine(to: p) }
+                        }
+                    }
+                }
+                .stroke(.yellow, lineWidth: 2 / zoom.scale)
+                .allowsHitTesting(false)
             }
         }
         .frame(width: fit.width, height: fit.height, alignment: .topLeading)
@@ -539,7 +567,7 @@ private struct CullFocusPage: View {
             return
         }
         let url = services.client.cropURL(id: frame.id, centerX: 0.5, centerY: 0.5,
-                                          width: 64, height: 64, hdr: inspectionKey)
+                                          width: 64, height: 64, hdr: inspectionKey, pano: pano?.revision)
         let timeout: TimeInterval = hasSaved ? 8 : 60
         let network = services.network
         do {
@@ -622,7 +650,7 @@ private struct CullFocusPage: View {
             for tile in missing {
                 let url = client.cropURL(
                     id: id, centerX: tile.centerX, centerY: tile.centerY,
-                    width: Double(tile.width), height: Double(tile.height), ev: ev, hdr: inspectionKey)
+                    width: Double(tile.width), height: Double(tile.height), ev: ev, hdr: inspectionKey, pano: pano?.revision)
                 let key = tileKey(tile.id, ev: ev)
                 group.addTask {
                     // Not kept decoded: a crop is large, and the compressed data is cached by the loader.
@@ -645,7 +673,7 @@ private struct CullFocusPage: View {
                 for tile in missingCompare {
                     let url = client.cropURL(
                         id: baseID, centerX: tile.centerX, centerY: tile.centerY,
-                        width: Double(tile.width), height: Double(tile.height), ev: ev, hdr: inspectionKey)
+                        width: Double(tile.width), height: Double(tile.height), ev: ev, hdr: inspectionKey, pano: pano?.revision)
                     let key = tileKey(tile.id, ev: ev)
                     group.addTask {
                         let loaded = try? await gate.run {

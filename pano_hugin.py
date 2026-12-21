@@ -261,7 +261,7 @@ def _stitch(arw_paths: list[Path], out_dng: Path, work: Path, half_size: bool) -
         cv2.imwrite(str(work / f"lin_{i:03d}.tif"), np.dstack([lin[..., ::-1], valid]).astype(np.float32))
         return float(np.percentile(lin.max(axis=-1), 99.9)), info, (w, h)
 
-    with ThreadPoolExecutor(min(DECODE_WORKERS, len(arw_paths))) as ex:
+    with ThreadPoolExecutor(min(DECODE_WORKERS, len(arw_paths)) if half_size else 1) as ex:
         decoded = list(ex.map(decode, range(len(arw_paths))))
     maps.clear()
     w, h = decoded[0][2]
@@ -319,15 +319,80 @@ def _stitch(arw_paths: list[Path], out_dng: Path, work: Path, half_size: bool) -
 
     pano = cv2.imread(str(work / "pano_lin.tif"), cv2.IMREAD_UNCHANGED)
     alpha = pano[..., 3] > 0 if pano.shape[-1] == 4 else None
-    pano = np.clip(pano[..., 2::-1].astype(np.float32), 0, 1)  # BGR(A) -> RGB
+    pano = pano[..., 2::-1]  # BGR(A) view. The DNG writer clips one strip at a time.
     if alpha is not None:
         pano[~alpha] = 0
     pm.write_linear_dng_16bit(out_dng, pano, arw_paths[len(arw_paths) // 2], color_info)
     m = re.search(r"(?m)^p f(\d+) w(\d+) h(\d+) v([\d.]+)", lin)
     proj = {"0": "rectilinear", "1": "cylindrical", "2": "equirectangular"}.get(m.group(1), m.group(1))
-    return {"ok": True, "pipeline": "hugin", "dng_path": str(out_dng), "proj": proj,
+    from PIL import Image
+    from review.panorama import safe_crop
+    h, w = pano.shape[:2]
+    crop = safe_crop(alpha) if alpha is not None else None
+    try:
+        seams = seam_lines(work, w, h, alpha)
+    except (OSError, ValueError, Image.DecompressionBombError, cv2.error) as exc:
+        # A diagnostic failure must never discard the finished Hugin DNG.
+        import logging
+        logging.getLogger(__name__).warning("Seam display unavailable: %s", exc)
+        seams = []
+    return {"crop": crop, "seams": seams, "full": not half_size,
+            "ok": True, "pipeline": "hugin", "dng_path": str(out_dng), "proj": proj,
             "fov_deg": float(m.group(4)), "frames_used": len(arw_paths), "frames_total": len(arw_paths),
             "width": int(pano.shape[1]), "height": int(pano.shape[0]), "decode_s": round(decode_s, 1),
             "align_s": round(align_s, 1), "render_s": round(blend_s, 1),
             "total_s": round(time.perf_counter() - t0, 1), "lens_model": lens["lens_model"],
             "level_roll_deg": round(level_roll, 3), **align_info}
+
+
+def seam_lines(work, width, height, alpha=None):
+    """Trace visible joins in enblend's successive masks, including TIFF frame offsets.
+
+    Apply later masks over earlier ones, so a covered seam never shows through.
+    Coordinates are fractions of the uncropped DNG, independent of preview size.
+    """
+    import cv2
+    from PIL import Image
+
+    scale = min(1, 1600 / max(width, height))
+    w, h = round(width * scale), round(height * scale)
+    owners = np.zeros((h, w), np.uint16)
+    valid = np.ones((h, w), np.uint8)
+    if alpha is not None:
+        valid = cv2.resize(alpha.view(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST)
+        valid = cv2.erode(valid, np.ones((5, 5), np.uint8))
+    boxes = []
+    masks = sorted(work.glob("mask-*.tif"), key=lambda p: int(p.stem.split("-")[1]))
+    for i, path in enumerate(masks, 1):
+        with Image.open(path) as mask:
+            tags = mask.tag_v2
+            x, y = (round(float(tags.get(k, 0)) * float(tags.get(k-4, 1)) * scale) for k in (286, 287))
+            box = owners[y:y+round(mask.height*scale), x:x+round(mask.width*scale)]
+            boxes.append((x, y, box.shape[1], box.shape[0]))
+            if not box.size:
+                continue
+            pixels = mask.resize(box.shape[::-1], Image.Resampling.NEAREST)
+            box[np.asarray(pixels) > 127] = i
+    lines = []
+    for i in range(1, len(masks)+1):
+        # Edges between this input and earlier inputs, omitting mask bounding boxes.
+        earlier = cv2.dilate((owners < i).astype("uint8"), np.ones((3, 3), np.uint8))
+        x, y, bw, bh = boxes[i - 1]
+        edges = earlier * (owners == i) * valid
+        edges[:y+1] = edges[y+bh-1:] = 0
+        edges[:, :x+1] = edges[:, x+bw-1:] = 0
+        contours, _ = cv2.findContours(edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        for contour in contours:
+            # findContours walks both sides of a thin seam. Keep a single pass
+            # between its extreme points so zooming in still shows one guide.
+            xy = contour[:, 0, :]
+            axis = np.ptp(xy, axis=0).argmax()
+            lo, hi = sorted((xy[:, axis].argmin(), xy[:, axis].argmax()))
+            arc = min((contour[lo:hi+1], np.concatenate((contour[hi:], contour[:lo+1]))),
+                      key=lambda part: cv2.arcLength(part, False))
+            if cv2.arcLength(arc, False) < 20:
+                continue
+            pts = cv2.approxPolyDP(arc, 1.4, False).reshape(-1, 2)
+            if len(pts) > 1:
+                lines.append(np.round(pts / [w, h], 5).tolist())
+    return sorted(lines, key=lambda line: min(x for x, y in line))

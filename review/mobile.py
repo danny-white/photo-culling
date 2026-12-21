@@ -42,7 +42,7 @@ import previews
 import region_decode
 import search
 import stacks
-from review import gpu_export, raw_render, hdr_render
+from review import gpu_export, raw_render, hdr_render, panorama
 
 log = logging.getLogger(__name__)
 
@@ -495,6 +495,8 @@ def make_blueprint(*, db_ro, anno, pc, cache_dir: Path, static_dir: Path, state_
         records timings nor uses the slots kept for decodes someone is waiting for."""
         ev_key = 0.0 if abs(ev) < 0.05 else round(max(-2.0, min(3.0, float(ev))), 1)
         cache_key = path if ev_key == 0.0 else f"{path}@ev={ev_key:+.1f}"
+        if path.lower().endswith("-pano.dng"):
+            cache_key += "@" + str(os.stat(path).st_mtime_ns)
         waited = False
         while True:
             with full_lock:
@@ -711,11 +713,19 @@ def make_blueprint(*, db_ro, anno, pc, cache_dir: Path, static_dir: Path, state_
         try:
             folder = f"{LIBRARY_ROOT}/{day}"
             rows = con.execute(
-                "SELECT kind, source_key, output_file, staged_path, final_path, status, stats_json "
-                "FROM merges WHERE folder=? AND status='ok'",
+                "SELECT * FROM merges WHERE folder=? AND status='ok' ORDER BY created_at DESC, id DESC",
                 (folder,),
             ).fetchall()
-            return {(r["kind"], r["source_key"]): dict(r) for r in rows}
+            current = {}
+            seen = set()
+            for r in rows:
+                # A re-detected sweep may share the last frame and filename with an older merge.
+                if r["kind"] == "pano":
+                    if r["output_file"] in seen:
+                        continue
+                    seen.add(r["output_file"])
+                current[r["kind"], r["source_key"]] = dict(r)
+            return current
         except sqlite3.OperationalError:
             return {}
         finally:
@@ -1503,7 +1513,21 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
         with perf.stage("stacks"):
             day_stacks = opened_day_stacks(day, rows)
             confirm_panos(day_stacks)
-            day_stacks = stacks.attach_merges(day_stacks, day_merges(day))
+            records = day_merges(day)
+            day_stacks = stacks.attach_merges(day_stacks, records)
+            for stack in day_stacks:
+                merge = stack.get("merged")
+                if not merge or merge["kind"] != "pano":
+                    continue
+                frames = stack["frames"]
+                sources = frames[1:]
+                rec = records.get(("pano", ",".join(sorted(f["file"] for f in sources))))
+                if rec and (rec["final_path"] or rec["staged_path"]) == frames[0]["path"]:
+                    info = panorama.metadata(rec, sources, cache_dir)
+                    if info:
+                        info["job"] = panorama.read_job(jobs / f"{merge['id']}.json")["state"]
+                        merge["pano"] = info
+                        frames[0]["pano_key"] = info["revision"]
             save_sweeps()
         paths = [p for s in day_stacks for f in s["frames"] for p in [f["path"]]]
         con = anno_db()
@@ -1806,6 +1830,29 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
             finally:
                 con.close()
         return jsonify({"ok": True, "cleared": len(rows), "withdrawn": withdrawn})
+
+    jobs = state_dir / "pano-jobs"
+
+    @bp.get("/api/pano/<int:rowid>")
+    def pano_progress(rowid):
+        job = panorama.read_job(jobs / f"{rowid}.json")
+        return jsonify(state=job["state"])
+
+    @bp.post("/api/pano/<int:rowid>")
+    @guarded
+    def retry_panorama(rowid):
+        """Schedule rendering on the ingest worker. The review process never writes trial.db."""
+        if inbox_problem():
+            return jsonify(error="Lightroom inbox unavailable. Try again later."), 503
+        body = request.get_json()
+        try:
+            with contextlib.closing(db_ro()) as db:
+                record = panorama.lookup(db, rowid)
+                ids = panorama.validate(record, body, inbox)
+            panorama.enqueue(jobs, rowid, record["created_at"], ids, body["full"])
+        except ValueError as error:
+            return jsonify(error=str(error)), 409
+        return jsonify(state="queued"), 202
 
     def inspection(rowid):
         with contextlib.closing(db_ro()) as db:

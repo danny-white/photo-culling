@@ -2,7 +2,7 @@ import CullingBayCore
 import SwiftUI
 import UIKit
 
-/// The card for one stack: the picture fitted inside the space it is given, never cropped, with
+/// The card for one stack: the picture fitted inside the space it is given, with an optional panorama preview crop, with
 /// its status line, badges and chip over it, and the swipes of `bindStage` in `app.js`.
 ///
 /// - Drag up past 80 pt keeps a single, with a KEEP stamp fading in; on a burst it chooses
@@ -22,6 +22,7 @@ struct CullCardPage: View {
     @Environment(AppServices.self) private var services
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let card: CullCard
+    let crop: Rect?
     let chrome: Bool
     let onToggleChrome: () -> Void
     let onDecide: (CullAction) -> Void
@@ -60,12 +61,13 @@ struct CullCardPage: View {
     @State private var sliding = false
 
     init(
-        card: CullCard, viewURL: URL, thumbURL: URL, chrome: Bool,
+        card: CullCard, crop: Rect? = nil, viewURL: URL, thumbURL: URL, chrome: Bool,
         onToggleChrome: @escaping () -> Void, onDecide: @escaping (CullAction) -> Void,
         onBrowse: @escaping (Int) -> Void, canGoPrevious: Bool = true, onFocus: @escaping (Point) -> Void,
         inspect: @escaping (HDRInspection.Region) -> Void
     ) {
         self.card = card
+        self.crop = crop
         self.viewURL = viewURL
         self.thumbURL = thumbURL
         self.chrome = chrome
@@ -139,7 +141,7 @@ struct CullCardPage: View {
         // Outside the photo's gestures and its combined VoiceOver element so the pill
         // has its own tap target, even on a very wide panorama.
         .overlay(alignment: .topLeading) {
-            if chrome, let merged = card.stack.merged {
+            if chrome, let merged = card.stack.merged, merged.pano == nil {
                 Group {
                     if merged.kind == "hdr" {
                         hdrControls(merged)
@@ -171,7 +173,8 @@ struct CullCardPage: View {
 
     /// The picture's own shape inside `size`; 3:2 until the picture is known.
     private func fitted(in size: CGSize) -> CGSize {
-        let ratio = image.map { $0.size.width / max($0.size.height, 1) } ?? 1.5
+        var ratio = image.map { $0.size.width / max($0.size.height, 1) } ?? 1.5
+        if let crop { ratio *= crop.width / crop.height }
         guard size.width > 0, size.height > 0 else { return .zero }
         let width = min(size.width, size.height * ratio)
         return CGSize(width: width, height: width / ratio)
@@ -188,9 +191,13 @@ struct CullCardPage: View {
             ZStack {
                 Color.black
                 if let shownImage = (isHoldingCompare ? (baseImage ?? image) : image) {
+                    let region = crop ?? Rect(x: 0, y: 0, width: 1, height: 1)
                     Image(uiImage: shownImage)
                         .resizable()
-                        .scaledToFit()
+                        .frame(width: fit.width / region.width, height: fit.height / region.height)
+                        .offset(x: -region.x * fit.width / region.width, y: -region.y * fit.height / region.height)
+                        .frame(width: fit.width, height: fit.height, alignment: .topLeading)
+                        .clipped()
                         .grayscale(greyed ? 1 : 0)
                         .brightness(greyed ? -0.28 : 0)
                     if !isHoldingCompare {
@@ -364,7 +371,10 @@ struct CullCardPage: View {
                 guard flying == nil, !sliding else { return }
                 let rect = Rect(
                     x: Double(photo.minX), y: Double(photo.minY), width: Double(photo.width), height: Double(photo.height))
-                onFocus(CullFocusModel.imagePoint(x: Double(value.location.x), y: Double(value.location.y), in: rect))
+                let point = CullFocusModel.imagePoint(x: Double(value.location.x), y: Double(value.location.y), in: rect)
+                if let crop {
+                    onFocus(Point(x: crop.x + point.x * crop.width, y: crop.y + point.y * crop.height))
+                } else { onFocus(point) }
             }
             .exclusively(before: TapGesture().onEnded {
                 guard flying == nil, !sliding else { return }

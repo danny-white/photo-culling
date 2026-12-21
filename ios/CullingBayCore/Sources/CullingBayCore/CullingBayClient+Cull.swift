@@ -131,3 +131,25 @@ private struct ProgressBody: Encodable, Sendable {
 }
 
 struct EmptyBody: Encodable, Sendable {}
+
+extension CullingBayClient {
+    private struct RenderRequest: Encodable, Sendable {
+        let revision: String
+        let included: [Int]
+        let full: Bool
+    }
+    private struct RenderState: Decodable, Sendable { let state: String }
+
+    public func renderPanorama(id: Int, revision: String, included: [Int], full: Bool) async throws -> String {
+        let result: RenderState = try await writeJSON(
+            method: "POST", path: "/m/api/pano/\(id)",
+            body: RenderRequest(revision: revision, included: included, full: full),
+            staling: .allDays, timeout: 15)
+        return result.state
+    }
+
+    public func panoramaState(id: Int) async throws -> String {
+        let result: Fetched<RenderState> = try await fetch(path: "/m/api/pano/\(id)")
+        return result.value.state
+    }
+}

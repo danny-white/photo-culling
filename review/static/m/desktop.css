@@ -117,3 +117,6 @@ html.wide .toast{transition:none}
 html.wide #view .detail-rail:has(.hdr-details) .band{height:clamp(100px,calc(100vh - 625px),32vh)}
 html.wide #view .detail-rail:has(.hdr-details[open]) .band{height:clamp(100px,calc(100vh - 785px),24vh)}
 html.wide .hdr-jump{min-height:32px}
+html.wide #view .detail-rail:has(.pano-actions) .band{height:clamp(100px,calc(100vh - 615px),300px)}
+html.wide .detail-rail:has(.pano-actions) .badges:empty{display:none}
+html.wide #view[data-screen=focus] .pano-note{text-align:center}

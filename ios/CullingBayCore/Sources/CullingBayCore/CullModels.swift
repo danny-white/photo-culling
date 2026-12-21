@@ -339,6 +339,29 @@ public struct CullHDRValue: Codable, Sendable, Hashable {
     }
 }
 
+/// Projection, coverage and normalized coordinates for one DNG revision.
+public struct PanoramaReview: Codable, Sendable, Hashable {
+    public let revision: String
+    public let width: Int?
+    public let height: Int?
+    public let crop: [Double]?
+    public let seams: [[[Double]]]
+    public let weak: [Int]
+    public let included: [Int]
+    public let used: Int?
+    public let projection: String?
+    public let fallback: Bool
+    public let full: Bool
+    public let retry: Bool
+    public let job: String
+
+    public var safeCrop: Rect? {
+        guard let c = crop, c.count == 4, c[0] >= 0, c[1] >= 0, c[2] > 0, c[3] > 0,
+              c[0] + c[2] <= 1.00001, c[1] + c[3] <= 1.00001 else { return nil }
+        return Rect(x: c[0], y: c[1], width: c[2], height: c[3])
+    }
+}
+
 /// The merged DNG that precedes its source RAWs in a stack.
 public struct CullMerged: Codable, Sendable, Hashable {
     public let id: Int
@@ -348,10 +371,11 @@ public struct CullMerged: Codable, Sendable, Hashable {
     public let status: String
     public let sourceCount: Int
     public let hdrValue: CullHDRValue?
+    public let pano: PanoramaReview?
 
     public init(
         id: Int, file: String, kind: String, staged: Bool, status: String, sourceCount: Int,
-        hdrValue: CullHDRValue? = nil
+        hdrValue: CullHDRValue? = nil, pano: PanoramaReview? = nil
     ) {
         self.id = id
         self.file = file
@@ -360,10 +384,11 @@ public struct CullMerged: Codable, Sendable, Hashable {
         self.status = status
         self.sourceCount = sourceCount
         self.hdrValue = hdrValue
+        self.pano = pano
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, file, kind, staged, status
+        case id, file, kind, staged, status, pano
         case sourceCount = "source_count"
         case hdrValue = "hdr_value"
     }

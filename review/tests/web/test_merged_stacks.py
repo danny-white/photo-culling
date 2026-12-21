@@ -6,7 +6,7 @@ from webharness import BrowserCase, DAY
 
 
 class MergeCase(BrowserCase):
-    def open_merge(self, kind="hdr"):
+    def open_merge(self, kind="hdr", inspection=False):
         name, count = ("HDR", 3) if kind == "hdr" else ("Pano", 16)
         self.actions = []
         self.page.on("request", lambda r: r.url.endswith("/api/decide") and self.actions.append(r.post_data_json))
@@ -21,6 +21,10 @@ class MergeCase(BrowserCase):
             merged[0]["file"] = f"DSC05040-{name}.dng"
             meta = dict(id=self.ids[0], file=merged[0]["file"], kind=kind, staged=True,
                         status="ok", source_count=count)
+            if inspection:
+                meta["pano"] = dict(width=10000, height=3600, revision="r1", job="idle", full=False,
+                                    weak=[self.ids[11]], included=self.ids[1:], retry=True, used=count,
+                                    crop=[.05, .1, .9, .8], seams=[[[.2, .05], [.24, .95]]])
             body["stacks"] = [dict(id=0, kind="bracket" if kind == "hdr" else "pano",
                                    lead=self.ids[0], merged=meta, frames=merged)]
             body["stacks"].extend(dict(id=i, kind="single", lead=f["id"], merged=None, frames=[f])
@@ -29,7 +33,7 @@ class MergeCase(BrowserCase):
 
         self.page.route("**/m/api/day/" + DAY, day)
         self.open("/m/#/day/" + DAY)
-        self.page.wait_for_selector(".card .merge-pill")
+        self.page.wait_for_selector(".pano-actions" if inspection else ".card .merge-pill")
 
     def check_action(self, flags, number=1):
         self.drain()
@@ -75,6 +79,59 @@ class MergedDesktop(MergeCase):
         self.assertEqual(self.cursor(), 0)
         self.assertFalse(self.page.query_selector(".stline"))
         self.assertTrue(all(f is None for stack in self.flags() for f in stack))
+
+    def test_panorama_inspection_and_retry(self):
+        page = self.page
+        requests = []
+        page.on("request", lambda r: "/api/crop/" in r.url and requests.append(r.url))
+        self.open_merge("pano", inspection=True)
+        self.assertIn("Rejects 16 RAWs", self.text(".pano-note"))
+        page.click("[data-act=pano-crop]")
+        self.assertEqual(self.text("[data-act=pano-crop]"), "Show crop")
+        page.click("[data-act=weak-source]")
+        self.assertEqual(page.get_attribute(".pk-th.cur", "data-i"), "11")
+        self.key("Escape")
+        page.click("[data-act=pano-inspect]")
+        page.wait_for_selector(".pano-plane img:nth-child(2)")
+        page.click("[data-tool=seams]")
+        self.assertTrue(page.is_visible(".pano-plane svg.visible"))
+        before = set(requests)
+        page.click("[data-tool=next]")
+        page.wait_for_timeout(300)
+        self.assertTrue(set(requests) - before)
+        page.mouse.move(1100, 250)
+        page.mouse.down()
+        page.mouse.move(30, 250, steps=6)
+        page.mouse.up()
+        box = page.locator(".pano-plane").bounding_box()
+        self.assertLessEqual(box["x"], 0)
+        self.assertGreaterEqual(box["x"] + box["width"], 1280)
+        self.key("Escape")
+        render = []
+        def queued(route):
+            render.append(route.request.post_data_json)
+            route.fulfill(status=202, json={"state":"queued"})
+        page.route("**/m/api/pano/*", queued)
+        page.click("[data-act=pano-render]")
+        page.locator(".pano-retry section input").last.uncheck()
+        page.check(".pano-retry [name=full]")
+        page.click(".pano-retry .submit")
+        page.wait_for_selector("[data-act=pano-render]:disabled")
+        self.assertEqual(render, [dict(revision="r1", included=self.ids[1:-1], full=True)])
+        self.assertEqual(self.actions, [])
+
+    def test_pano_keep_both_survives_rerating(self):
+        self.open_merge("pano")
+        self.page.click(".pb-sources")
+        self.page.click("[data-act=both]")
+        self.key("ArrowRight")
+        self.key("3")
+        self.key("Enter")
+        self.check_action(["pick"] * 17)
+        self.key("ArrowLeft")
+        self.key("5")
+        changes = self.check_action(["pick"] * 17, 2)
+        self.assertEqual((changes[0]["stars"], changes[1]["stars"]), (5, 3))
 
     def test_panorama_keys_and_stars(self):
         self.open_merge("pano")

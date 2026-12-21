@@ -8,12 +8,14 @@ import logging
 import os
 import re
 import sqlite3
+import shutil
+import uuid
 from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
 
-from review import previews, stacks
+from review import previews, stacks, panorama
 
 ROOT = Path(__file__).resolve().parent
 VERSIONS = {"hdr": "hdr-v2", "pano": "pano-v4"}
@@ -198,7 +200,40 @@ def _preview(path):
         log.warning("Preview %s for %s", result, path)
 
 
-def _stage(candidate, staged, merge_fn, use_gpu_lease):
+def publish_staged(conn, tmp, staged, update):
+    """Install a finished render with its DB revision. Restore the previous file on commit failure."""
+    backup = staged.with_name(f".{uuid.uuid4().hex}.backup")
+    before = staged.stat() if staged.exists() else None
+    if before:
+        try:
+            shutil.copy2(staged, backup)
+        except BaseException:
+            backup.unlink(missing_ok=True)
+            raise
+    installed = False
+    try:
+        with conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
+            update()
+            if before and (not staged.exists() or staged.stat().st_mtime_ns != before.st_mtime_ns):
+                raise RuntimeError("Staged file changed while rendering")
+            if not before and staged.exists():
+                raise RuntimeError("Another render arrived")
+            os.replace(tmp, staged)
+            installed = True
+    except BaseException:
+        if installed:
+            if before:
+                os.replace(backup, staged)
+            else:
+                staged.unlink(missing_ok=True)
+        backup.unlink(missing_ok=True)
+        raise
+    backup.unlink(missing_ok=True)
+
+
+def _stage(conn, candidate, staged, merge_fn, use_gpu_lease):
     staged.parent.mkdir(parents=True, exist_ok=True)
     tmp = staged.with_name(staged.name + ".tmp.dng")
     try:
@@ -212,7 +247,8 @@ def _stage(candidate, staged, merge_fn, use_gpu_lease):
             info = tmp.stat()
             if not info.st_size:
                 raise ValueError("Merge produced an empty DNG")
-        os.replace(tmp, staged)
+        publish_staged(conn, tmp, staged, lambda: _record(
+            conn, candidate, staged, stats_json=stats_json, info=info))
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
@@ -222,32 +258,41 @@ def _stage(candidate, staged, merge_fn, use_gpu_lease):
 def _record(conn, candidate, staged, *, stats_json=None, info=None, error=None):
     now = datetime.now(timezone.utc).isoformat()
     status = "ok" if error is None else "error"
-    with conn:
+    if error and conn.execute(
+        "SELECT 1 FROM merges WHERE kind=? AND folder=? AND source_key=? AND status='ok'",
+        (candidate["kind"], candidate["folder"], candidate["source_key"])
+    ).fetchone():
+        return
+    conn.execute("""
+        INSERT INTO merges (kind, folder, source_key, source_ids, output_file, staged_path,
+                            version, status, error_msg, stats_json, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(kind, folder, source_key) DO UPDATE SET
+            source_ids=excluded.source_ids, output_file=excluded.output_file,
+            staged_path=excluded.staged_path, final_path=NULL, version=excluded.version,
+            status=excluded.status, error_msg=excluded.error_msg,
+            stats_json=excluded.stats_json, created_at=excluded.created_at
+    """, (candidate["kind"], candidate["folder"], candidate["source_key"],
+          json.dumps(candidate["source_ids"]), candidate["output_file"],
+          str(staged) if error is None else None, VERSIONS[candidate["kind"]],
+          status, error, stats_json, now))
+    if error is None:
+        ts = candidate["lead_capture_ts"]
         conn.execute("""
-            INSERT INTO merges (kind, folder, source_key, source_ids, output_file, staged_path,
-                                version, status, error_msg, stats_json, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(kind, folder, source_key) DO UPDATE SET
-                source_ids=excluded.source_ids, output_file=excluded.output_file,
-                staged_path=excluded.staged_path, final_path=NULL, version=excluded.version,
-                status=excluded.status, error_msg=excluded.error_msg,
-                stats_json=excluded.stats_json, created_at=excluded.created_at
-        """, (candidate["kind"], candidate["folder"], candidate["source_key"],
-              json.dumps(candidate["source_ids"]), candidate["output_file"],
-              str(staged) if error is None else None, VERSIONS[candidate["kind"]],
-              status, error, stats_json, now))
-        if error is None:
-            ts = candidate["lead_capture_ts"]
-            conn.execute("""
-                INSERT INTO images (path, filename, status, capture_ts, camera, lens,
-                                    size, mtime, processed_at)
-                VALUES (?, ?, 'ok', ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(path) DO UPDATE SET
-                    filename=excluded.filename, status='ok', capture_ts=excluded.capture_ts,
-                    camera=excluded.camera, lens=excluded.lens, size=excluded.size,
-                    mtime=excluded.mtime, processed_at=excluded.processed_at
-            """, (str(staged), candidate["output_file"], ts + 0.1 if ts is not None else None,
-                  candidate["camera"], candidate["lens"], info.st_size, info.st_mtime, now))
+            INSERT INTO images (path, filename, status, capture_ts, camera, lens,
+                                size, mtime, processed_at)
+            VALUES (?, ?, 'ok', ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(path) DO UPDATE SET
+                filename=excluded.filename, status='ok', capture_ts=excluded.capture_ts,
+                camera=excluded.camera, lens=excluded.lens, size=excluded.size,
+                mtime=excluded.mtime, processed_at=excluded.processed_at
+        """, (str(staged), candidate["output_file"], ts + 0.1 if ts is not None else None,
+              candidate["camera"], candidate["lens"], info.st_size, info.st_mtime, now))
+        if candidate["kind"] == "pano":
+            current = conn.execute("SELECT id FROM merges WHERE kind='pano' AND folder=? AND source_key=?",
+                                   (candidate["folder"], candidate["source_key"])).fetchone()[0]
+            panorama.retire_duplicates(conn, staged, current)
+
 
 
 def run_merge_for_folder(conn, folder, inbox_dir, *, measure=None, dry_run=False,
@@ -272,11 +317,11 @@ def run_merge_for_folder(conn, folder, inbox_dir, *, measure=None, dry_run=False
     for candidate in candidates:
         staged = stage_output_path(Path(inbox_dir), folder, candidate["output_file"])
         try:
-            stats_json, info = _stage(candidate, staged, merge_fns[candidate["kind"]], use_gpu_lease)
-            _record(conn, candidate, staged, stats_json=stats_json, info=info)
+            stats_json, info = _stage(conn, candidate, staged, merge_fns[candidate["kind"]], use_gpu_lease)
         except Exception as exc:
             error = str(exc) or type(exc).__name__
-            _record(conn, candidate, staged, error=error)
+            with conn:
+                _record(conn, candidate, staged, error=error)
             log.error("Merge failed for %s (%s)", staged, error)
             summary["errors"] += 1
             continue

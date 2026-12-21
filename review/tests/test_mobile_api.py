@@ -62,8 +62,11 @@ class MobileApi(unittest.TestCase):
         cls.inbox = tmp / "inbox"
         cls.anno_path = tmp / "annotations.db"
         cls.db_ro = staticmethod(db_ro)
-        # This shoot has 32 source frames. Some snapshots also contain its Lightroom DNG.
+        # The 32 source frames can have Lightroom and/or staged HDR companions.
         with closing(db_ro()) as con:
+            cls.hdr_count = con.execute(
+                "SELECT count(*) FROM images WHERE filename LIKE '%-HDR.dng' AND path LIKE ? AND status='ok'",
+                (f"%/{DAY}/%",)).fetchone()[0]
             cls.has_lr_hdr = bool(con.execute(
                 "SELECT 1 FROM images WHERE filename='DSC05040-HDR.dng' AND path LIKE ? AND status='ok'",
                 (f"%/{DAY}/%",)).fetchone())
@@ -87,7 +90,7 @@ class MobileApi(unittest.TestCase):
         dated = [d["date"] for d in days if d["date"]]
         self.assertEqual(dated, sorted(dated, reverse=True))
         d = next(d for d in days if d["day"] == DAY)
-        self.assertEqual(d["frames"], 32 + self.has_lr_hdr)
+        self.assertEqual(d["frames"], 32 + self.hdr_count)
         self.assertEqual(d["stacks"], 16)
         self.assertEqual(d["decided"], 0)
         self.assertEqual(len(d["thumbs"]), 3)
@@ -95,10 +98,29 @@ class MobileApi(unittest.TestCase):
         self.assertIn("lr_done", d)
         self.assertIn("summary", d)        # filled once photo_cull.py daysum has run
 
+    def test_panorama_rebuild_requires_guard_and_matching_revision(self):
+        from review import panorama
+        path = self.inbox / "merges" / "test-Pano.dng"
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(b"old")
+        row = dict(staged_path=str(path), output_file=path.name, created_at="r1", source_ids="[1,2,3,4]")
+        url = "/m/api/pano/123"
+        body = dict(included=[4, 3, 1], full=True, revision="r1")
+        headers = {"X-Culling-Bay": "1"}
+        with patch.object(panorama, "lookup", return_value=row):
+            self.assertEqual(self.client.post(url, json=body).status_code, 403)
+            self.assertEqual(self.client.post(url, headers=headers, json=dict(body, revision="old")).status_code, 409)
+            self.assertEqual(self.client.post(url, headers=headers, json=body).status_code, 202)
+            self.assertEqual(self.client.post(url, headers=headers, json=body).status_code, 409)
+            self.assertEqual(self.client.get(url).get_json(), {"state": "queued"})
+            queued = panorama.read_job(self.state_dir / "pano-jobs/123.json")
+            self.assertEqual(queued["included"], [1, 3, 4])
+            self.assertEqual(path.read_bytes(), b"old")
+
     def test_day_stacks(self):
         body = self.client.get(f"/m/api/day/{DAY}").get_json()
         st = body["stacks"]
-        self.assertEqual(sum(len(s["frames"]) for s in st), 32 + self.has_lr_hdr)
+        self.assertEqual(sum(len(s["frames"]) for s in st), 32 + self.hdr_count)
         by_file = {f["file"]: s for s in st for f in s["frames"]}
         bracket = by_file["DSC05040.ARW"]
         self.assertEqual(bracket["kind"], "bracket")
@@ -292,7 +314,7 @@ class MobileApi(unittest.TestCase):
         self.assertTrue(all(p["raw"] and p["date"] == "2026-10-01" for p in photos))
         self.assertNotIn("path", photos[0])
         every = self.client.get(f"/m/api/gallery/day/{DAY}?bursts=0").get_json()["photos"]
-        self.assertEqual(len(every), 32 + self.has_lr_hdr)
+        self.assertEqual(len(every), 32 + self.hdr_count)
         self.assertEqual(self.client.get("/m/api/gallery/day/1999/nope").status_code, 404)
 
     def test_gallery_search_by_file_name(self):

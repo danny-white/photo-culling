@@ -1,6 +1,9 @@
+import importlib.util
 import math
 import os
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
@@ -26,6 +29,32 @@ class Geometry(unittest.TestCase):
         self.assertAlmostEqual(float(mx[2, 4]), 4.0)
         self.assertAlmostEqual(float(mx[0, 0]), 4 - 4 * 1.1, places=4)
         self.assertAlmostEqual(float(my[4, 8]), 2 + 2 * 1.1, places=4)
+
+    def test_inscribed_preview_preserves_valid_pixels(self):
+        from review.panorama import safe_crop
+        valid = np.zeros((10, 20), bool)
+        valid[1:9, 2:19] = True
+        valid[0, 10:15] = True
+        self.assertEqual(safe_crop(valid), [.1, .1, .85, .8])
+        self.assertIsNone(safe_crop(np.zeros_like(valid)))
+        self.assertEqual(safe_crop(np.ones_like(valid)), [0, 0, 1, 1])
+
+    @unittest.skipUnless(importlib.util.find_spec("cv2"), "requires the merge worker's OpenCV")
+    def test_seam_guide_traces_once_inside_valid_pixels(self):
+        from PIL import Image
+        mask = np.zeros((100, 160), np.uint8)
+        for y in range(100):
+            mask[y, 80 + y // 4:] = 255
+        valid = np.ones(mask.shape, bool)
+        valid[:10] = False
+        with tempfile.TemporaryDirectory() as tmp:
+            Image.fromarray(mask).save(Path(tmp) / "mask-1.tif")
+            lines = ph.seam_lines(Path(tmp), 160, 100, valid)
+        self.assertEqual(len(lines), 1)
+        start, end = sorted((lines[0][0][1], lines[0][-1][1]))
+        self.assertTrue(.10 <= start < .15)
+        self.assertGreater(end, .95)
+        self.assertTrue(all(abs(x * 160 - (80 + y * 25)) < 2 for x, y in lines[0]))
 
     def test_projection_rule(self):
         narrow = project([(-20, 0, 0, 50), (0, 0, 0, 50)])

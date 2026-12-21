@@ -30,7 +30,10 @@ struct CullPickerView: View {
             if let merged = picker.stack.merged {
                 HStack(spacing: 8) {
                     Button("Merged only") { picker.selectMergedOnly() }
-                    if let base = picker.baseIndex {
+                    if merged.kind == "pano" {
+                        Button("Keep both") { picker.selectBoth() }
+                        Button("RAWs only") { picker.selectKeepAllSources() }
+                    } else if let base = picker.baseIndex {
                         Button("Base only") { picker.selectBaseOnly() }
                             .overlay {
                                 if picker.selected == [picker.frames[base].id] {
@@ -122,7 +125,7 @@ private struct CullStripPicker: View {
         let onlyOnPhone = session.queue.isPending(frameID: item.id)
         return Button { picker.show(item.index) } label: {
             VStack(spacing: 3) {
-                RemoteImage(url: services.client.imageURL(id: item.id, size: .thumb), fit: true)
+                RemoteImage(url: services.client.imageURL(id: item.id, size: .thumb, pano: item.index == 0 ? picker.stack.merged?.pano?.revision : nil), fit: true)
                     .frame(width: 62, height: 42)
                     .background(Color.black)
                     .clipShape(RoundedRectangle(cornerRadius: 4))
@@ -212,7 +215,7 @@ private struct CullStripPicker: View {
         do { try await Task.sleep(for: .milliseconds(80)) } catch { return }
         let client = services.client, loader = services.loader
         for index in [picker.viewIndex + 1, picker.viewIndex - 1] where picker.frames.indices.contains(index) {
-            let url = client.imageURL(id: picker.frames[index].id, size: .view)
+            let url = client.imageURL(id: picker.frames[index].id, size: .view, pano: index == 0 ? picker.stack.merged?.pano?.revision : nil)
             _ = await ImagePipeline.load(url, maxPixel: ImagePixels.view, loader: loader)
         }
     }
@@ -234,8 +237,8 @@ private struct CullStripMain: View {
             // A new page for each frame, so the one before is never seen under the next one's marks.
             CullStripPhoto(
                 session: session, picker: picker, frame: item.frame,
-                viewURL: services.client.imageURL(id: item.id, size: .view),
-                thumbURL: services.client.imageURL(id: item.id, size: .thumb)
+                viewURL: services.client.imageURL(id: item.id, size: .view, pano: item.index == 0 ? picker.stack.merged?.pano?.revision : nil),
+                thumbURL: services.client.imageURL(id: item.id, size: .thumb, pano: item.index == 0 ? picker.stack.merged?.pano?.revision : nil)
             ).id(item.id)
             overlays(item)
         }

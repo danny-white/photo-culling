@@ -106,6 +106,13 @@ if [ "$CHECK_MOUNT" = 1 ]; then
     fi
 fi
 
+# Rebuild one requested panorama per poll, even when the library itself is unchanged.
+if [ "$DRY_RUN" != 1 ] && [ -d "$(dirname -- "$DB")/mobile/pano-jobs" ]; then
+    MERGE_PY="$PETS_PY"
+    [ -x "$MERGE_PY" ] || MERGE_PY="$PY"
+    "$MERGE_PY" -m review.panorama "$DB" "$INBOX" >> "$LOG" 2>&1 || log "Panorama worker failed"
+fi
+
 # The extensions a run registers, from photo_cull.py itself so the two can't drift apart. The
 # folder signature counts only these. Without them no signature can be taken, so stop.
 EXTS=$("$PY" photo_cull.py folder-state --print-extensions 2>>"$LOG" | tr '\n' ' ')

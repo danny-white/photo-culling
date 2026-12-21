@@ -565,6 +565,28 @@ changed. The log file's own modification time counts as activity too, because on
 without a timestamped line while it writes the log all the time. `last_poll` is the time of the newest
 timestamped line in the log (ISO, or `null` when there is no log). `poll:` lines are never read as failures.
 
+## Panorama inspection and re-stitching
+
+When a staged or imported panorama matches its original stack, `merged.pano`
+describes the render. Use `revision` (also `pano_key` on the merged frame)
+as the `pano` query parameter on preview and detail requests to refresh cached
+images after a rebuild. All coordinates refer to the uncropped DNG. The
+optional `crop` is a preview-only rectangle [x, y, width, height] in fractions
+of that image. Older previews may use an estimated crop. Each entry in
+`seams` is a line of normalized [x, y] points. An empty array means that
+seam guidance is unavailable. `weak` and `included` contain original frame IDs.
+
+When `retry` is true, send `POST /m/api/pano/<merged-id>` with
+`{revision, included, full}`. Select at least three distinct source IDs.
+The worker keeps capture order and uses full-size RAW decoding when `full`
+is true. A request returns 202 when queued, 409 for stale, invalid or busy
+renders, and 503 when the Lightroom inbox is unavailable.
+
+Poll `GET /m/api/pano/<merged-id>` for `state` (idle, queued, running, done
+or failed). Reload the day on completion. Only a successful render replaces
+the staged DNG. Re-stitching changes neither source membership nor cull
+decisions. The ingest worker and review server share `trial_out/mobile/pano-jobs`.
+
 ## HDR inspection
 
 An HDR stack with a matched pair has `merged.hdr_value.inspection`. Use its

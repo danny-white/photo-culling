@@ -206,4 +206,24 @@ extension CullMergedTests {
         session.undo()
         #expect(session.decisions.isEmpty)
     }
+
+    @Test func panoramaBothAndReratingPreservesSourceStars() async throws {
+        let (session, rig) = await open(pano: true)
+        #expect(session.panoramaNote?.contains("Rejects 3 RAWs") == true)
+        session.openPicker()
+        let picker = try #require(session.picker)
+        picker.selectBoth()
+        picker.show(1)
+        picker.rate(stars: 3)
+        session.keepPicked()
+        await rig.settle()
+        session.go(-1)
+        #expect(session.panoramaNote?.contains("3 selected RAWs") == true)
+        session.keep(stars: 5)
+        await rig.settle()
+        #expect(session.decisions[99]?.stars == 5)
+        #expect(session.decisions[1]?.stars == 3)
+        #expect(session.decisions[2]?.flag == .pick)
+        #expect(session.decisions[3]?.flag == .pick)
+    }
 }

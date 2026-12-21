@@ -864,12 +864,12 @@ def write_linear_dng_16bit(
     with ColorMatrix1, AsShotNeutral, DNGVersion 1.4.0.0, and copy EXIF/Lens/GPS from base_arw."""
     H, W, C = cam_lin.shape
     assert C == 3
-    img16 = np.clip(np.round(cam_lin * 65535.0), 0, 65535).astype("<u2")
+    # Convert one strip at a time. A full-size sweep can exceed 150 megapixels.
 
     # Uncompressed 16-bit LinearRaw strips (Compression=1): 100% compatible with Lightroom Classic,
     # Adobe Camera Raw, Apple Preview, darktable, and LibRaw/rawpy, and super fast to write!
     y_starts = list(range(0, H, strip_rows))
-    strips = [img16[y0:min(H, y0 + strip_rows)].tobytes() for y0 in y_starts]
+
 
     # ColorMatrix1: DNG spec requires XYZ (D65) -> CameraRGB, which is rawpy's rgb_xyz_matrix directly!
     cm1_vals = color_info["rgb_xyz_matrix"].astype(np.float64).ravel()
@@ -887,8 +887,8 @@ def write_linear_dng_16bit(
 
     # TIFF Tag definitions: (tag, type, count, payload_bytes_or_inline_val)
     # Types: 1=BYTE, 2=ASCII, 3=SHORT, 4=LONG, 5=RATIONAL, 10=SRATIONAL
-    n_strips = len(strips)
-    strip_counts = [len(s) for s in strips]
+    n_strips = len(y_starts)
+    strip_counts = [min(strip_rows, H - y) * W * 6 for y in y_starts]
 
     # Build IFD entries (must be sorted by tag ID!)
     # We'll place header (8B) -> IFD -> extra tag values -> strip pixel data
@@ -955,9 +955,9 @@ def write_linear_dng_16bit(
 
     # Compute actual strip offsets
     strip_offsets = []
-    for s in strips:
+    for count in strip_counts:
         strip_offsets.append(cur_off)
-        cur_off += len(s)
+        cur_off += count
 
     # Patch StripOffsets
     if n_strips > 1:
@@ -981,8 +981,9 @@ def write_linear_dng_16bit(
         f.write(struct.pack("<I", 0))  # next IFD = 0
         for b in extra_blobs:
             f.write(b)
-        for s in strips:
-            f.write(s)
+        for y in y_starts:
+            block = cam_lin[y:y + strip_rows]
+            f.write(np.clip(np.round(block * 65535.0), 0, 65535).astype("<u2").tobytes())
 
     # Copy EXIF, GPS, DateTime, LensModel, Make, Model from base ARW without touching DNG/TIFF image tags!
     subprocess.run(

@@ -216,6 +216,84 @@ class PipelineTests(unittest.TestCase):
         self.assertFalse(any(f.exists() for f in stale))
         self.assertEqual(self.run_folder()["candidates"], 0)
 
+    def test_failed_redo_keeps_previous_file_record_and_preview(self):
+        self.run_folder()
+        before = dict(self.records()[1])
+        path = Path(before["staged_path"])
+        preview = previews_path(self.cache, path, 320)
+        preview.write_bytes(b"previous")
+        with self.assertLogs(pipeline.log, "ERROR"):
+            result = self.run_folder(pano_fn=Mock(side_effect=RuntimeError("no match")), redo=("pano",))
+        self.assertEqual(result["errors"], 1)
+        self.assertEqual(before, dict(self.records()[1]))
+        self.assertEqual(path.read_bytes(), b"dummy dng")
+        self.assertEqual(preview.read_bytes(), b"previous")
+
+    def test_failed_commit_restores_the_previous_staged_dng(self):
+        self.run_folder()
+        before = dict(self.records()[1])
+        staged = Path(before["staged_path"])
+        tmp = staged.with_suffix(".tmp")
+        tmp.write_bytes(b"replacement")
+        # A deferred check fails on commit, after the new DNG is already in place.
+        self.conn.execute("PRAGMA foreign_keys=ON")
+        self.conn.execute("CREATE TABLE dependency (ref INTEGER REFERENCES merges(id) "
+                          "DEFERRABLE INITIALLY DEFERRED)")
+
+        def update():
+            self.conn.execute("UPDATE merges SET version='new' WHERE kind='pano'")
+            self.conn.execute("INSERT INTO dependency VALUES (-1)")
+
+        with self.assertRaises(sqlite3.IntegrityError):
+            pipeline.publish_staged(self.conn, tmp, staged, update)
+        self.assertFalse(tmp.exists())
+        self.assertEqual(staged.read_bytes(), b"dummy dng")
+        self.assertEqual(before, dict(self.records()[1]))
+
+    def test_redetected_sweep_retires_previous_membership(self):
+        self.run_folder()
+        self.conn.execute("UPDATE merges SET source_key='old' WHERE kind='pano'")
+        self.assertEqual(self.run_folder()["ok"], 1)
+        self.assertEqual([r[0] for r in self.conn.execute(
+            "SELECT status FROM merges WHERE kind='pano' ORDER BY id")], ["superseded", "ok"])
+
+    def test_manual_rebuild_uses_ordered_subset_and_stable_stack(self):
+        from review import panorama
+        self.run_folder()
+        record = self.records()[1]
+        path = Path(record["staged_path"])
+        rowid = self.image(path)["rowid"]
+        for row in self.pano:
+            Path(row["path"]).touch()
+        ids = json.loads(record["source_ids"])
+        job = dict(id=rowid, revision=record["created_at"], included=ids[:3][::-1], full=True)
+        for bad in ([ids[0]] * 3, ids[:2], ids[:2] + [1000], ids[:2] + [True]):
+            with self.assertRaises(ValueError):
+                panorama.validate(record, dict(job, included=bad), self.inbox)
+        directory = self.cache / "jobs"
+        panorama.enqueue(directory, rowid, job["revision"], job["included"], True)
+        with self.assertRaises(ValueError):
+            panorama.enqueue(directory, rowid, job["revision"], ids, True)
+
+        def render(paths, tmp, half_size):
+            self.assertFalse(half_size)
+            self.assertEqual(paths, [Path(row["path"]) for row in self.pano[:3]])
+            self.assertEqual(path.read_bytes(), b"dummy dng")
+            tmp.write_bytes(b"full-size")
+            return {"ok": True, "weak_frames": [1], "frames_used": 3}
+
+        with patch.object(pipeline, "_gpu_lease", return_value=pipeline._gpu_lease(False)):
+            panorama.render(self.conn, self.inbox, job, render, self.cache)
+        self.assertEqual(path.read_bytes(), b"full-size")
+        updated = panorama.lookup(self.conn, rowid)
+        self.assertEqual(updated["source_key"], record["source_key"])
+        metadata = panorama.metadata(dict(updated), [{"id": i, "file": f"{i}.ARW"} for i in ids], self.cache)
+        self.assertEqual(metadata["weak"], [ids[1]])
+        self.assertEqual(metadata["included"], ids[:3])
+        self.assertTrue(metadata["full"])
+        with self.assertRaises(ValueError):
+            panorama.validate(updated, job, self.inbox)
+
     def test_pano_falls_back_to_opencv_when_hugin_fails(self):
         import types
         out = self.inbox / "x.dng"
