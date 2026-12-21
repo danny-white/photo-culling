@@ -36,6 +36,8 @@ struct CullCardPage: View {
     @State private var image: UIImage?
     @State private var hasFullSize: Bool
     @State private var loadFailed = false
+    @State private var baseImage: UIImage?
+    @State private var comparingBase = false
 
     @GestureState private var isTouching = false
     @State private var dragOffset = CGSize.zero
@@ -89,6 +91,7 @@ struct CullCardPage: View {
         }
         .task(id: viewURL) { await loadFullSize() }
         .task(id: thumbURL) { await loadThumb() }
+        .task(id: compareBaseID) { await loadCompareBase() }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(card.fileLine)
         .accessibilityValue(statusValue)
@@ -111,18 +114,51 @@ struct CullCardPage: View {
         // has its own tap target, even on a very wide panorama.
         .overlay(alignment: .topLeading) {
             if chrome, let merged = card.stack.merged {
-                Button { onDecide(.choose) } label: {
-                    Label(merged.badge, systemImage: "rectangle.stack")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 7)
-                        .background(.black.opacity(0.72), in: Capsule())
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
+                HStack(spacing: 6) {
+                    Button { onDecide(.choose) } label: {
+                        Label(merged.badge, systemImage: "rectangle.stack")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .background(.black.opacity(0.72), in: Capsule())
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityHint("Review the merged photo and its source RAWs")
+
+                    if let hv = merged.hdrValue {
+                        Text(hv.summary)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(hdrValueColor(hv.verdict))
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 6)
+                            .background(.black.opacity(0.72), in: Capsule())
+                            .allowsHitTesting(false)
+                    }
+
+                    if compareBaseID != nil {
+                        Text(comparingBase ? "0 EV" : "Hold 0 EV")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(comparingBase ? .black : .white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .background(comparingBase ? Color.yellow : Color.black.opacity(0.72), in: Capsule())
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                            .gesture(
+                                DragGesture(minimumDistance: 0)
+                                    .onChanged { _ in
+                                        if !comparingBase { comparingBase = true }
+                                    }
+                                    .onEnded { _ in
+                                        comparingBase = false
+                                    }
+                            )
+                            .accessibilityLabel("Hold to compare with 0 EV original")
+                    }
                 }
-                .buttonStyle(.plain)
-                .accessibilityHint("Review the merged photo and its source RAWs")
                 .padding(.leading, 8)
                 .offset(dragOffset)
                 .opacity(flightFade)
@@ -151,8 +187,8 @@ struct CullCardPage: View {
             }
             ZStack {
                 Color.black
-                if let image {
-                    Image(uiImage: image)
+                if let shownImage = (comparingBase ? (baseImage ?? image) : image) {
+                    Image(uiImage: shownImage)
                         .resizable()
                         .scaledToFit()
                         .grayscale(greyed ? 1 : 0)
@@ -199,6 +235,16 @@ struct CullCardPage: View {
             }
             if isOnlyOnPhone {
                 CullPhonePill()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                    .padding(8)
+            }
+            if comparingBase {
+                Text("0 EV (original)")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.black)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Color.yellow, in: Capsule())
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
                     .padding(8)
             }
@@ -402,5 +448,30 @@ struct CullCardPage: View {
     private func retry() {
         loadFailed = false
         Task { await loadFullSize() }
+    }
+
+    private var compareBaseID: Int? {
+        guard let merged = card.stack.merged, merged.kind == "hdr" else { return nil }
+        return merged.hdrValue?.baseID ?? card.stack.frames.dropFirst().first?.id
+    }
+
+    private func loadCompareBase() async {
+        guard let baseID = compareBaseID else { baseImage = nil; return }
+        let url = services.client.imageURL(id: baseID, size: .view)
+        if let cached = DecodedImageCache.shared.image(for: url, maxPixel: ImagePixels.view) {
+            baseImage = cached
+            return
+        }
+        if let loaded = await ImagePipeline.load(url, maxPixel: ImagePixels.view, loader: services.loader) {
+            baseImage = loaded.image
+        }
+    }
+
+    private func hdrValueColor(_ verdict: String) -> Color {
+        switch verdict {
+        case "worth": return .green
+        case "caution": return .orange
+        default: return .secondary
+        }
     }
 }

@@ -461,6 +461,18 @@ def keep_budget(rows: list[dict], stack_count: int | None = None) -> int:
     return keep_goal(rows, stack_count)["stacks"]
 
 
+def _format_ev_label(offset: float | None) -> str | None:
+    if offset is None:
+        return None
+    val = round(float(offset), 1)
+    if abs(val) < 0.05:
+        return "0 EV"
+    s = f"{val:+.1f}"
+    if s.endswith(".0"):
+        s = s[:-2]
+    return f"{s} EV"
+
+
 def build_stacks(rows: list[dict], measure=None) -> list[dict]:
     """A day's rows (any order) -> stacks in shot order. Panorama confirmation needs pixels, so
     burst candidates come back as kind 'burst' with pano_candidate=True for the caller to confirm.
@@ -476,20 +488,31 @@ def build_stacks(rows: list[dict], measure=None) -> list[dict]:
         bracket = not swept and is_bracket(group)
         lead = lead_of(group, bracket)
         kind = "pano" if swept else "single" if len(group) == 1 else ("bracket" if bracket else "burst")
-        stacks.append({
-            "kind": kind,
-            "lead": lead["rowid"],
-            "pano_candidate": kind == "burst" and pano_candidate(group),
-            "frames": [{
+        base_ev = lead.get("ev") if bracket else None
+        out_frames = []
+        for f in group:
+            fev = f.get("ev")
+            ev_off = round(float(fev) - float(base_ev), 1) if (bracket and fev is not None and base_ev is not None) else None
+            out_frames.append({
                 "id": f["rowid"],
                 "file": f["filename"],
                 "partners": [p["filename"] for p in f["partners"]],
                 "partner_ids": [p["rowid"] for p in f["partners"]],
                 "path": f["path"],
                 "sharpness": f.get("sharpness"),
+                "blown_pct": f.get("blown_pct"),
+                "crushed_pct": f.get("crushed_pct"),
+                "ev": fev,
+                "ev_offset": ev_off,
+                "ev_label": _format_ev_label(ev_off) if ev_off is not None else (_format_ev_label(fev) if bracket and fev is not None else None),
                 "af": [f["af_u"], f["af_v"]] if f.get("af_u") is not None else None,   # AF point, upright fractions
                 "badges": badges_of(f, group, bracket),
-            } for f in group],
+            })
+        stacks.append({
+            "kind": kind,
+            "lead": lead["rowid"],
+            "pano_candidate": kind == "burst" and pano_candidate(group),
+            "frames": out_frames,
         })
     return stacks
 
@@ -500,6 +523,58 @@ def _derived_base_stem(filename: str) -> tuple[str, str] | None:
     if not m:
         return None
     return m.group(2).lower(), m.group(1).lower()
+
+
+def _hdr_value_of(source_frames: list[dict], stats_json: str | None) -> dict:
+    """Summarize whether an HDR merge is meaningfully helping vs. the 0 EV base RAW."""
+    import json as _json
+    base = next((f for f in source_frames if f.get("ev_offset") == 0.0), source_frames[0])
+    base_blown = float(base.get("blown_pct") or 0.0)
+    base_crushed = float(base.get("crushed_pct") or 0.0)
+    hdr_max = None
+    max_motion = None
+    if stats_json:
+        try:
+            st = _json.loads(stats_json) if isinstance(stats_json, str) else stats_json
+            if isinstance(st, dict):
+                if st.get("hdr_max") is not None:
+                    hdr_max = round(float(st["hdr_max"]), 3)
+                mp = st.get("motion_pct")
+                if isinstance(mp, dict) and mp:
+                    vals = [float(v) for v in mp.values() if v is not None]
+                    if vals:
+                        max_motion = round(max(vals), 1)
+        except (ValueError, TypeError):
+            pass
+
+    highlights_helped = base_blown >= 1.0 or (hdr_max is not None and hdr_max > 0.95)
+    shadows_helped = base_crushed >= 5.0
+    high_motion = max_motion is not None and max_motion >= 15.0
+
+    if high_motion and not highlights_helped:
+        verdict, summary = "caution", f"{round(max_motion)}% motion"
+    elif highlights_helped and shadows_helped:
+        verdict = "worth"
+        summary = f"+{base_blown:.1f}% hi · {round(base_crushed)}% sh" if base_blown >= 1.0 else f"Hi + {round(base_crushed)}% sh"
+    elif highlights_helped:
+        verdict = "worth"
+        summary = f"+{base_blown:.1f}% highlights" if base_blown >= 1.0 else "Highlights recovered"
+    elif shadows_helped:
+        verdict, summary = "worth", f"{round(base_crushed)}% shadows lifted"
+    elif high_motion:
+        verdict, summary = "caution", f"{round(max_motion)}% motion"
+    else:
+        verdict, summary = "optional", "0 EV clean"
+
+    return {
+        "verdict": verdict,
+        "summary": summary,
+        "base_id": base["id"],
+        "base_blown_pct": round(base_blown, 2),
+        "base_crushed_pct": round(base_crushed, 2),
+        "hdr_max": hdr_max,
+        "max_motion_pct": max_motion,
+    }
 
 
 def attach_merges(day_stacks: list[dict], merges_by_key: dict[tuple[str, str], dict] | None = None) -> list[dict]:
@@ -558,7 +633,7 @@ def attach_merges(day_stacks: list[dict], merges_by_key: dict[tuple[str, str], d
         source_frames = [dict(f, is_merged=False) for f in s["frames"]]
         s["frames"] = [merged_frame] + source_frames
         s["lead"] = merged_frame["id"]
-        s["merged"] = {
+        merged_info = {
             "id": merged_frame["id"],
             "file": merged_frame["file"],
             "kind": mkind,
@@ -566,6 +641,9 @@ def attach_merges(day_stacks: list[dict], merges_by_key: dict[tuple[str, str], d
             "status": "ok",
             "source_count": len(source_frames),
         }
+        if mkind == "hdr" and source_frames:
+            merged_info["hdr_value"] = _hdr_value_of(source_frames, rec.get("stats_json") if rec else None)
+        s["merged"] = merged_info
 
     if not consumed:
         return day_stacks

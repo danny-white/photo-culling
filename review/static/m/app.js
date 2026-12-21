@@ -834,7 +834,11 @@ function vCull() {
   const s = S.stacks[S.cursor], f = shown(s), st = status(s), n = S.stacks.length;
   const burst = isBurst(), sugg = s.kind === 'pano' || s.kind === 'bracket';
   const lrHere = st.src !== 'lr' && lrMark(f) ? '<span class="bd bd-lr">' + esc(lrWord(f)) + '</span>' : '';
-  const badges = (s.merged ? '<button class="merge-pill" data-act="picker">' + mergeTag(s) + ' RAWs ▸</button>'
+  const hv = s.merged && s.merged.hdr_value;
+  const compareId = s.merged && s.merged.kind === 'hdr' ? ((hv && hv.base_id) || (s.frames[1] && s.frames[1].id)) : null;
+  const badges = (s.merged ? '<button class="merge-pill" data-act="picker">' + mergeTag(s) + ' RAWs ▸</button>' +
+      (hv ? '<span class="bd hdr-val hdr-val-' + esc(hv.verdict) + '">' + esc(hv.summary) + '</span>' : '') +
+      (compareId ? '<button class="merge-pill compare-0ev" data-base-id="' + compareId + '">Hold 0 EV</button>' : '')
     : s.kind === 'pano' ? '<span class="bd bd-dot">Looks like a panorama</span>'
     : s.kind === 'bracket' ? '<span class="bd bd-dot">Looks like a bracket</span>'
     : burst && f.id === s.lead ? '<span class="bd bd-dot">Sharpest</span>' : '') +
@@ -892,7 +896,9 @@ function vStrip() {
   const leadTag = s.merged ? mergeName(s) : 'Sharpest';
   const strip = fr.map((x, i) => {
     const dng = s.merged && i === 0;
-    const tag = dng ? '<span class="pk-tag">' + mergeName(s) + '</span>' : x.id === s.lead ? '<i class="dot"></i>' : '';
+    const tag = dng ? '<span class="pk-tag">' + mergeName(s) + '</span>'
+      : x.ev_label ? '<span class="pk-tag pk-ev">' + esc(x.ev_label) + '</span>'
+      : x.id === s.lead ? '<i class="dot"></i>' : '';
     return '<button class="pk-th' + (dng ? ' pk-merged' : '') + (i === pk.view ? ' cur' : '') + '" data-act="view" data-i="' + i + '" aria-label="Show ' + esc(x.file) + '">' +
       thumb(x) + tag + (pk.sel.has(x.id) ? '<b>' + IC.check + '</b>' : '') + '</button>' +
       (dng ? '<span class="pk-div" aria-hidden="true"></span>' : '');
@@ -902,7 +908,7 @@ function vStrip() {
       '<div class="pk-bd">' + (f.id === s.lead ? '<span class="bd bd-dot">' + leadTag + '</span>' : '') + f.badges.map(b => '<span class="bd">' + esc(b) + '</span>').join('') + lrBadge + '</div>' +
       (m ? '<span class="pk-flag ' + m.v + '">' + esc(m.text) + (m.stars ? ' ' + starText(m.stars) : '') + '</span>' : '') +
       '<button class="pk-tick' + (on ? ' on' : '') + '" data-act="tick" aria-pressed="' + on + '" aria-label="Keep ' + esc(f.file) + '">' + IC.check + '</button>' +
-      '<span class="pk-id">' + esc(stem(f.file)) + ' · ' + (pk.view + 1) + '/' + fr.length + '</span></div>' +
+      '<span class="pk-id">' + esc(stem(f.file)) + (f.ev_label ? ' · ' + esc(f.ev_label) : '') + ' · ' + (pk.view + 1) + '/' + fr.length + '</span></div>' +
     '<div class="pk-strip">' + strip + '</div>' +
     starRow(pk.rate[f.id] || 0, 'Rate this frame') +
     '<p class="pk-note">← → browse · 1–5 rate · ' + (s.merged ? 'Space toggle' : 'P keep · X leave out') + ' · Z focus · Enter save</p>' +
@@ -1827,6 +1833,42 @@ document.addEventListener('input', e => {
   runSearch();
 });
 document.addEventListener('keydown', onKey);
+let _compareOrigSrc = null;
+function setCompare0EV(active, btn) {
+  const img = $('#stage .photo > img');
+  const b = btn || $('.compare-0ev');
+  if (!img || !b) return;
+  const baseId = b.dataset.baseId;
+  if (!baseId) return;
+  if (active) {
+    if (!_compareOrigSrc) _compareOrigSrc = img.src;
+    img.src = imgUrl(baseId, 'view');
+    b.classList.add('active');
+    b.textContent = '0 EV (original)';
+  } else if (_compareOrigSrc) {
+    img.src = _compareOrigSrc;
+    _compareOrigSrc = null;
+    b.classList.remove('active');
+    b.textContent = 'Hold 0 EV';
+  }
+}
+document.addEventListener('pointerdown', e => {
+  const b = e.target.closest('.compare-0ev');
+  if (!b) return;
+  e.preventDefault();
+  setCompare0EV(true, b);
+});
+for (const ev of ['pointerup', 'pointercancel', 'pointerleave']) {
+  document.addEventListener(ev, () => setCompare0EV(false));
+}
+document.addEventListener('keydown', e => {
+  if (S.screen === 'cull' && !S.sheet && !e.repeat && (e.key === 'c' || e.key === 'C') && !/INPUT|TEXTAREA/.test(document.activeElement?.tagName || '')) {
+    setCompare0EV(true);
+  }
+});
+document.addEventListener('keyup', e => {
+  if (e.key === 'c' || e.key === 'C') setCompare0EV(false);
+});
 
 function dayFromHash() {
   const m = location.hash.match(/^#\/day\/(.+)$/);

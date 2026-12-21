@@ -253,3 +253,8 @@ html:not(.wide) #app{padding-bottom:env(safe-area-inset-bottom)}
 .head{position:relative}
 .head .glink{position:absolute;right:16px;top:16px;color:var(--accent);text-decoration:none;font-weight:500;font-size:14px}
 .head .plink{position:absolute;right:88px;top:16px;color:var(--accent);text-decoration:none;font-weight:500;font-size:14px}
+.hdr-val-worth{color:var(--keep)}
+.hdr-val-caution{color:var(--hint)}
+.hdr-val-optional{color:var(--muted)}
+.compare-0ev.active{background:var(--hint);color:#1A1200}
+.pk-ev{background:rgba(0,0,0,.78);color:var(--ink)}

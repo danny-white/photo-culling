@@ -260,6 +260,40 @@ public struct Progress: Codable, Sendable, Hashable {
     }
 }
 
+/// Summary of whether an HDR merge meaningfully recovers highlights/shadows vs. the 0 EV RAW.
+public struct CullHDRValue: Codable, Sendable, Hashable {
+    public let verdict: String
+    public let summary: String
+    public let baseID: Int?
+    public let baseBlownPct: Double?
+    public let baseCrushedPct: Double?
+    public let hdrMax: Double?
+    public let maxMotionPct: Double?
+
+    public init(
+        verdict: String, summary: String, baseID: Int? = nil,
+        baseBlownPct: Double? = nil, baseCrushedPct: Double? = nil,
+        hdrMax: Double? = nil, maxMotionPct: Double? = nil
+    ) {
+        self.verdict = verdict
+        self.summary = summary
+        self.baseID = baseID
+        self.baseBlownPct = baseBlownPct
+        self.baseCrushedPct = baseCrushedPct
+        self.hdrMax = hdrMax
+        self.maxMotionPct = maxMotionPct
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case verdict, summary
+        case baseID = "base_id"
+        case baseBlownPct = "base_blown_pct"
+        case baseCrushedPct = "base_crushed_pct"
+        case hdrMax = "hdr_max"
+        case maxMotionPct = "max_motion_pct"
+    }
+}
+
 /// The merged DNG that precedes its source RAWs in a stack.
 public struct CullMerged: Codable, Sendable, Hashable {
     public let id: Int
@@ -268,19 +302,25 @@ public struct CullMerged: Codable, Sendable, Hashable {
     public let staged: Bool
     public let status: String
     public let sourceCount: Int
+    public let hdrValue: CullHDRValue?
 
-    public init(id: Int, file: String, kind: String, staged: Bool, status: String, sourceCount: Int) {
+    public init(
+        id: Int, file: String, kind: String, staged: Bool, status: String, sourceCount: Int,
+        hdrValue: CullHDRValue? = nil
+    ) {
         self.id = id
         self.file = file
         self.kind = kind
         self.staged = staged
         self.status = status
         self.sourceCount = sourceCount
+        self.hdrValue = hdrValue
     }
 
     enum CodingKeys: String, CodingKey {
         case id, file, kind, staged, status
         case sourceCount = "source_count"
+        case hdrValue = "hdr_value"
     }
 }
 
@@ -335,13 +375,17 @@ public struct Frame: Codable, Sendable, Hashable, Identifiable {
     /// Nearest town, as in `Day.place`.
     public let place: String?
     public let isMerged: Bool?
+    public let ev: Double?
+    public let evOffset: Double?
+    public let evLabel: String?
 
     public init(
         id: Int, file: String, partners: [String] = [], partnerIDs: [Int] = [],
         sharpness: Double? = nil, af: [Double]? = nil, badges: [String] = [],
         lr: LightroomState? = nil, decision: Decision? = nil, lens: String? = nil,
         caption: String? = nil, blownPct: Double? = nil, meanLum: Double? = nil,
-        place: String? = nil, isMerged: Bool? = nil
+        place: String? = nil, isMerged: Bool? = nil,
+        ev: Double? = nil, evOffset: Double? = nil, evLabel: String? = nil
     ) {
         self.id = id
         self.file = file
@@ -358,6 +402,9 @@ public struct Frame: Codable, Sendable, Hashable, Identifiable {
         self.meanLum = meanLum
         self.place = place
         self.isMerged = isMerged
+        self.ev = ev
+        self.evOffset = evOffset
+        self.evLabel = evLabel
     }
 
     enum CodingKeys: String, CodingKey {
@@ -368,6 +415,9 @@ public struct Frame: Codable, Sendable, Hashable, Identifiable {
         case meanLum = "mean_lum"
         case place
         case isMerged = "is_merged"
+        case ev
+        case evOffset = "ev_offset"
+        case evLabel = "ev_label"
     }
 }
 

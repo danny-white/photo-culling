@@ -131,6 +131,13 @@ private struct CullStripPicker: View {
                             .padding(.horizontal, 5)
                             .background(.black.opacity(0.8), in: Capsule())
                             .padding(.bottom, 4)
+                    } else if let ev = item.frame.evLabel {
+                        Text(ev)
+                            .font(.caption2.bold())
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 4)
+                            .background(.black.opacity(0.78), in: Capsule())
+                            .padding(.bottom, 3)
                     } else if item.isSharpest {
                         Circle().fill(Color.yellow).frame(width: 5, height: 5).offset(y: 10)
                     }
@@ -227,7 +234,7 @@ private struct CullStripMain: View {
                     .allowsHitTesting(false)
                 Spacer(minLength: 0)
                 HStack(spacing: 0) {
-                    Text(CullFormat.stem(item.frame.file) + " · \(item.index + 1)/\(picker.frames.count)")
+                    Text(CullFormat.stem(item.frame.file) + (item.frame.evLabel.map { " · \($0)" } ?? "") + " · \(item.index + 1)/\(picker.frames.count)")
                         .font(.system(.caption2, design: .monospaced))
                         .foregroundStyle(Color.white.opacity(0.85))
                         .allowsHitTesting(false)

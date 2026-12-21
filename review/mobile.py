@@ -158,7 +158,7 @@ CREATE TABLE IF NOT EXISTS practice_state(
 """
 
 ROW_COLS = ("rowid, path, filename, capture_ts, camera, sharpness, exposure_flag, mean_lum, "
-            "blown_pct, phash, place, drive, seq, ev, af_u, af_v")
+            "blown_pct, crushed_pct, phash, place, drive, seq, ev, af_u, af_v")
 DETAIL_COLS = "rowid, lens, caption, blown_pct, mean_lum, place"
 FLAGS = ("pick", "reject", "none")
 VIAS = ("sweep", "card", "burst", "rescue")
@@ -693,7 +693,7 @@ def make_blueprint(*, db_ro, anno, pc, cache_dir: Path, static_dir: Path, state_
         try:
             folder = f"{LIBRARY_ROOT}/{day}"
             rows = con.execute(
-                "SELECT kind, source_key, output_file, staged_path, final_path, status "
+                "SELECT kind, source_key, output_file, staged_path, final_path, status, stats_json "
                 "FROM merges WHERE folder=? AND status='ok'",
                 (folder,),
             ).fetchall()
