@@ -37,7 +37,7 @@ struct CullCardPage: View {
     @State private var hasFullSize: Bool
     @State private var loadFailed = false
     @State private var baseImage: UIImage?
-    @State private var comparingBase = false
+    @GestureState private var isHoldingCompare = false
 
     @GestureState private var isTouching = false
     @State private var dragOffset = CGSize.zero
@@ -84,6 +84,7 @@ struct CullCardPage: View {
             .frame(width: geometry.size.width, height: geometry.size.height)
             .gesture(taps(photo: photoRect(fit: fit, in: geometry.size, edge: edge)))
             .gesture(drag(stage: geometry.size))
+            .simultaneousGesture(holdCompareGesture)
         }
         .onChange(of: isTouching) { _, touching in
             // A drag the system cut short never calls `onEnded`; the card still has to come back.
@@ -114,52 +115,32 @@ struct CullCardPage: View {
         // has its own tap target, even on a very wide panorama.
         .overlay(alignment: .topLeading) {
             if chrome, let merged = card.stack.merged {
-                HStack(spacing: 6) {
+                VStack(alignment: .leading, spacing: 5) {
                     Button { onDecide(.choose) } label: {
                         Label(merged.badge, systemImage: "rectangle.stack")
                             .font(.caption.weight(.bold))
                             .foregroundStyle(.white)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 7)
-                            .background(.black.opacity(0.72), in: Capsule())
-                            .frame(minHeight: 44)
+                            .background(.black.opacity(0.75), in: Capsule())
+                            .frame(minHeight: 36)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityHint("Review the merged photo and its source RAWs")
 
                     if let hv = merged.hdrValue {
-                        Text(hv.summary)
+                        Text(hdrRecommendationText(hv))
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(hdrValueColor(hv.verdict))
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 6)
-                            .background(.black.opacity(0.72), in: Capsule())
-                            .allowsHitTesting(false)
-                    }
-
-                    if compareBaseID != nil {
-                        Text(comparingBase ? "0 EV" : "Hold 0 EV")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(comparingBase ? .black : .white)
                             .padding(.horizontal, 10)
-                            .padding(.vertical, 7)
-                            .background(comparingBase ? Color.yellow : Color.black.opacity(0.72), in: Capsule())
-                            .frame(minHeight: 44)
-                            .contentShape(Rectangle())
-                            .gesture(
-                                DragGesture(minimumDistance: 0)
-                                    .onChanged { _ in
-                                        if !comparingBase { comparingBase = true }
-                                    }
-                                    .onEnded { _ in
-                                        comparingBase = false
-                                    }
-                            )
-                            .accessibilityLabel("Hold to compare with 0 EV original")
+                            .padding(.vertical, 6)
+                            .background(.black.opacity(0.75), in: Capsule())
+                            .allowsHitTesting(false)
                     }
                 }
                 .padding(.leading, 8)
+                .padding(.top, 4)
                 .offset(dragOffset)
                 .opacity(flightFade)
                 .disabled(flying != nil || sliding)
@@ -187,7 +168,7 @@ struct CullCardPage: View {
             }
             ZStack {
                 Color.black
-                if let shownImage = (comparingBase ? (baseImage ?? image) : image) {
+                if let shownImage = (isHoldingCompare ? (baseImage ?? image) : image) {
                     Image(uiImage: shownImage)
                         .resizable()
                         .scaledToFit()
@@ -238,7 +219,7 @@ struct CullCardPage: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
                     .padding(8)
             }
-            if comparingBase {
+            if isHoldingCompare {
                 Text("0 EV (original)")
                     .font(.caption.weight(.bold))
                     .foregroundStyle(.black)
@@ -455,6 +436,17 @@ struct CullCardPage: View {
         return merged.hdrValue?.baseID ?? card.stack.frames.dropFirst().first?.id
     }
 
+    private var holdCompareGesture: some Gesture {
+        LongPressGesture(minimumDuration: 0.22, maximumDistance: 14)
+            .sequenced(before: DragGesture(minimumDistance: 0))
+            .updating($isHoldingCompare) { value, state, _ in
+                guard compareBaseID != nil, flying == nil, !sliding else { return }
+                if case .second(true, _) = value {
+                    state = true
+                }
+            }
+    }
+
     private func loadCompareBase() async {
         guard let baseID = compareBaseID else { baseImage = nil; return }
         let url = services.client.imageURL(id: baseID, size: .view)
@@ -464,6 +456,14 @@ struct CullCardPage: View {
         }
         if let loaded = await ImagePipeline.load(url, maxPixel: ImagePixels.view, loader: services.loader) {
             baseImage = loaded.image
+        }
+    }
+
+    private func hdrRecommendationText(_ hv: CullHDRValue) -> String {
+        switch hv.verdict {
+        case "worth": return "Use HDR · \(hv.summary)"
+        case "caution": return "Check 0 EV · \(hv.summary)"
+        default: return "0 EV is fine · \(hv.summary)"
         }
     }
 

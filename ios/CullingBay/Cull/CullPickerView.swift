@@ -94,64 +94,71 @@ private struct CullStripPicker: View {
             }
             .onAppear { proxy.scrollTo(picker.viewIndex, anchor: .center) }
         }
-        .frame(height: 76)
+        .frame(height: 88)
     }
 
     private func thumbnail(_ item: CullPickerFrame) -> some View {
         let isCurrent = item.index == picker.viewIndex
         let ticked = picker.isTicked(item.id)
         let mergeLabel = item.index == 0 ? picker.stack.merged?.label : nil
+        let evLabel = item.frame.evLabel ?? (mergeLabel == nil ? item.frame.ev.map { val in
+            let r = (val * 10).rounded() / 10
+            if abs(r) < 0.05 { return "0 EV" }
+            let s = r == r.rounded() ? String(format: "%+.0f", r) : String(format: "%+.1f", r)
+            return "\(s) EV"
+        } : nil)
         // A decision on this frame that the PC does not have yet.
         let onlyOnPhone = session.queue.isPending(frameID: item.id)
         return Button { picker.show(item.index) } label: {
-            RemoteImage(url: services.client.imageURL(id: item.id, size: .thumb), fit: true)
-                .frame(width: 62, height: 42)
-                .background(Color.black)
-                .clipShape(RoundedRectangle(cornerRadius: 4))
-                .padding(2)
-                .overlay {
-                    RoundedRectangle(cornerRadius: 6)
-                        .strokeBorder(isCurrent ? Color.white : Color.clear, lineWidth: 2)
-                }
-                .overlay(alignment: .topTrailing) {
-                    if ticked {
-                        Image(systemName: "checkmark")
-                            .font(.system(size: 10, weight: .heavy))
-                            .foregroundStyle(Color.black)
-                            .frame(width: 18, height: 18)
-                            .background(Color.green, in: Circle())
-                            .offset(x: 6, y: -6)
+            VStack(spacing: 3) {
+                RemoteImage(url: services.client.imageURL(id: item.id, size: .thumb), fit: true)
+                    .frame(width: 62, height: 42)
+                    .background(Color.black)
+                    .clipShape(RoundedRectangle(cornerRadius: 4))
+                    .padding(2)
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 6)
+                            .strokeBorder(isCurrent ? Color.white : Color.clear, lineWidth: 2)
                     }
-                }
-                .overlay(alignment: .bottom) {
-                    if let mergeLabel {
-                        Text(mergeLabel)
-                            .font(.caption2.bold())
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 5)
-                            .background(.black.opacity(0.8), in: Capsule())
-                            .padding(.bottom, 4)
-                    } else if let ev = item.frame.evLabel {
-                        Text(ev)
-                            .font(.caption2.bold())
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 4)
-                            .background(.black.opacity(0.78), in: Capsule())
-                            .padding(.bottom, 3)
-                    } else if item.isSharpest {
-                        Circle().fill(Color.yellow).frame(width: 5, height: 5).offset(y: 10)
+                    .overlay(alignment: .topTrailing) {
+                        if ticked {
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 10, weight: .heavy))
+                                .foregroundStyle(Color.black)
+                                .frame(width: 18, height: 18)
+                                .background(Color.green, in: Circle())
+                                .offset(x: 6, y: -6)
+                        }
                     }
-                }
-                .overlay(alignment: .topLeading) {
-                    if onlyOnPhone {
-                        Image(systemName: "iphone")
-                            .font(.system(size: 9, weight: .bold))
-                            .foregroundStyle(Color.orange)
-                            .shadow(color: .black, radius: 1)
-                            .padding(5)
-                            .accessibilityHidden(true)
+                    .overlay(alignment: .bottom) {
+                        if let mergeLabel {
+                            Text(mergeLabel)
+                                .font(.caption2.bold())
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 5)
+                                .background(.black.opacity(0.8), in: Capsule())
+                                .padding(.bottom, 4)
+                        } else if evLabel == nil && item.isSharpest {
+                            Circle().fill(Color.yellow).frame(width: 5, height: 5).offset(y: 10)
+                        }
                     }
+                    .overlay(alignment: .topLeading) {
+                        if onlyOnPhone {
+                            Image(systemName: "iphone")
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundStyle(Color.orange)
+                                .shadow(color: .black, radius: 1)
+                                .padding(5)
+                                .accessibilityHidden(true)
+                        }
+                    }
+                if let label = mergeLabel ?? evLabel {
+                    Text(label)
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(isCurrent ? .white : .secondary)
+                        .lineLimit(1)
                 }
+            }
         }
         .buttonStyle(.plain)
         .accessibilityLabel(item.frame.file + (mergeLabel.map { ", \($0)" } ?? (item.isSharpest ? ", the sharpest" : "")))

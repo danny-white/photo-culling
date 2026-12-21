@@ -1854,9 +1854,10 @@ function setCompare0EV(active, btn) {
 }
 document.addEventListener('pointerdown', e => {
   const b = e.target.closest('.compare-0ev');
-  if (!b) return;
-  e.preventDefault();
-  setCompare0EV(true, b);
+  if (b) { e.preventDefault(); setCompare0EV(true, b); return; }
+  if (S.screen === 'cull' && !S.sheet && e.target.closest('#stage .photo') && $('.compare-0ev')) {
+    setCompare0EV(true);
+  }
 });
 for (const ev of ['pointerup', 'pointercancel', 'pointerleave']) {
   document.addEventListener(ev, () => setCompare0EV(false));
