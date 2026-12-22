@@ -57,6 +57,7 @@ MARKERS=${MARKERS:-$PROJ/trial_out/ingest_markers}     # one file per shoot fold
 LOG=${LOG:-$PROJ/trial_out/ingest_watch.log}
 PY=${PY:-./venv/bin/python}                            # run from $PROJ, so this is the venv's Python
 PETS_PY=${PETS_PY:-./venv-pets/bin/python}             # the venv with torch, for the `pets` step (skipped if absent)
+SCORE_PY=${SCORE_PY:-/home/danny/danny-MS-7C37/photo-intelligence/.venv/bin/python}  # venv with torch + transformers, for `scores` (skipped if absent)
 CHECK_MOUNT=${CHECK_MOUNT:-1}                          # 0 skips both mount guards: for tests only
 STABLE_MINUTES=${STABLE_MINUTES:-15}                   # a folder must be quiet this long before we touch it
 DRY_RUN=${DRY_RUN:-0}                                  # 1: log what would happen, run nothing, write nothing
@@ -70,7 +71,8 @@ STATUS_HELPER=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/ingest_status.
 STATUS=$(dirname -- "$DB")/ingest-status.json
 [ "$DRY_RUN" = 1 ] || mkdir -p "$MARKERS"
 cd "$PROJ" || exit 1
-if [ -x "$PETS_PY" ]; then STEP_TOTAL=11; fi
+if [ -x "$PETS_PY" ]; then STEP_TOTAL=$((STEP_TOTAL + 1)); fi
+if [ -x "$SCORE_PY" ] && [ -f "$PROJ/review/scores.py" ]; then STEP_TOTAL=$((STEP_TOTAL + 1)); fi
 log() {
     local line
     line="[$(date -Is)] $*"
@@ -448,6 +450,14 @@ for folder in "${todo[@]}"; do
     # the phone's grids never wait on the NAS. Not fatal; review/previews.py with no --folder backfills.
     if ! run_step previews "$PY" review/previews.py --db "$DB" --folder "$folder" --workers 4; then
         log "previews FAILED for $folder (non-fatal, continuing)"
+    fi
+
+    # Best-effort LAION aesthetic scores (GPU via gpu-scheduler) for Culling Bay's likely-rejects
+    # and suggestions (DAN-450). Runs after previews; a missing score never blocks culling.
+    if [ -x "$SCORE_PY" ] && [ -f "$PROJ/review/scores.py" ]; then
+        if ! run_step scores "$SCORE_PY" review/scores.py score --db "$DB" --folder "$folder"; then
+            log "scores FAILED for $folder (non-fatal, continuing)"
+        fi
     fi
 
     # Best-effort auto HDR + Pano merging (stages 16-bit Linear DNGs into $INBOX/merges and builds

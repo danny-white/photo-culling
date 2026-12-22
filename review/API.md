@@ -318,13 +318,14 @@ reads, and the plug-in's receipts move them on (see `decision.state`).
 
 ### Day
 
-`GET /m/api/day/<day>` → `{day, folder, date?, summary?, budget, stacks: [Stack], progress?}`
+`GET /m/api/day/<day>` → `{day, folder, date?, summary?, budget, precull, stacks: [Stack], progress?}`
 (404 `{error}` for an unknown day). The background Lightroom report scan updates decision
 state after a receipt has stabilized.
 
 | Field | Type | Meaning |
 |---|---|---|
 | `budget` | `{stacks, per_hour, hours, basis}` | The soft goal of stacks to keep (since 25 Nov 2026): a third of the day's stacks, rounded up, but no more than `per_hour` (10) per hour of shooting, a cap that is never below 5. So at least 1 for any day with photos, and 0 for none. `hours` is the shooting time (pauses over 10 min count as 10), 2 decimals. `basis` says which limit set the goal, for the note: `a third of 33 stacks`, `10 an hour for 1.2 h of shooting`, `the minimum of 5, for 11 min of shooting`, `the day’s one stack`; empty for a day with no stacks. |
+| `precull` | `{scored, scored_stacks, total_stacks, flagged, cutoff, model_version, personal_model?}` | Pre-cull scoring summary (DAN-450). `scored` is true when at least half of the day's stacks (and at least 2) have LAION scores. `flagged` is the number of stacks marked `likely_reject` (lowest `cutoff` = 0.15). Missing scores never block culling. |
 | `progress` | `{pass, cursor}?` | Where the last session stopped; null until the first progress save, including after Send. When present, `pass` and `cursor` are ints. |
 
 Stack (stacks are in shot order):
@@ -335,6 +336,12 @@ Stack (stacks are in shot order):
 | `kind` | string | `single`, `burst`, `bracket` or `pano`. Brackets and panoramas suggest Keep all. `pano` shows only once a pixel check has confirmed 3+ frames that slide one way: either one burst, or separate presses each within 3 s of the last (a hand-held sweep, which the camera numbers as presses), joined into one stack. |
 | `lead` | int | Frame `id` to show first: the sharpest frame; a bracket's base exposure |
 | `frames` | [Frame] | In shot order. A single stack has one frame. |
+| `scene` | int | 0-indexed scene number in shot order (stacks within 30 s, or within 3 min with CLIP B/32 cosine ≥ 0.75). Merged panoramas are timed by their source RAWs. |
+| `closest` | int? | Stack `id` of the closest look-alike shot within 10 min with CLIP B/32 cosine ≥ 0.85, or null. |
+| `rank` | int? | 1-indexed descending appeal rank within the day (`1` = highest), or null if unscored. |
+| `score` | number? | Combined within-day standardized score (LAION + VLM aesthetic + personal CLIP model), or null if unscored. |
+| `suggested` | bool | True when `rank` is within `budget.stacks`; false if unscored. Suggestion only. |
+| `likely_reject` | bool | True for the day's lowest 15% of scored stacks; false if unscored. Suggestion only. |
 
 Frame:
 
@@ -413,7 +420,7 @@ Database ids and cursors are signed 64-bit integers. Booleans do not count as in
 | `changes` | List of 1 to 500 objects |
 | `changes[].id` | A frame `id` (or a `partner_ids` entry). Required, an int. |
 | `changes[].flag` | `pick`, `reject` or `none` (`none` takes a flag back off) |
-| `changes[].via` | `card` (a decision on the card), `burst` (from the burst picker), `rescue` (a photo pulled back from the reject pile) or `sweep` (the web app no longer sends it) |
+| `changes[].via` | `card` (a decision on the card), `burst` (from the burst picker), `rescue` (a photo pulled back from the reject pile), `precull` (from the likely-rejects view) or `sweep` (the web app no longer sends it) |
 | `changes[].stars` | For `pick`, an int from 1 to 5, null or omitted. For `reject` and `none` it is dropped. |
 | `changes[].note` | String of up to 500 characters; `""` if omitted or null. The web app writes `Burst reject · kept DSC05050, DSC05051` on the rejected frames of a burst it kept frames of. |
 

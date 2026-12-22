@@ -11,7 +11,7 @@ from pathlib import Path
 
 
 UPDATE_EVERY = 10
-PHOTO_STEPS = {"tagging", "embeddings", "picture embeddings", "faces", "places", "shot info", "previews"}
+PHOTO_STEPS = {"tagging", "embeddings", "picture embeddings", "faces", "places", "shot info", "previews", "scores"}
 PHOTO_PROGRESS = re.compile(rb"^(?:\[(\d+)/(\d+)\] |(\d+)/(\d+)  )")
 
 

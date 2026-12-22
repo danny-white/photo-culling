@@ -535,6 +535,32 @@ class RetryBackoff(WatcherCase):
         self.assertEqual({s["step_total"] for s in steps}, {10})
         self.assertEqual(self.marker_text(d), self.signature(d))
 
+    def test_the_scores_step_runs_after_previews_when_present(self):
+        d = self.folder("2026-10-01")
+        (self.root / "review").mkdir(exist_ok=True)
+        (self.root / "review" / "scores.py").write_text("# stub\n")
+        self.assertEqual(self.poll(SCORE_PY=self.py, CAPTURE_STATUS=1).returncode, 0)
+        names = self.step_names()
+        self.assertEqual(names[names.index("review/previews.py"):names.index("review/previews.py") + 3],
+                         ["review/previews.py", "review/scores.py", "export"])
+        self.assertIn(f"review/scores.py score --db {self.db} --folder {d}", self.calls())
+        steps = [json.loads(line) for line in (self.stub / "steps.jsonl").read_text().splitlines()]
+        self.assertEqual([s["step"] for s in steps][-3:], ["previews", "scores", "export"])
+        self.assertEqual({s["step_total"] for s in steps}, {11})
+        self.assertEqual(self.marker_text(d), self.signature(d))
+
+    def test_a_failed_scores_step_is_logged_and_the_folder_still_finishes(self):
+        d = self.folder("2026-10-01")
+        (self.root / "review").mkdir(exist_ok=True)
+        (self.root / "review" / "scores.py").write_text("# stub\n")
+        (self.stub / "rc.scores").write_text("1")
+        self.poll(SCORE_PY=self.py)
+        self.assertEqual(self.log_lines("scores FAILED for "), [f"scores FAILED for {d} (non-fatal, continuing)"])
+        self.assertEqual(self.marker_text(d), self.signature(d))
+        names = self.step_names()
+        self.assertEqual(names[names.index("review/scores.py"):names.index("review/scores.py") + 2],
+                         ["review/scores.py", "export"])
+
     def test_a_failed_faces_group_is_logged_and_the_folder_still_finishes(self):
         d = self.folder("2026-10-01")
         (self.stub / "rc.faces-group").write_text("1")

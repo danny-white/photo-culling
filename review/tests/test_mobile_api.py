@@ -654,7 +654,11 @@ class MobileApi(unittest.TestCase):
                           "PracticeState")
 
     # ------------------------------------------------ the Cull half of the contract
-    STACK = {"id": int, "kind": str, "lead": int, "frames": list}
+    STACK = {"id": int, "kind": str, "lead": int, "frames": list,
+             "scene": int, "closest": (int, None), "rank": (int, None),
+             "score": ((int, float), None), "suggested": bool, "likely_reject": bool}
+    PRECULL = {"scored": bool, "scored_stacks": int, "total_stacks": int, "flagged": int,
+               "cutoff": (int, float), "model_version": str, "personal_model": (str, None)}
     FRAME = {"id": int, "file": str, "partners": list, "partner_ids": list, "sharpness": ((int, float), None),
              "af": (list, None), "badges": list, "lr": (dict, None), "decision": (dict, None),
              "lens": (str, None), "caption": (str, None), "blown_pct": ((int, float), None),
@@ -664,7 +668,7 @@ class MobileApi(unittest.TestCase):
     BUDGET = {"stacks": int, "per_hour": int, "hours": (int, float), "basis": str}
     PROGRESS = {"pass": int, "cursor": int}
     CULL_DAY = {"day": str, "folder": str, "date": (str, None), "summary": (str, None), "budget": dict,
-                "stacks": list, "progress": (dict, None)}
+                "precull": dict, "stacks": list, "progress": (dict, None)}
     DAY_MATCH = {"day": str, "n": int, "ids": list, "match_ids": list, "why": str}
     KINDS = {"single", "burst", "bracket", "pano"}
     BADGES = {"Blown", "Dark", "Softer"}
@@ -703,6 +707,7 @@ class MobileApi(unittest.TestCase):
         self.assert_shape(body, self.CULL_DAY, "CullDay")
         self.assertEqual((body["day"], body["folder"], body["date"]), (DAY, "2026-10-01", "2026-10-01"))
         self.assert_shape(body["budget"], self.BUDGET, "Budget")
+        self.assert_shape(body["precull"], self.PRECULL, "Precull")
         if body["progress"] is not None:
             self.assert_shape(body["progress"], self.PROGRESS, "Progress")
         kinds, lrs = set(), []

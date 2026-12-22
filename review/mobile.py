@@ -42,7 +42,7 @@ import previews
 import region_decode
 import search
 import stacks
-from review import gpu_export, raw_render, hdr_render, panorama
+from review import gpu_export, raw_render, hdr_render, panorama, scores
 
 log = logging.getLogger(__name__)
 
@@ -155,13 +155,27 @@ CREATE TABLE IF NOT EXISTS practice_state(
   updated_at    TEXT NOT NULL,
   downloaded_at TEXT,
   done_at       TEXT);
+CREATE TABLE IF NOT EXISTS precull_log(
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  day           TEXT NOT NULL,
+  action_id     TEXT NOT NULL,
+  path          TEXT NOT NULL,
+  flag          TEXT NOT NULL,
+  via           TEXT NOT NULL,
+  likely_reject INTEGER,
+  suggested     INTEGER,
+  rank          INTEGER,
+  score         REAL,
+  model_version TEXT,
+  logged_at     TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS precull_log_day ON precull_log(day);
 """
 
 ROW_COLS = ("rowid, path, filename, capture_ts, camera, sharpness, exposure_flag, mean_lum, "
             "blown_pct, crushed_pct, phash, place, drive, seq, ev, af_u, af_v")
 DETAIL_COLS = "rowid, lens, caption, blown_pct, mean_lum, place"
 FLAGS = ("pick", "reject", "none")
-VIAS = ("sweep", "card", "burst", "rescue")
+VIAS = ("sweep", "card", "burst", "rescue", "precull")
 
 
 def now_iso() -> str:
@@ -424,6 +438,7 @@ def make_blueprint(*, db_ro, anno, pc, cache_dir: Path, static_dir: Path, state_
     days_checked = 0.0
     opened_days = collections.OrderedDict()
     opened_days_lock = threading.Lock()
+    precull_by_day = collections.OrderedDict()
     full_cache: dict[str, Image.Image] = {}          # path -> full-resolution decode, oldest first
     full_lock = threading.Lock()
     decode_slots = threading.Semaphore(DECODES_AT_ONCE)
@@ -1608,19 +1623,59 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
             q = ",".join("?" * len(ids))
             details = {r["rowid"]: dict(r) for r in con.execute(
                 f"SELECT {DETAIL_COLS} FROM images WHERE rowid IN ({q})", ids)}
+            laion_by_path, aesthetic_by_path, clip_by_path, personal_model = scores.load_day_scoring_inputs(
+                con, paths
+            )
         finally:
             con.close()
+        budget = stacks.keep_goal(rows, len(day_stacks))
+        ts_by_id = {r["rowid"]: r.get("capture_ts") for r in rows}
+        precull_meta, precull_stacks = scores.score_day_stacks(
+            day_stacks,
+            budget_stacks=budget["stacks"],
+            ts_by_id=ts_by_id,
+            laion_by_path=laion_by_path,
+            aesthetic_by_path=aesthetic_by_path,
+            clip_by_path=clip_by_path,
+            personal_model=personal_model,
+        )
+        day_precull_map = {}
+        path_by_id = {r["rowid"]: r["path"] for r in rows}
+        for s, ps in zip(day_stacks, precull_stacks):
+            entry = {
+                "likely_reject": 1 if ps["likely_reject"] else 0,
+                "suggested": 1 if ps["suggested"] else 0,
+                "rank": ps["rank"],
+                "score": ps["score"],
+                "model_version": precull_meta["model_version"] if precull_meta["scored"] else None,
+            }
+            for f in s["frames"]:
+                day_precull_map[f["path"]] = entry
+                for pid in f.get("partner_ids") or ():
+                    pp = path_by_id.get(pid)
+                    if pp:
+                        day_precull_map[pp] = entry
+        with opened_days_lock:
+            precull_by_day[day] = day_precull_map
+            precull_by_day.move_to_end(day)
+            if len(precull_by_day) > 16:
+                precull_by_day.popitem(last=False)
         progress = None
         if ds and ds["pass"] is not None:
             cursor = ds["cursor"]
             if ds["cursor_path"]:
-                path_by_id = {r["rowid"]: r["path"] for r in rows}
                 cursor = next((i for i, s in enumerate(day_stacks) for f in s["frames"]
                                if ds["cursor_path"] == f["path"] or any(
                                    path_by_id.get(pid) == ds["cursor_path"] for pid in f["partner_ids"])), cursor)
             progress = {"pass": ds["pass"], "cursor": cursor}
-        for i, s in enumerate(day_stacks):
+        for i, (s, ps) in enumerate(zip(day_stacks, precull_stacks)):
             s["id"] = i
+            s["scene"] = ps["scene"]
+            s["closest"] = ps["closest"]
+            s["rank"] = ps["rank"]
+            s["score"] = ps["score"]
+            s["suggested"] = ps["suggested"]
+            s["likely_reject"] = ps["likely_reject"]
             s.pop("pano_candidate", None)
             for f in s["frames"]:
                 path = f.pop("path")
@@ -1641,7 +1696,8 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
         return jsonify({
             "day": day, "folder": day.rsplit("/", 1)[-1], "date": day_date(day),
             "summary": day_summaries().get(f"{LIBRARY_ROOT}/{day}"),
-            "budget": stacks.keep_goal(rows, len(day_stacks)),
+            "budget": budget,
+            "precull": precull_meta,
             "stacks": day_stacks,
             "progress": progress,
         })
@@ -1706,15 +1762,26 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
                 con.execute("INSERT INTO cull_actions(action_id, day, at, label, before) VALUES (?,?,?,?,?)",
                             (action_id, day, at, body.get("label") or "",
                              json.dumps({p: before.get(p) for p in paths.values()})))
+                with opened_days_lock:
+                    precull_map = precull_by_day.get(day) or {}
                 for c in changes:
                     stars = c.get("stars") if c["flag"] == "pick" else None
+                    path = paths[c["id"]]
                     con.execute(
                         """INSERT INTO cull_decisions(path, day, flag, stars, note, via, decided_at, state)
                            VALUES (?,?,?,?,?,?,?,'draft')
                            ON CONFLICT(path) DO UPDATE SET flag=excluded.flag, stars=excluded.stars,
                              note=excluded.note, via=excluded.via, decided_at=excluded.decided_at,
                              state='draft', outcome=NULL, sent_at=NULL, landed_at=NULL, send_version=NULL""",
-                        (paths[c["id"]], day, c["flag"], stars, c.get("note") or "", c["via"], at))
+                        (path, day, c["flag"], stars, c.get("note") or "", c["via"], at))
+                    pm = precull_map.get(path)
+                    if pm and pm.get("model_version"):
+                        con.execute(
+                            """INSERT INTO precull_log(day, action_id, path, flag, via, likely_reject,
+                                 suggested, rank, score, model_version, logged_at)
+                               VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                            (day, action_id, path, c["flag"], c["via"], pm["likely_reject"],
+                             pm["suggested"], pm["rank"], pm["score"], pm["model_version"], at))
                 con.commit()
             finally:
                 con.close()
