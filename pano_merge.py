@@ -33,6 +33,8 @@ import rawpy
 import torch
 import torch.nn.functional as F
 
+from review.local_dng import built_locally
+
 
 def linear_to_srgb_u8(lin: np.ndarray, exposure_mult: float = 1.0) -> np.ndarray:
     x = np.clip(lin * exposure_mult, 0.0, 1.0)
@@ -326,10 +328,12 @@ def read_exif_exposure_multipliers(arw_paths: list[Path]) -> list[float]:
     return [float(np.clip(e_ref / max(e, 1e-9), 0.25, 4.0)) for e in exposures]
 
 
-def decode_arw_camera_native(path: Path, vig_knots: np.ndarray | None, dist_knots: np.ndarray | None, locked_wb: list[float] | None = None, ev_mult: float = 1.0, half_size: bool = True):
+def decode_arw_camera_native(path: Path, vig_knots: np.ndarray | None, dist_knots: np.ndarray | None, locked_wb: list[float] | None = None, ev_mult: float = 1.0, half_size: bool = True,
+                             preview: bool = True):
     """Decode ARW to:
       - cam_lin: float32 camera-native linear RGB [0..1] (EXIF exposure-normalized + Sony vignette corrected!)
-      - srgb_bgr: uint8 sRGB preview (locked WB + exposure-normalized + vignette + distortion corrected)
+      - srgb_bgr: uint8 sRGB preview (locked WB + exposure-normalized + vignette + distortion corrected),
+        or None with preview=False, which skips a second demosaic
       - color_info: camera_wb & rgb_xyz_matrix for Linear DNG tags
     """
     import cv2
@@ -347,7 +351,7 @@ def decode_arw_camera_native(path: Path, vig_knots: np.ndarray | None, dist_knot
             output_color=rawpy.ColorSpace.raw,
         )
         # Use locked_wb across all frames so AWB drift never corrupts sRGB preview gain estimation
-        srgb16 = raw.postprocess(
+        srgb16 = None if not preview else raw.postprocess(
             use_camera_wb=(locked_wb is None),
             user_wb=locked_wb if locked_wb is not None else None,
             half_size=half_size,
@@ -358,10 +362,13 @@ def decode_arw_camera_native(path: Path, vig_knots: np.ndarray | None, dist_knot
         )
 
     cam_lin = apply_sony_vignette_linear_np(cam16.astype(np.float32) / 65535.0, vig_knots) * float(ev_mult)
+    color_info = {"camera_wb": cam_wb, "rgb_xyz_matrix": rgb_xyz}
+    if not preview:
+        return cam_lin, None, color_info
     srgb_lin = apply_sony_vignette_linear_np(srgb16.astype(np.float32) / 65535.0, vig_knots) * float(ev_mult)
     srgb_rgb = linear_to_srgb_u8(srgb_lin, exposure_mult=1.0)
     srgb_bgr = undistort_preview_sony(cv2.cvtColor(srgb_rgb, cv2.COLOR_RGB2BGR), dist_knots)
-    return cam_lin, srgb_bgr, {"camera_wb": cam_wb, "rgb_xyz_matrix": rgb_xyz}
+    return cam_lin, srgb_bgr, color_info
 
 
 # ---------------------------------------------------------------------------
@@ -973,31 +980,32 @@ def write_linear_dng_16bit(
     else:
         encoded_entries = [(t, ty, c, strip_offsets[0] if t == 273 else v) for (t, ty, c, v) in encoded_entries]
 
-    with open(out_path, "wb") as f:
-        f.write(struct.pack("<2sHI", b"II", 42, ifd_offset))
-        f.write(struct.pack("<H", n_entries))
-        for tag, typ, cnt, val in encoded_entries:
-            f.write(struct.pack("<HHII", tag, typ, cnt, val))
-        f.write(struct.pack("<I", 0))  # next IFD = 0
-        for b in extra_blobs:
-            f.write(b)
-        for y in y_starts:
-            block = cam_lin[y:y + strip_rows]
-            f.write(np.clip(np.round(block * 65535.0), 0, 65535).astype("<u2").tobytes())
+    with built_locally(out_path) as local:
+        with open(local, "wb") as f:
+            f.write(struct.pack("<2sHI", b"II", 42, ifd_offset))
+            f.write(struct.pack("<H", n_entries))
+            for tag, typ, cnt, val in encoded_entries:
+                f.write(struct.pack("<HHII", tag, typ, cnt, val))
+            f.write(struct.pack("<I", 0))  # next IFD = 0
+            for b in extra_blobs:
+                f.write(b)
+            for y in y_starts:
+                block = cam_lin[y:y + strip_rows]
+                f.write(np.clip(np.round(block * 65535.0), 0, 65535).astype("<u2").tobytes())
 
-    # Copy EXIF, GPS, DateTime, LensModel, Make, Model from base ARW without touching DNG/TIFF image tags!
-    subprocess.run(
-        [
-            "exiftool", "-overwrite_original", "-q", "-q",
-            "-TagsFromFile", str(base_arw),
-            "-Make", "-Model", "-DateTimeOriginal", "-CreateDate", "-ModifyDate",
-            "-ExposureTime", "-FNumber", "-ISO", "-FocalLength", "-FocalLengthIn35mmFormat",
-            "-LensModel", "-LensMake", "-ExposureCompensation", "-GPS*",
-            "-Software=Antigravity GPU Pano 16-bit Linear DNG",
-            str(out_path),
-        ],
-        check=True,
-    )
+        # Copy EXIF, GPS, DateTime, LensModel, Make, Model from base ARW without touching DNG/TIFF image tags!
+        subprocess.run(
+            [
+                "exiftool", "-overwrite_original", "-q", "-q",
+                "-TagsFromFile", str(base_arw),
+                "-Make", "-Model", "-DateTimeOriginal", "-CreateDate", "-ModifyDate",
+                "-ExposureTime", "-FNumber", "-ISO", "-FocalLength", "-FocalLengthIn35mmFormat",
+                "-LensModel", "-LensMake", "-ExposureCompensation", "-GPS*",
+                "-Software=Antigravity GPU Pano 16-bit Linear DNG",
+                str(local),
+            ],
+            check=True,
+        )
 
 
 # ---------------------------------------------------------------------------

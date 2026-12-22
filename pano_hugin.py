@@ -247,8 +247,8 @@ def _stitch(arw_paths: list[Path], out_dng: Path, work: Path, half_size: bool) -
 
     def decode(i: int):
         """Write lin_<i>.tif (linear RGB + valid-pixel alpha); return its 99.9th percentile and colour info."""
-        lin, _bgr, info = pm.decode_arw_camera_native(arw_paths[i], None, None, locked_wb=wb,
-                                                      ev_mult=ev[i], half_size=half_size)
+        lin, _, info = pm.decode_arw_camera_native(arw_paths[i], None, None, locked_wb=wb, ev_mult=ev[i],
+                                                   half_size=half_size, preview=False)
         h, w = lin.shape[:2]
         with maps_lock:
             if (w, h) not in maps:
@@ -273,7 +273,9 @@ def _stitch(arw_paths: list[Path], out_dng: Path, work: Path, half_size: bool) -
     for i in range(len(arw_paths)):
         bgra = cv2.imread(str(work / f"lin_{i:03d}.tif"), cv2.IMREAD_UNCHANGED)
         bgra[..., :3] = np.clip(bgra[..., :3] * gain, 0, 1) ** (1 / 2.2)
-        cv2.imwrite(str(work / f"prev_{i:03d}.tif"), (bgra * 65535).astype(np.uint16))
+        # OpenCV compresses 16-bit TIFFs by default, which took four times as long to write.
+        cv2.imwrite(str(work / f"prev_{i:03d}.tif"), (bgra * 65535).astype(np.uint16),
+                    [cv2.IMWRITE_TIFF_COMPRESSION, 1])
         names.append(f"prev_{i:03d}.tif")
         del bgra
     decode_s = time.perf_counter() - t0

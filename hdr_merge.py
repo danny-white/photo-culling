@@ -28,6 +28,8 @@ import scipy.ndimage as ndi
 import torch
 import torch.nn.functional as F
 
+from review.local_dng import built_locally
+
 # Adobe DNG dual-illuminant matrices for known bodies; other cameras fall back to LibRaw's rgb_xyz_matrix.
 KNOWN_CAMERA_PROFILES: dict[str, dict] = {
     "SONY ILCE-7RM3": {
@@ -683,37 +685,38 @@ def write_compressed_float16_dng(
         for (tag, ttype, count, payload) in entries
     ]
 
-    with open(out_path, "wb") as f:
-        f.write(struct.pack("<2sHI", b"II", 42, ifd_offset))
-        f.write(struct.pack("<H", len(entries)))
-        for tag, ttype, count, payload in entries:
-            if len(payload) <= 4:
-                f.write(struct.pack("<HHI", tag, ttype, count) + payload + b"\x00" * (4 - len(payload)))
-            else:
-                f.write(struct.pack("<HHII", tag, ttype, count, ext_offsets[tag]))
-        f.write(struct.pack("<I", 0))
-        if f.tell() % 2:
-            f.write(b"\x00")
-        for tag, ttype, count, payload in entries:
-            if len(payload) > 4:
-                assert f.tell() == ext_offsets[tag]
-                f.write(payload)
-                if f.tell() % 2:
-                    f.write(b"\x00")
-        while f.tell() < data_cursor:
-            f.write(b"\x00")
-        for t in tiles_cmp:
-            f.write(t)
+    with built_locally(out_path) as local:
+        with open(local, "wb") as f:
+            f.write(struct.pack("<2sHI", b"II", 42, ifd_offset))
+            f.write(struct.pack("<H", len(entries)))
+            for tag, ttype, count, payload in entries:
+                if len(payload) <= 4:
+                    f.write(struct.pack("<HHI", tag, ttype, count) + payload + b"\x00" * (4 - len(payload)))
+                else:
+                    f.write(struct.pack("<HHII", tag, ttype, count, ext_offsets[tag]))
+            f.write(struct.pack("<I", 0))
+            if f.tell() % 2:
+                f.write(b"\x00")
+            for tag, ttype, count, payload in entries:
+                if len(payload) > 4:
+                    assert f.tell() == ext_offsets[tag]
+                    f.write(payload)
+                    if f.tell() % 2:
+                        f.write(b"\x00")
+            while f.tell() < data_cursor:
+                f.write(b"\x00")
+            for t in tiles_cmp:
+                f.write(t)
 
-    # Copy camera/lens/exposure/GPS EXIF from reference RAW, preserving Orientation=1
-    subprocess.run([
-        "exiftool", "-overwrite_original",
-        "-TagsFromFile", str(ref.path),
-        "-EXIF:all", "-GPS:all",
-        "-Orientation#=1",
-        "-Software=CullingBay GPU HDR v2",
-        str(out_path),
-    ], check=True, stdout=subprocess.DEVNULL)
+        # Copy camera/lens/exposure/GPS EXIF from reference RAW, preserving Orientation=1
+        subprocess.run([
+            "exiftool", "-overwrite_original",
+            "-TagsFromFile", str(ref.path),
+            "-EXIF:all", "-GPS:all",
+            "-Orientation#=1",
+            "-Software=CullingBay GPU HDR v2",
+            str(local),
+        ], check=True, stdout=subprocess.DEVNULL)
 
 
 def merge_bracket_to_dng(raw_paths: list[Path], out_path: Path, device: str = "cuda") -> dict:
