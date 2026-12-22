@@ -2,7 +2,7 @@
    link, with a web view for direct links to days containing merged stacks.
    Plain JavaScript, no build step. Talks to /m/api (review/mobile.py); every tap is saved on the
    PC at once, through a retry queue that survives a dropped connection or a reload.
-   One pass per day: days -> cards (details rail, burst picker, focus check) -> rejects review,
+   Optional likely-rejects pass on scored days, then: days -> cards (details rail, burst picker, focus check) -> rejects review,
    with a soft goal of stacks to keep: a third of the day's, at most 10 an hour of shooting. */
 (async () => {
 'use strict';
@@ -331,13 +331,19 @@ function act(label, changes, extra) {
 }
 S.undone = {};      // action_id -> history entry, for an undo the PC may refuse
 S.hists = new Map(); // day -> its Undo history, kept for the session when you leave the day
-const DAY_SCREENS = ['cull', 'picker', 'focus', 'summary', 'grid', 'large'];
+const DAY_SCREENS = ['pre-grid', 'pre-card', 'cull', 'picker', 'focus', 'summary', 'grid', 'large'];
 const histOf = day => (S.day && S.day.day === day ? S.hist : S.hists.get(day));
-function undo() {
+function undo(index = S.hist.length - 1) {
   if (!S.day || !DAY_SCREENS.includes(S.screen)) return;
-  const h = S.hist.pop();
-  if (!h) { toast('Nothing to undo'); return; }
-  h.at = S.hist.length;
+  if (index < 0) return toast('Nothing to undo');
+  const [h] = S.hist.splice(index, 1);
+  const pre = inPre() ? S.screen : S.picker?.from;
+  if (h.skip) {
+    S.pre.marks.set(h.lead, true);
+    S.picker = null;
+    return preCard(S.day.stacks.find(s => s.lead === h.lead));
+  }
+  h.at = index;
   h.undoneFrom = h.before.map(([id]) => [id, copy(S.dec[id])]);
   for (const [id, d] of h.before) { if (d) S.dec[id] = d; else delete S.dec[id]; }
   S.edits++;
@@ -347,6 +353,11 @@ function undo() {
   S.picker = null;
   closeSheet();
   toast('Undone: ' + h.label);
+  if (pre && h.rowLeads) {
+    if (pre === 'pre-card') return preCard(S.day.stacks.find(s => s.lead === h.rowLeads[0]));
+    S.screen = 'pre-grid';
+    return draw();
+  }
   if (h.screen === 'summary') { S.screen = 'summary'; return draw(); }
   const back = S.stacks.findIndex(s => s.id === h.stack);   // the same stack, wherever a search put it
   S.cursor = back >= 0 ? back : Math.min(h.cursor, S.stacks.length - 1);
@@ -388,6 +399,7 @@ function decideRefused(actionId) {
   }
 }
 function commit(label, changes) {
+  if (inPre() || S.picker?.from) return preDecide(label, changes, [S.stacks[S.cursor]]);
   act(label, changes);
   S.picker = null;
   closeSheet();
@@ -960,6 +972,236 @@ function panoFocus(s,p) {
     '</button><button class="pb2 pri" data-act="keep">Keep panorama</button></div>':'');
 }
 
+/* ---------------------------------------------------------------- optional likely-rejects pass
+   S.day.stacks is always in shot order. Only the normal pass (S.stacks) can
+   be reordered by a search or by scene rank. Stack IDs index the day response. */
+const scored = () => S.day?.precull?.scored === true && !window.cbPhone;
+const inPre = () => S.screen === 'pre-grid' || S.screen === 'pre-card';
+const marked = s => !status(s).done && (S.pre.marks.get(s.lead) ?? s.likely_reject);
+const pending = () => S.day.stacks.filter(marked);
+const closest = s => scored() && s.closest != null && s.closest !== s.id ? S.day.stacks[s.closest] : null;
+function scenes(stacks) {
+  const groups = [];
+  for (const s of stacks) {
+    if (!groups.length || groups.at(-1)[0].scene !== s.scene) groups.push([]);
+    groups.at(-1).push(s);
+  }
+  return groups;
+}
+function bestFirst(stacks) {
+  const best = g => g.reduce((rank, s) => Math.min(rank, s.rank ?? Infinity), Infinity);
+  return scenes(stacks).sort((a, b) => best(a) - best(b)).flat();
+}
+function preRows() {
+  const rows = [];
+  for (const group of scenes(S.day.stacks)) {
+    if (group.length === 1 && rows.at(-1)?.lone) rows.at(-1).items.push(group[0]);
+    else rows.push({ lone: group.length === 1, items: [...group] });
+  }
+  return rows.filter(r => r.items.some(s => s.likely_reject));
+}
+function preTools() {
+  // A temporary grid over the picker or focus check must not reorder its underlying frames.
+  if (!scored() || (S.screen === 'grid' && !['cull', 'summary'].includes(S.gridFrom))) return '';
+  const launch = S.day.stacks.some(s => s.likely_reject)
+    ? '<button class="pc-btn" data-act="pre-grid">Likely rejects · ' + pending().length + '</button>' : '';
+  const order = S.matches ? '' : '<div class="seg"><button data-act="shot-order" aria-pressed="' + !S.best + '">Shot order</button>' +
+    '<button data-act="best-order" aria-pressed="' + S.best + '">Best scenes first</button></div>';
+  return '<div class="pc-tools">' + launch + order + '</div>';
+}
+function preHeader(cards) {
+  const n = pending().length;
+  return top(backBtn('pre-exit', firstOpen() < 0 ? 'Review' : 'Cull'), 'Likely rejects', dayTitle(S.day) + ' · ' + n + ' left',
+    '<div class="seg"><button data-act="pre-grid" aria-pressed="' + !cards + '">Grid</button>' +
+    '<button data-act="pre-cards" aria-pressed="' + cards + '"' + (!n && !cards ? ' disabled' : '') + '>Cards</button></div>');
+}
+const frameLink = s => s.merged ? 'Open sources' : 'Open burst · ' + s.frames.length;
+function preTile(s, side = '') {
+  const f = shown(s), st = status(s), on = !side && marked(s), multi = s.frames.length > 1;
+  const label = st.done ? st.v === 'reject' ? 'Rejected' : 'Kept' : '';
+  const open = ' data-id="' + s.id + '"';
+  const toggle = side || st.done ? 'data-act="pre-inspect"' : 'data-act="pre-mark" aria-pressed="' + on + '"';
+  const action = side || st.done ? 'Open' : on ? 'Spare' : 'Mark';
+  return '<div class="pc-tile' + (side ? ' outside' : '') + (st.done ? ' st-' + st.v : '') + '">' +
+    '<button class="pc-pic" ' + toggle + open + ' aria-label="' + esc(action + ' ' + f.file + (side ? ', ' + side : '')) + '">' +
+    thumb(f) + (on ? '<b>' + IC.x + '</b>' : '') + '</button>' +
+    '<div class="pc-caption"><span>' + esc([side, label, stem(f.file)].filter(Boolean).join(' · ')) + '</span>' +
+    (!side && !st.done ? '<button class="pc-link" data-act="' + (multi ? 'pre-picker' : 'pre-open') + '"' + open + '>' +
+      (multi ? frameLink(s) : 'Open') + '</button>' : '') + '</div></div>';
+}
+// A row can be undone after later rows, but never over a newer decision on any of its frames.
+function rowUndo(items) {
+  const leads = new Set(items.map(s => s.lead));
+  const i = S.hist.findLastIndex(h => h.rowLeads?.some(id => leads.has(id)));
+  if (i < 0) return -1;
+  const h = S.hist[i], ids = new Set(h.changes.map(c => c.id));
+  if (!h.rowLeads.every(id => leads.has(id)) || h.changes.some(c => !sameDecision(S.dec[c.id], decisionOf(c)))) return -1;
+  return S.hist.slice(i + 1).some(later => later.changes?.some(c => ids.has(c.id))) ? -1 : i;
+}
+function preRow({ lone, items }) {
+  const day = S.day.stacks, key = items[0].id, last = items.at(-1).id;
+  const targets = items.filter(marked), undoAt = rowUndo(items);
+  const hot = i => i >= key && i <= last && (day[i].likely_reject || marked(day[i]));
+  const near = i => hot(i) || hot(i - 1) || hot(i + 1);
+  const fold = items.some(s => !near(s.id)), all = !fold || S.pre.expanded.has(key);
+  const attr = ' data-row="' + key + '"', expand = ' data-act="pre-expand"' + attr;
+  const name = lone ? (items.length === 1 ? 'Single shot' : 'Unrelated shots') : 'Same scene';
+  const frames = items.flatMap(s => s.frames), firstFile = stem(frames[0].file);
+  const range = firstFile + (frames.length > 1 ? ' – ' + stem(frames.at(-1).file) : '');
+  let tiles = '', skip = 0;
+  function gap() {
+    if (skip) tiles += '<button class="pc-gap"' + expand + ' aria-label="Show ' + skip + ' more">+' + skip + '</button>';
+    skip = 0;
+  }
+  if (key && (all || hot(key))) tiles += preTile(day[key - 1], 'Before');
+  for (const s of items) {
+    if (all || near(s.id)) { gap(); tiles += preTile(s); }
+    else skip++;
+  }
+  gap();
+  if (day[last + 1] && (all || hot(last))) tiles += preTile(day[last + 1], 'After');
+  return '<section class="pc-row"' + attr + '><header><strong>' + name + '</strong><span>' +
+    frames.length + (frames.length === 1 ? ' frame' : ' frames') + ' · ' + esc(range) + '</span>' +
+    (fold ? '<button class="pc-link"' + expand + '>' + (all ? 'Show less' : 'Show all ' + items.length) + '</button>' : '') +
+    '<div class="pc-actions">' + (undoAt < 0 ? '' : '<button class="pc-btn" data-act="pre-undo"' + attr + '>Undo</button>') +
+    '<button class="pc-btn reject" data-act="pre-reject-row"' + attr + (targets.length ? '>Reject ' + targets.length : ' disabled>None marked') +
+    '</button></div></header><div class="pc-tiles">' + tiles + '</div></section>';
+}
+function vPreGrid() {
+  return preHeader(false) + '<div class="scroll pc-grid"><p>Click a photo to mark or spare it. Reject covers every frame in each marked stack.</p>' +
+    (pending().length ? '' : '<p>No likely rejects left. <button class="pc-link" data-act="pre-exit">' +
+      (firstOpen() < 0 ? 'Review the day' : 'Continue culling') + '</button></p>') + preRows().map(preRow).join('') + '</div>';
+}
+function preFigure(s, label, current = false) {
+  const f = s && shown(s), st = s && status(s);
+  return '<figure' + (current ? ' class="pc-current"' : '') + '><figcaption><strong>' + label + '</strong>' +
+    (f ? ' · ' + esc(stem(f.file)) + (st.done ? st.v === 'reject' ? ' · Rejected' : ' · Kept' : '') : '') + '</figcaption>' +
+    (f ? '<button class="pc-image" data-act="pre-inspect" data-id="' + s.id + '"><img src="' + viewImage(f) + '" alt="' + esc(f.file) + '"></button>'
+      : '<div class="pc-image">No photo</div>') + '</figure>';
+}
+function vPreCard() {
+  const day = S.day.stacks, s = S.stacks[S.cursor], i = s.id, near = closest(s);
+  const extra = near && Math.abs(near.id - i) > 1, multi = s.frames.length > 1;
+  const off = status(s).done ? ' disabled' : '';
+  return preHeader(true) + '<div class="pc-trio' + (extra ? ' four' : '') + '">' +
+    preFigure(day[i - 1], 'Before') + preFigure(s, marked(s) ? 'Likely reject' : 'This stack', true) +
+    preFigure(day[i + 1], 'After') + (extra ? preFigure(near, 'Closest look-alike') : '') + '</div>' +
+    '<div class="pc-controls"><div class="pc-nav"><button class="pc-btn" data-act="pre-prev" aria-label="Previous flagged stack">←</button>' +
+    '<button class="pc-btn" data-act="pre-next" aria-label="Next flagged stack">→</button>' +
+    (multi ? '<button class="pc-link" data-act="pre-picker" data-id="' + i + '">' + frameLink(s) + '</button>' : '') +
+    '</div><div class="pc-actions"><button class="pc-btn reject" data-act="pre-reject"' + off + '>Reject' + (multi ? ' all ' + s.frames.length : '') + '</button>' +
+    '<button class="pc-btn" data-act="undo"' + (S.hist.length ? '' : ' disabled') + '>Undo</button>' +
+    '<button class="pc-btn" data-act="pre-skip"' + (marked(s) ? '' : ' disabled') + '>Not sure</button>' +
+    '<button class="pc-btn keep" data-act="pre-keep"' + off + '>Keep</button></div></div>';
+}
+function preCard(s) {
+  if (!s) { S.screen = 'pre-grid'; return draw(); }
+  S.cursor = S.stacks.indexOf(s);
+  S.screen = 'pre-card';
+  draw();
+}
+function preStep(dir) {
+  const list = pending(), at = S.stacks[S.cursor].id;
+  preCard(dir > 0 ? list.find(s => s.id > at) || list[0] : list.findLast(s => s.id < at) || list.at(-1));
+}
+function preDecide(label, changes, targets) {
+  if (changes.length > 500) return toast('The limit is 500 frames per action. Spare some stacks and reject in smaller groups.');
+  const grid = S.screen === 'pre-grid' || S.picker?.from === 'pre-grid';
+  if (targets.some(s => status(s).done)) return;
+  act(label, changes.map(c => ({ ...c, via: 'precull' })), {
+    rowLeads: targets.map(s => s.lead), stack: targets[0].id
+  });
+  S.picker = null;
+  if (grid) { S.screen = 'pre-grid'; draw(); }
+  else preStep(1);
+  toast(label + clashNote(lrClashes(changes), lrRatedRejects(changes)), true);
+}
+function preAction(a, data = {}) {
+  const s = S.stacks[S.cursor], t = S.day.stacks[+data.id], key = +data.row;
+  switch (a) {
+    case 'pre-exit': {
+      S.hist = S.hist.filter(h => !h.skip);
+      const i = firstOpen(S.pre.resume);
+      S.screen = i < 0 ? 'summary' : 'cull';
+      if (i >= 0) S.cursor = i;
+      saveProgress(i < 0);
+      return draw();
+    }
+    case 'pre-grid':
+      if (!inPre()) {
+        // Do not let a late review refresh replace the day behind the marked tiles.
+        refreshSeq++;
+        S.pre.resume = S.cursor;
+        S.gridFrom = null;
+      }
+      S.screen = 'pre-grid';
+      return draw();
+    case 'pre-expand':
+      if (S.pre.expanded.has(key)) S.pre.expanded.delete(key); else S.pre.expanded.add(key);
+      return draw();
+    case 'pre-mark':
+      if (!status(t).done) S.pre.marks.set(t.lead, !marked(t));
+      return draw();
+    case 'pre-undo': case 'pre-reject-row': {
+      const { items } = preRows().find(r => r.items[0].id === key);
+      if (a === 'pre-undo') return undo(rowUndo(items));
+      const targets = items.filter(marked), frames = targets.flatMap(x => x.frames);
+      if (targets.length) preDecide('Rejected ' + frames.length + (frames.length === 1 ? ' frame' : ' frames'),
+        frames.map(f => ({ id: f.id, flag: 'reject' })), targets);
+      return;
+    }
+    case 'pre-open': return preCard(t);
+    case 'pre-cards': return preCard(marked(s) ? s : pending()[0]);
+    case 'pre-next': return preStep(1);
+    case 'pre-prev': return preStep(-1);
+    case 'pre-inspect': return inspectStacks(t);
+    case 'pre-picker':
+      if (status(t).done) return inspectStacks(t);
+      S.cursor = S.stacks.indexOf(t);
+      return openPicker(true);
+    case 'pre-skip':
+      if (!marked(s)) return;
+      S.hist.push({ skip: true, stack: s.id, lead: s.lead });
+      S.pre.marks.set(s.lead, false);
+      toast('Left for the normal pass', true);
+      return preStep(1);
+    case 'pre-keep':
+    case 'pre-reject':
+      if (status(s).done) return;
+      if (a === 'pre-keep' && isBurst()) return openPicker(true);
+      return decide(a === 'pre-keep' ? 'keep' : 'reject');
+  }
+}
+// Read-only inspection for context (including bursts outside the row) and normal comparisons.
+function inspectStacks(s, other) {
+  const dialog = document.createElement('dialog');
+  dialog.className = 'pc-dialog';
+  dialog.setAttribute('aria-label', other ? 'Side by side' : 'Inspect frames');
+  const frames = s.frames;
+  let i = frames.indexOf(shown(s));
+  const image = f => '<figure><img src="' + viewImage(f) + '" alt="' + esc(f.file) + '"><figcaption>' + esc(f.file) + '</figcaption></figure>';
+  dialog.innerHTML = '<header><strong>' + (other ? 'Side by side' : 'Inspect frames') + '</strong><button class="pc-btn">Close</button></header>' +
+    '<div class="pc-pair"></div><div class="pc-nav"></div>';
+  $('header button', dialog).onclick = () => dialog.close();
+  const nav = $('.pc-nav', dialog);
+  function render() {
+    $('.pc-pair', dialog).innerHTML = image(frames[i]) + (other ? image(shown(other)) : '');
+    if (!other && frames.length > 1) {
+      nav.innerHTML = '<button class="pc-btn">Previous</button>' + (i + 1) + ' of ' + frames.length + '<button class="pc-btn">Next</button>';
+      nav.firstChild.onclick = () => step(-1);
+      nav.lastChild.onclick = () => step(1);
+    }
+  }
+  function step(d) { i = (i + frames.length + d) % frames.length; render(); }
+  dialog.onkeydown = e => {
+    if (!other && ['ArrowLeft', 'ArrowRight'].includes(e.key)) { e.preventDefault(); step(e.key === 'ArrowLeft' ? -1 : 1); }
+  };
+  dialog.onclose = () => dialog.remove();
+  render();
+  document.body.append(dialog);
+  dialog.showModal();
+}
+
 function vCull() {
   const s = S.stacks[S.cursor], f = shown(s), st = status(s), n = S.stacks.length;
   const burst = isBurst(), sugg = s.kind === 'pano' || s.kind === 'bracket';
@@ -992,7 +1234,7 @@ function vCull() {
   return top(backBtn('days', 'Days'), dayTitle(S.day), S.matches ? '' : togo,
       '<div class="tools"><button class="ico af-tgl" data-act="toggle-af" aria-pressed="' + S.showAF + '" aria-label="Show the camera’s AF point">AF</button><button class="ico" data-act="grid" aria-label="Show every photo in a grid">' + IC.grid + '</button></div>',
       S.matches ? '<button class="mchip" data-act="matches">' + S.matches.n + ' match' + (S.matches.n === 1 ? '' : 'es') + ' first</button> · ' + left + ' to go' : '') +
-    '<div class="prog"><i style="width:' + (doneCount() / n * 100).toFixed(1) + '%"></i></div>' + budgetBar() +
+    preTools() + '<div class="prog"><i style="width:' + (doneCount() / n * 100).toFixed(1) + '%"></i></div>' + budgetBar() +
     '<div class="stage" id="stage"><div class="' + cls + '">' +
       photo(f, afBox(f) + stLine(s, st) + '<div class="badges">' + badges + '</div>') + '</div>' + band + '</div>' +
     (s.merged?.pano ? panoActions(s) : '') +
@@ -1199,7 +1441,7 @@ function vGrid() {
   return top(backBtn('grid', S.gridFrom === 'summary' ? 'Review' : 'Cards'), dayTitle(S.day),
       n.pick + ' picked · ' + n.reject + ' rejected · ' + n.none + ' unflagged',
       '<div class="tools"><button class="ico on" data-act="grid" aria-label="Back to the cards">' + IC.grid + '</button></div>') +
-    '<div class="dtools gv-tools"><div class="seg" role="tablist">' + Object.entries(GRID_FILTERS).map(([k, label]) =>
+    preTools() + '<div class="dtools gv-tools"><div class="seg" role="tablist">' + Object.entries(GRID_FILTERS).map(([k, label]) =>
       '<button data-act="grid-filter" data-f="' + k + '" aria-selected="' + (S.gridFilter === k) + '">' + label + '</button>').join('') + '</div></div>' +
     '<div class="scroll"><div class="gv-grid">' + shown.map(tile).join('') + '</div>' +
     (shown.length ? '' : '<p class="note">Nothing here.</p>') +
@@ -1301,6 +1543,7 @@ function draw() {
   rememberStrip();
   const list = view.dataset.screen === 'days' && $('#days-list', view);
   if (list) S.daysScroll = list.scrollTop;   // where you were in the days, for coming back
+  if (view.dataset.screen === 'pre-grid' && S.pre) S.pre.scroll = $('.pc-grid', view).scrollTop;
   const was = view.dataset.screen, sc = $(':scope > .scroll', view), keepTop = sc && was === S.screen ? sc.scrollTop : 0;
   const active = lastInputKey && view.contains(document.activeElement) ? { ...document.activeElement.dataset } : null;
   if (S.screen === 'picker' && !S.picker) S.screen = 'cull';
@@ -1308,13 +1551,15 @@ function draw() {
   const scr = S.screen;
   view.innerHTML = scr === 'days' ? vDays() : scr === 'loading' ? vLoading('Loading the day…')
     : scr === 'error' ? vLoading(S.error || 'Something went wrong')
+    : scr === 'pre-grid' ? vPreGrid() : scr === 'pre-card' ? vPreCard()
     : scr === 'picker' ? vStrip()
     : scr === 'summary' ? vSummary() : scr === 'focus' ? vFocus() : scr === 'grid' ? vGrid() : scr === 'large' ? vLarge() : vCull();
   view.dataset.screen = scr;
   if (scr === 'days') window.CB?.paintImport();
   if (scr === 'days' && S.daysScroll) { const l = $('#days-list', view); if (l) l.scrollTop = S.daysScroll; }
   if (keepTop) { const l = $(':scope > .scroll', view); if (l) l.scrollTop = keepTop; }   // a drop or rescue redraws the review
-  if (scr === 'summary' && ['cull', 'picker', 'focus'].includes(was)) refreshDay();
+  if (scr === 'pre-grid') $('.pc-grid', view).scrollTop = S.pre.scroll;
+  if (scr === 'summary' && ['cull', 'picker', 'focus', 'pre-grid', 'pre-card'].includes(was)) refreshDay();
   layoutWide();
   bindPhotos(view, perfT);
   restoreStrip();
@@ -1350,7 +1595,7 @@ function layoutWide() {
   const f = picking ? s.frames[S.picker.view] : shown(s), details = detailHTML(s, f);
   const header = document.createElement('header');
   header.className = 'wide-header';
-  for (const el of view.querySelectorAll(':scope > .top, :scope > .net, :scope > .prog, :scope > .budget')) header.append(el);
+  for (const el of view.querySelectorAll(':scope > .top, :scope > .net, :scope > .prog, :scope > .budget, :scope > .pc-tools')) header.append(el);
   view.prepend(header);
   const rail = document.createElement('aside');
   rail.className = 'detail-rail'; rail.setAttribute('aria-label', 'Photo details');
@@ -1363,6 +1608,12 @@ function layoutWide() {
     badges.before(pill);
   }
   if (badges) rail.append(badges);
+  if (!picking && scored()) {
+    const other = closest(s);
+    if (s.suggested && !status(s).done) rail.insertAdjacentHTML('beforeend', '<span class="pc-suggest">★ Suggested</span>');
+    if (other) rail.insertAdjacentHTML('beforeend', '<button class="pc-link" data-act="compare-near">Compare side by side · ' +
+      esc(stem(shown(other).file)) + '</button>');
+  }
   let band = $('#band', view);
   if (!band) {
     band = document.createElement('div'); band.className = 'band'; band.id = 'band';
@@ -1394,12 +1645,12 @@ function layoutWide() {
 function dayFilmstrip() {
   return '<nav class="day-filmstrip" data-strip-key="' + esc(S.day.day + ':day') + '" aria-label="Day stacks">' +
     S.stacks.map((s, i) => {
-      const f = shown(s), st = status(s);
+      const f = shown(s), st = status(s), hint = scored() && s.suggested && !st.done;
       const tag = s.merged ? mergeTag(s) : s.frames.length;
       return '<button class="film-thumb' + (s.merged ? ' merged' : '') + (st.done ? ' st-' + st.v : '') + (i === S.cursor ? ' cur' : '') +
         '" data-act="film-jump" data-stack="' + i + '" aria-current="' + (i === S.cursor) + '" aria-label="' +
-        esc(f.file + (s.merged ? ', ' + tag + ' RAWs' : s.frames.length > 1 ? ', ' + tag + ' frames' : '') + (st.done ? ', ' + (st.v === 'reject' ? 'rejected' : 'kept') : '')) + '">' +
-        thumb(f) + (s.frames.length > 1 ? '<span>' + tag + '</span>' : '') + '</button>';
+        esc(f.file + (hint ? ', suggested' : '') + (s.merged ? ', ' + tag + ' RAWs' : s.frames.length > 1 ? ', ' + tag + ' frames' : '') + (st.done ? ', ' + (st.v === 'reject' ? 'rejected' : 'kept') : '')) + '">' +
+        thumb(f) + (hint ? '<b class="pc-star" title="Suggested">★</b>' : '') + (s.frames.length > 1 ? '<span>' + tag + '</span>' : '') + '</button>';
     }).join('') + '</nav>';
 }
 const stripPositions = new Map();
@@ -1632,7 +1883,8 @@ function onKey(e) {
     e.preventDefault();
     if (S.sheet) closeSheet();
     else if (S.screen === 'focus') closeFocus();
-    else if (S.screen === 'picker') { S.picker = null; S.screen = 'cull'; draw(); }
+    else if (S.screen === 'picker') closePicker();
+    else if (inPre()) preAction(S.screen === 'pre-card' ? 'pre-grid' : 'pre-exit');
     else if (S.screen === 'large') { S.large = null; S.screen = 'summary'; draw(); }
     else if (S.screen === 'grid') { S.screen = S.gridFrom || 'cull'; S.gridFrom = null; draw(); }
     else if (S.screen === 'summary') { S.screen = 'cull'; draw(); }
@@ -1648,6 +1900,18 @@ function onKey(e) {
     }
     return;
   }
+  if (inPre()) {
+    const action = S.screen === 'pre-grid' ? (k === 'g' ? 'pre-cards' : null) : {
+      g: 'pre-grid', ArrowLeft: 'pre-prev', ArrowRight: 'pre-next', x: 'pre-reject', ArrowDown: 'pre-reject',
+      p: 'pre-keep', k: 'pre-keep', ArrowUp: 'pre-keep', b: 'pre-picker', Backspace: 'undo',
+    }[k];
+    if (!action) return;
+    e.preventDefault();
+    if (action === 'undo') return undo();
+    if (action === 'pre-picker' && S.stacks[S.cursor].frames.length === 1) return;
+    return preAction(action, { id: S.stacks[S.cursor].id });
+  }
+  if (k === 'g' && S.picker?.from) return;
   if (k === '?') { e.preventDefault(); return showKeys(); }
   if (!S.day) return;
   if (k === 'Backspace') {   // undo, but only where a tap was just made: the card and the picker
@@ -1714,7 +1978,8 @@ function onKey(e) {
 /* ---------------------------------------------------------------- navigation */
 // Leaving a day: its Undo history is kept for when it opens again this session.
 function leaveDay() {
-  if (S.day) S.hists.set(S.day.day, S.hist);
+  if (S.day) S.hists.set(S.day.day, S.hist.filter(h => !h.skip));
+  S.pre = null; S.best = false;
   S.day = null; S.stacks = []; S.hist = []; S.picker = null; S.focus = null; S.large = null;
 }
 let openSeq = 0;   // the day being opened: a late answer for another one is dropped
@@ -1774,6 +2039,7 @@ function arrange(body) {
       S.matches = { n: first.length, label: match.label };
     }
   }
+  if (S.best && scored() && !S.matches) S.stacks = bestFirst(body.stacks);
   S.daySig = JSON.stringify(body);
   return queuedAt;
 }
@@ -1811,6 +2077,7 @@ async function openDay(day, match, body) {   // match: {ids, label} from a searc
   }
   if (seq !== openSeq || S.screen !== 'loading') return;   // you went back, or opened another day
   S.day = body; S.hist = S.hists.get(body.day) || []; S.picker = null; S.match = match || null;
+  S.pre = { marks: new Map(), expanded: new Set(), scroll: 0, resume: 0 };
   const queuedAt = arrange(body);
   const p = body.progress;
   S.pass = 2;                       // one pass now; the server still records pass and position
@@ -1900,8 +2167,14 @@ function openPicker(fromStart, at) {
   for (const f of picked) if (frameMark(f)?.stars) rate[f.id] = frameMark(f).stars;
   if (s.merged && !status(s).done) picked.push(s.frames[0]);
   const open = at != null ? at : fromStart ? s.lead : shown(s).id;
-  S.picker = { sel: new Set(picked.map(f => f.id)), view: Math.max(0, s.frames.findIndex(f => f.id === open)), rate };
+  S.picker = { from: inPre() ? S.screen : null, sel: new Set(picked.map(f => f.id)), view: Math.max(0, s.frames.findIndex(f => f.id === open)), rate };
   S.screen = 'picker';
+  draw();
+}
+
+function closePicker() {
+  S.screen = S.picker?.from || 'cull';
+  S.picker = null;
   draw();
 }
 
@@ -1910,7 +2183,16 @@ document.addEventListener('click', e => {
   const b = e.target.closest('[data-act]');
   if (!b || b.disabled) return;
   const a = b.dataset.act, s = S.stacks[S.cursor];
+  if (a.startsWith('pre-')) return preAction(a, b.dataset);
   switch (a) {
+    case 'compare-near': return inspectStacks(s, closest(s));
+    case 'shot-order': case 'best-order':
+      if (S.best === (a === 'best-order')) return;
+      S.best = a === 'best-order';
+      S.stacks = S.best ? bestFirst(S.day.stacks) : S.day.stacks;
+      S.cursor = Math.max(0, firstOpen());
+      saveProgress();
+      return draw();
     case 'pano-inspect': return openFocus(s.lead,.5,.5);
     case 'pano-crop':
       if (panoFull.has(s.lead)) panoFull.delete(s.lead); else panoFull.add(s.lead);
@@ -1975,7 +2257,7 @@ document.addEventListener('click', e => {
     case 'reset-ask': return resetAsk();
     case 'reset-do': return resetDo(b);
     case 'picker': return openPicker();
-    case 'close-picker': S.picker = null; S.screen = 'cull'; return draw();
+    case 'close-picker': return closePicker();
     case 'view': return stripView(+b.dataset.i);
     case 'tick': return toggleFrame(s);
     case 'base-only': {

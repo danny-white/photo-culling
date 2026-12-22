@@ -67,8 +67,8 @@ The topbar widget refreshes every 5 s, the page every 8 s.
 Cull a day from the NAS, then send the flags to Lightroom. Open `http://100.82.57.4:8000/m/`
 over Tailscale on the Mac or the PC, beside Lightroom. The web app is desktop only (since
 2026-11-24): a phone or tablet (no hover and a coarse pointer, or a phone or tablet in the user
-agent) gets a short page pointing to the iPhone app and `/m/ios/`, where its builds are. The
-desktop layout needs 900 px; a narrower window scrolls sideways. There is no service worker or
+agent) gets a short page pointing to the iPhone app and `/m/ios/`, where its builds are. In a desktop
+window narrower than 900 px, the culling controls move below the filmstrip. There is no service worker or
 web app manifest any more (`desktop.js` removes one an older version registered).
 
 - **Shared by Cull, Gallery and Practice** (`shared.js`): the details drawer (I, or the button in the
@@ -78,7 +78,16 @@ web app manifest any more (`desktop.js` removes one an older version registered)
   ...?" a batch at a time, rename, merge, manage faces, and "Not ..." on someone's photos.
 - **Saving from the Gallery** offers the PC's Auto look for JPEGs made from RAWs (remembered) and
   Remove location (off each time; the download is refused unless the server says it was removed).
-- **One pass of cards:** one stack per card, the photo beside a rail with its details, the RAW at
+- **Likely rejects** is optional on scored days. Open it from the cards or day grid. Scenes stay in
+  shot order. Click a photo to mark or spare it, or open a burst to inspect its frames. Faded
+  neighbours are for context. **Reject N** rejects every frame in the marked stacks of that row
+  in one undoable action (up to 500 frames). In Cards, use the arrows to move between marked
+  stacks, X to reject, P to keep or choose burst frames, and **Not sure** to leave a stack for
+  the normal pass. Marks and skips are local to the open day. Only decisions go to the server.
+- **Best scenes first** orders scenes by their best-ranked stack and keeps shot order inside each
+  scene. Suggested stars and side-by-side comparisons are hints. Search results retain their
+  matches-first order.
+- **Normal pass** uses one stack per card, the photo beside a rail with its details, the RAW at
   1:1 where the camera focused (Sony, Canon and Nikon AF points) and the buttons, and the day's
   filmstrip below. Lightroom's keys: P keep, X reject, 1-5 keep with stars, arrows to browse, Z
   (or a click on the photo) for the 1:1 focus check, Ctrl/Cmd+Z undo (Backspace too, on a card

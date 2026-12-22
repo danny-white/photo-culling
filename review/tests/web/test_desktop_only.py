@@ -65,15 +65,15 @@ class DesktopGetsTheApp(BrowserCase):
     def test_2560(self):
         self.check_width(2560)
 
-    def test_narrow_window_scrolls_sideways(self):
-        """Under the layout's 900 px it keeps the desktop layout and scrolls, never a phone layout."""
+    def test_narrow_window_stacks_the_rail(self):
+        """A narrow desktop keeps the controls below the photo without page overflow."""
         self.page.set_viewport_size({"width": 760, "height": 800})
         self.open_day()
         self.page.wait_for_selector(".detail-rail")
         sizes = self.page.evaluate("[document.documentElement.scrollWidth, document.documentElement.clientWidth,"
                                    " document.querySelector('#app').getBoundingClientRect().width]")
-        self.assertEqual(sizes[2], 900)
-        self.assertGreater(sizes[0], sizes[1])
+        self.assertEqual(sizes[2], 760)
+        self.assertEqual(sizes[0], sizes[1])
 
 
 class NoServiceWorker(BrowserCase):
