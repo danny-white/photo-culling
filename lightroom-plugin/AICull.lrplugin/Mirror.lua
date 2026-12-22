@@ -95,7 +95,8 @@ function M.removalGuard(plan)
 end
 
 -- One reconcile. opts.interactive: a person asked (a guard asks them instead of skipping).
--- Returns { ok, added, removed, skippedRemoval, error }. Never raises.
+-- opts.approveRemovals: a person approved, elsewhere, taking out at most this many held photos.
+-- Returns { ok, added, removed, held, skippedRemoval, error }. Never raises.
 function M.reconcile(catalog, opts)
     opts = opts or {}
     local result = { ok = false, added = 0, removed = 0 }
@@ -115,8 +116,11 @@ function M.reconcile(catalog, opts)
                 .. 'this album changes, and they leave Lightroom on the phone.', 'Take out', 'Leave them')
             if answer == 'ok' then guard = nil end
         end
+        -- A remote approval covers the number the person saw, never more, and never an empty source.
+        if guard and plan.sourceCount > 0 and #plan.remove <= (opts.approveRemovals or 0) then guard = nil end
         if guard then
             result.skippedRemoval = guard
+            result.held = plan.sourceCount > 0 and #plan.remove or 0
             plan.remove = {}
         end
         result.added, result.removed = #plan.add, #plan.remove

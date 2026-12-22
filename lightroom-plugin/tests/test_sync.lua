@@ -632,8 +632,8 @@ do
     local info = assert(loadfile('lightroom-plugin/AICull.lrplugin/Info.lua'))()
     eq('Info.lua startup hook is only the Picked mirror starter (DAN-427)', info.LrInitPlugin, 'Init.lua')
     eq('Info.lua has no LrForceInitPlugin flag', info.LrForceInitPlugin, nil)
-    eq('Info.lua version bumped to 2.6.2',
-        string.format('%d.%d.%d', info.VERSION.major, info.VERSION.minor, info.VERSION.revision), '2.6.2')
+    eq('Info.lua version bumped to 2.6.3',
+        string.format('%d.%d.%d', info.VERSION.major, info.VERSION.minor, info.VERSION.revision), '2.6.3')
     eq('Startup.lua is removed', exists('lightroom-plugin/AICull.lrplugin/Startup.lua'), false)
 end
 

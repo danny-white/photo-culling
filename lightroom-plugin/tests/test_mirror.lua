@@ -121,6 +121,23 @@ smart.photos = { unpack(all, 1, 90) }    -- 10 leave: a normal day, no guard
 r = Mirror.reconcile(catalog, {})
 eq('small removal goes through', r.removed, 10)
 
+-- an approval given elsewhere (the dashboard) covers only the number the person saw ------------------
+reset(100)
+picked.photos = { unpack(all) }
+smart.photos = { unpack(all, 1, 60) }
+r = Mirror.reconcile(catalog, {})
+eq('held count reported', r.held, 40)
+r = Mirror.reconcile(catalog, { approveRemovals = 39 })
+eq('more than approved stays held', count(picked), 100)
+r = Mirror.reconcile(catalog, { approveRemovals = 40 })
+eq('approved count goes through', count(picked), 60)
+reset(40)
+picked.photos = { unpack(all) }
+smart.photos = {}
+r = Mirror.reconcile(catalog, { approveRemovals = 40 })
+eq('empty source cannot be approved', count(picked), 40)
+eq('empty source offers nothing to approve', r.held, 0)
+
 -- the collections it will not touch --------------------------------------------------------------
 reset(3)
 catalog.rootCollections = { smart }
