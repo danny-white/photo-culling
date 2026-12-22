@@ -10,6 +10,8 @@
 <link rel="icon" href="icon-192.png">
 <link rel="stylesheet" href="gallery.css">
 <link rel="stylesheet" href="desktop.css">
+<link rel="stylesheet" href="shared.css">
+<link rel="stylesheet" href="people.css">
 </head>
 <body>
 <header class="bar">
@@ -22,6 +24,7 @@
       <input id="q" type="search" placeholder="Search what, where, when" autocomplete="off" enterkeyhint="search" aria-label="Search photos">
       <button type="button" class="sx" id="q-clear" aria-label="Clear the search" hidden>×</button>
     </form>
+    <a class="cull" href="#/people">People</a>
     <a class="cull" href="/m/practice.html">Practice</a>
     <a class="cull" href="/m/" title="Back to culling">Cull</a>
   </div>
@@ -33,12 +36,14 @@
     <button class="chip" id="f-select" aria-pressed="false">Select</button>
   </div>
 </header>
+<div class="cb-import" data-cb-import role="status" hidden></div>
 
 <main id="main" tabindex="-1"></main>
 
 <div class="selbar" id="selbar" hidden>
   <span id="sel-n">0 selected</span>
   <button class="btn" id="sel-clear">Clear</button>
+  <button class="btn" id="sel-not" hidden></button>
   <button class="btn primary" id="sel-save">Save</button>
 </div>
 
@@ -55,6 +60,10 @@
     <div class="meta"><b id="v-when"></b><span id="v-where"></span></div>
     <div class="cap" id="v-cap"></div>
     <div class="vbtns">
+      <button class="vbtn" id="v-info" title="Details (I)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 11v5M12 8v.01"/></svg>Details</button>
+      <button class="vbtn" id="v-not" hidden>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="10" cy="8" r="3.5"/><path d="M3.5 19c.6-3.4 3-5.2 6.5-5.2M15 14l5 5M20 14l-5 5"/></svg><span></span></button>
       <button class="vbtn" id="v-save">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg>Save</button>
       <button class="vbtn" id="v-like">
@@ -69,12 +78,18 @@
   <div class="sheet-card">
     <div class="sheet-head"><b id="sheet-title">Save photo</b><button class="ico" id="sheet-close" aria-label="Close">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>
-    <p class="hint">Download the full-size picture or its original RAW file.</p>
+    <div class="save-opts">
+      <label id="opt-auto-row"><input type="checkbox" id="opt-auto"> <span>Auto look, like Lightroom<small>For JPEGs made from RAWs. Takes a few seconds each.</small></span></label>
+      <label><input type="checkbox" id="opt-gps"> <span>Remove location<small id="opt-gps-note">From the downloaded copy only.</small></span></label>
+    </div>
+    <div class="save-all" id="save-all" hidden><button class="btn primary" id="save-all-go">Download all</button><span id="save-all-n" role="status"></span></div>
     <div class="sheet-list" id="sheet-list"></div>
   </div>
 </div>
 
 <script src="perf-client.js"></script>
+<script src="shared.js"></script>
+<script src="people.js"></script>
 <script src="gallery.js"></script>
 </body>
 </html>

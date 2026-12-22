@@ -73,7 +73,7 @@ html.wide .pk-th .dot{background:var(--muted);bottom:0}
 html.wide #view[data-screen="days"]{padding:12px 24px 0}
 html.wide .day-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(440px,1fr));gap:8px 20px}
 html.wide .day-grid .day{margin:0}
-html.wide .monitor-link{position:absolute;right:190px;top:16px;color:var(--muted);text-decoration:none}
+html.wide .monitor-link{position:absolute;right:250px;top:16px;color:var(--muted);text-decoration:none}
 html.wide .sec,html.wide h2{text-transform:none;letter-spacing:normal}
 html.wide .gv-grid,html.wide .sm-grid{grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:8px}
 html.wide #view[data-screen="summary"] .scroll,html.wide #view[data-screen="grid"] .scroll{padding:12px 24px 24px}
@@ -120,3 +120,7 @@ html.wide .hdr-jump{min-height:32px}
 html.wide #view .detail-rail:has(.pano-actions) .band{height:clamp(100px,calc(100vh - 615px),300px)}
 html.wide .detail-rail:has(.pano-actions) .badges:empty{display:none}
 html.wide #view[data-screen=focus] .pano-note{text-align:center}
+html.wide .head .last-import{display:block;margin-top:4px}
+html.wide .head .last-import:empty{display:none}
+html.wide .people-link{position:absolute;right:172px;top:16px;color:var(--accent);text-decoration:none;font-weight:500;font-size:14px}
+html.wide #view .cb-import{margin:4px 12px 8px}

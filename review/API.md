@@ -1,7 +1,7 @@
 # Culling Bay API, as the iPhone app uses it
 
 The native app (`ios/`) is a front end over the same `/m/api` routes as the web pages in
-`static/m`. This file lists the routes and fields the app depends on. `review/tests/test_mobile_api.py`
+`static/m`, People included (`people.js`). This file lists the routes and fields the app depends on. `review/tests/test_mobile_api.py`
 (`test_contract_*`) fails if one of these shapes changes, so change both together.
 
 Base URL: `http://100.82.57.4:8000` (Tailscale; plain HTTP, allowed in the app's Info.plist).

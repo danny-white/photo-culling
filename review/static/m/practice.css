@@ -82,5 +82,5 @@ a{color:var(--accent)}
 .challenge-group{--ind:117px}
 .p-list-back,.p-photo-open,.p-titleline{grid-column:1}
 .p-brief{grid-column:2;grid-row:1 / span 3}
-.p-download,.p-howto,.p-desktop-box,.p-companion-link,#practice-note,.p-note-label,.p-actions,.p-done,.practice-detail>.p-error{grid-column:1 / -1}
+.p-download,.p-details,.p-howto,.p-desktop-box,.p-companion-link,#practice-note,.p-note-label,.p-actions,.p-done,.practice-detail>.p-error{grid-column:1 / -1}
 .p-photo-open,.p-detail-photo{max-height:68vh}

@@ -1,0 +1,58 @@
+/* Shared by the desktop pages (shared.js): dialogs, the details drawer, the toast, import status.
+   Colours are the page's own tokens (app.css, gallery.css). */
+:root{--reject:#FF5D52}
+.cb-dialog{padding:0;border:1px solid var(--line);border-radius:4px;background:var(--panel);color:var(--ink);font:400 14px/1.45 var(--body);
+  max-width:calc(100vw - 32px);user-select:text;-webkit-user-select:text}
+.cb-dialog::backdrop{background:rgba(0,0,0,.5)}
+.cb-in{padding:20px;display:grid;gap:12px;align-content:start}
+.cb-dialog :where(h2,h3,h4,p,ul,dl){margin:0;text-transform:none;letter-spacing:normal;color:inherit}
+.cb-dialog h2{font-size:17px;font-weight:700;overflow-wrap:anywhere}
+.cb-dialog h3{font-size:13px;font-weight:600;color:var(--muted)}
+.cb-dialog h4{font-size:13px;font-weight:600}
+.cb-dialog :is(button,a,input):focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+html .cb-head h2[tabindex]:focus-visible{outline:none}
+.cb-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}
+.cb-x{flex:none;width:36px;height:36px;margin:-6px -8px 0 0;border:0;background:none;color:var(--muted);font-size:24px;line-height:1;cursor:pointer}
+.cb-muted{color:var(--muted);font-size:13px}
+.cb-warn{color:var(--hint);font-size:13px}
+.cb-warn:empty{display:none}
+.cb-row{display:flex;justify-content:flex-end;gap:8px}
+.cb-btn{min-height:36px;padding:0 14px;border:1px solid var(--line);border-radius:4px;background:var(--raise);color:var(--ink);font-weight:600;font-size:13px;cursor:pointer}
+.cb-btn:hover{border-color:var(--muted)}
+.cb-btn:disabled{opacity:.45;cursor:default}
+.cb-btn.pri{background:var(--accent);border-color:var(--accent);color:var(--on-accent)}
+.cb-btn.danger{color:var(--reject);border-color:var(--reject);background:none}
+.cb-link{padding:4px 0;border:0;background:none;color:var(--accent);font-size:13px;cursor:pointer}
+.cb-link:hover{text-decoration:underline}
+.cb-link.danger{color:var(--muted)}
+.cb-ask{width:420px}
+.cb-input{width:100%;height:40px;padding:0 12px;border:1px solid var(--line);border-radius:4px;background:var(--bg);color:var(--ink);font:400 15px var(--body)}
+.cb-face{display:block;flex:none;width:44px;height:44px;border-radius:50%;object-fit:cover;background:var(--raise)}
+.cb-pick{width:420px}
+.cb-list{height:min(420px,50vh);overflow:auto;display:grid;align-content:start}
+.cb-list button{display:flex;align-items:center;gap:12px;padding:6px;border:0;border-radius:4px;background:none;color:var(--ink);text-align:left;cursor:pointer}
+.cb-list button:is(:hover,:focus-visible){background:var(--raise);outline-offset:-2px}
+.cb-list button>span:last-child{min-width:0;overflow-wrap:anywhere}
+.cb-list small{display:block;color:var(--muted);font-size:12px}
+.cb-plus{display:grid;place-items:center;font-size:22px;color:var(--accent)}
+.cb-drawer{margin:0 0 0 auto;height:100vh;max-height:none;width:var(--rail,clamp(340px,24vw,520px));border-width:0 0 0 1px;border-radius:0}
+.cb-drawer::backdrop{background:none}
+.cb-drawer .cb-in{gap:24px}
+.cb-drawer section,.cb-drawer [data-part]{display:grid;gap:10px}
+.cb-sum{font-size:16px;font-weight:600;font-variant-numeric:tabular-nums}
+.cb-dl{display:grid;grid-template-columns:112px 1fr;gap:6px 12px;font-size:13px}
+.cb-dl dt{color:var(--muted)}
+.cb-dl dd{margin:0;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+.cb-find{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;padding:12px;border:1px solid var(--line);border-radius:4px;background:var(--bg)}
+.cb-find code{font:600 16px/1.3 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;overflow-wrap:anywhere}
+.cb-faces{padding:0;list-style:none;display:grid;gap:14px}
+.cb-faces li{display:flex;gap:12px;align-items:flex-start}
+.cb-faces a{color:inherit}
+.cb-faces small{margin-left:8px;color:var(--muted);font-size:12px}
+.cb-fix{display:flex;flex-wrap:wrap;gap:0 14px}
+.cb-offscreen{position:fixed;left:-999px;top:0}
+.cb-toast{position:fixed;left:50%;bottom:76px;transform:translateX(-50%);z-index:40;display:flex;align-items:center;gap:16px;min-height:44px;padding:4px 16px;
+  border:1px solid var(--line);border-radius:4px;background:var(--raise);color:var(--ink);font-size:14px}
+.cb-toast button{min-height:36px;border:0;background:none;color:var(--accent);font-weight:700;cursor:pointer}
+.cb-import{padding:8px 16px;font-size:13px;color:var(--ink);background:var(--panel);border-left:3px solid var(--accent)}
+.cb-import.warn{border-color:var(--hint)}

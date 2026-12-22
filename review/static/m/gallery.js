@@ -1,9 +1,13 @@
-/* Culling Bay Gallery: search the library and show photos, on a computer. Read-only: nothing here
-   changes a cull decision. Routes live in the hash so Back works:
+/* Culling Bay Gallery: search the library and show photos, on a computer. Nothing here changes a
+   cull decision; the only writes are who is in a photo (people.js has the pages for that).
+   Routes live in the hash so Back works:
      #/            recent days and On this day
      #/q/<query>   photos for a search, best match first   (/m/api/gallery/search)
      #/day/<day>   one day in time order                   (/m/api/gallery/day/<day>)
      #/like/<id>   photos like one photo                   (/m/api/gallery/like/<id>)
+     #/people      everyone with a name, and groups without one   (people.js, /m/api/people)
+     #/person/<id>, #/group/<key>              someone's photos, under a header from people.js
+     #/review/<id>, #/doubts/<id>, #/faces/<id>   people.js's own pages, without a photo grid
    The viewer is an overlay with its own history entry, so Back closes it. */
 'use strict';
 (() => {
@@ -20,6 +24,7 @@ const S = {
   photos: [], shown: 0, note: '',
   days: null, open: loadOpen(),   // open: {years: Set, months: Set} on the home page
   best: load('gallery.best', false), bursts: load('gallery.bursts', true),
+  head: '',   // what people.js puts above the grid
   select: false, sel: new Set(),
   v: null,   // the viewer: {i, s, tx, ty, base, hd}
 };
@@ -67,6 +72,8 @@ function parseHash() {
   if (kind === 'q' && arg) return { kind, arg };
   if (kind === 'day' && arg) return { kind, arg };
   if (kind === 'like' && arg) return { kind, arg };
+  if (kind === 'people') return { kind };
+  if (['person', 'group', 'faces', 'review', 'doubts'].includes(kind) && /^\d+$/.test(arg)) return { kind, arg: +arg };
   return { kind: 'home' };
 }
 function go(kind, arg) {
@@ -74,8 +81,56 @@ function go(kind, arg) {
   location.hash = kind === 'home' ? '#/' : '#/' + kind + '/' + encodeURIComponent(arg);
 }
 
+// People (people.js). live() gives a test for whether the route a request was made for is still up.
+const people = window.CBPeople({ setTitle, reload, live: () => { const seq = routeSeq; return () => seq === routeSeq; } });
+const hasGrid = kind => ['q', 'day', 'like', 'person', 'group'].includes(kind);
+
+function fetchPhotos(r) {
+  const flags = 'best=' + (S.best ? 1 : 0) + '&bursts=' + (S.bursts ? 1 : 0);
+  if (r.kind === 'q') return getJSON('/m/api/gallery/search?q=' + encodeURIComponent(r.arg) + '&' + flags);
+  if (r.kind === 'like') return getJSON('/m/api/gallery/like/' + encodeURIComponent(r.arg) + '?' + flags);
+  if (r.kind === 'person' || r.kind === 'group') return people.photos(r, flags);   // with .head and .title
+  return getJSON('/m/api/gallery/day/' + r.arg.split('/').map(encodeURIComponent).join('/') + '?' + flags);
+}
+function takePhotos(r, body) {
+  S.photos = body.photos || [];
+  S.head = body.head || '';
+  S.note = (body.notes || []).join(' ');
+  const n = S.photos.length;
+  const shown = n + ' photo' + (n === 1 ? '' : 's') + (S.best ? ' · best only' : '');
+  if (r.kind === 'day') {
+    const first = S.photos.find(p => p.place);
+    setTitle(longDate(body.date), [first && town(first.place), shown, body.summary].filter(Boolean).join(' · '));
+  } else if (body.title) {
+    setTitle(body.title, count(body.total) + (n === body.total ? '' : ' · showing ' + n.toLocaleString() +
+      [S.best && 'best only', S.bursts && '1 per burst'].filter(Boolean).map(t => ', ' + t).join('')));
+  } else {
+    const more = body.total > n && !S.best && !S.bursts ? ` (top ${n} of ${body.total})` : '';
+    setTitle($('#title').firstChild.textContent, shown + more);
+  }
+}
+// The same route again after a face was fixed: keeps the scroll, the tiles shown and the open photo.
+async function reload() {
+  if (!hasGrid(S.route.kind)) return;
+  const r = S.route, live = routeSeq, open = S.v && S.photos[S.v.i];
+  let body;
+  try { body = await fetchPhotos(r); } catch { return; }   // what is on screen stays
+  if (live !== routeSeq) return;
+  const y = window.scrollY, had = S.shown, at = S.v && S.v.i;
+  takePhotos(r, body);
+  renderGrid();
+  while (S.shown < Math.min(had, S.photos.length)) addTiles();
+  window.scrollTo(0, y);
+  if (!open || !S.v) return;
+  const i = S.photos.findIndex(p => p.id === open.id);
+  if (i >= 0) { S.v.i = i; $('#v-count').textContent = (i + 1) + ' / ' + S.photos.length; }
+  else if (S.photos.length) show(Math.min(at, S.photos.length - 1));   // it left this page: on to the next
+  else closeViewer(true);
+}
+
 let routeSeq = 0;
 async function route() {
+  people.leave();
   closeViewer(false);
   closeSheet();
   setSelect(false);
@@ -86,19 +141,19 @@ async function route() {
   $('#yearbar').hidden = r.kind !== 'home';
   $('#q').value = r.kind === 'q' ? r.arg : '';
   $('#q-clear').hidden = !$('#q').value;
+  for (const id of ['#f-best', '#f-bursts', '#f-select']) $(id).hidden = !hasGrid(r.kind);
   $('#f-best').setAttribute('aria-pressed', S.best);
   $('#f-bursts').setAttribute('aria-pressed', S.bursts);
   window.scrollTo(0, 0);
   if (r.kind === 'home') return renderHome(seq);
-  setTitle(r.kind === 'q' ? '“' + r.arg + '”' : r.kind === 'like' ? 'Similar photos' : longDate(r.arg.split('/').pop()), 'Loading…');
   $('#main').innerHTML = '<div class="empty">Loading…</div>';
-  const flags = 'best=' + (S.best ? 1 : 0) + '&bursts=' + (S.bursts ? 1 : 0);
+  if (!hasGrid(r.kind)) return people.page(r);
+  setTitle(r.kind === 'q' ? '“' + r.arg + '”' : r.kind === 'like' ? 'Similar photos'
+    : r.kind === 'day' ? longDate(r.arg.split('/').pop()) : 'People', 'Loading…');
   const perfT = performance.now();
   let body;
   try {
-    if (r.kind === 'q') body = await getJSON('/m/api/gallery/search?q=' + encodeURIComponent(r.arg) + '&' + flags);
-    else if (r.kind === 'like') body = await getJSON('/m/api/gallery/like/' + encodeURIComponent(r.arg) + '?' + flags);
-    else body = await getJSON('/m/api/gallery/day/' + r.arg.split('/').map(encodeURIComponent).join('/') + '?' + flags);
+    body = await fetchPhotos(r);
   } catch (e) {
     if (seq !== routeSeq) return;
     setTitle($('#title').firstChild?.textContent || '', '');
@@ -106,18 +161,7 @@ async function route() {
     return;
   }
   if (seq !== routeSeq) return;
-  S.photos = body.photos || [];
-  S.shown = 0;
-  const n = S.photos.length;
-  const count = n + ' photo' + (n === 1 ? '' : 's') + (S.best ? ' · best only' : '');
-  if (r.kind === 'day') {
-    const first = S.photos.find(p => p.place);
-    setTitle(longDate(body.date), [first && town(first.place), count, body.summary].filter(Boolean).join(' · '));
-  } else {
-    const more = body.total > n && !S.best && !S.bursts ? ` (top ${n} of ${body.total})` : '';
-    setTitle($('#title').firstChild.textContent, count + more);
-  }
-  S.note = (body.notes || []).join(' ');
+  takePhotos(r, body);
   renderGrid();
   const firstImg = document.querySelector('#grid .tile img');
   if (firstImg && window.cbPerf) {
@@ -273,10 +317,11 @@ function renderGrid() {
   const main = $('#main');
   if (!S.photos.length) {
     const why = S.best ? 'Nothing you picked or rated 3★ or more. Turn off ★ Best to see everything.' : 'No photos found.';
-    main.innerHTML = (S.note ? '<div class="note">' + esc(S.note) + '</div>' : '') + '<div class="empty">' + why + '</div>';
+    S.shown = 0;
+    main.innerHTML = S.head + (S.note ? '<div class="note">' + esc(S.note) + '</div>' : '') + '<div class="empty">' + why + '</div>';
     return;
   }
-  main.innerHTML = (S.note ? '<div class="note">' + esc(S.note) + '</div>' : '') + '<div class="grid" id="grid"></div><div id="pager"></div>';
+  main.innerHTML = S.head + (S.note ? '<div class="note">' + esc(S.note) + '</div>' : '') + '<div class="grid" id="grid"></div><div id="pager"></div>';
   S.shown = 0;
   addTiles();
   if (pager) pager.disconnect();
@@ -311,23 +356,98 @@ function updateSelbar() {
   $('#selbar').hidden = !S.select;
   $('#sel-n').textContent = S.sel.size + ' selected';
   $('#sel-save').disabled = !S.sel.size;
+  const who = people.onPage(S.route);   // someone's page can take photos off them
+  $('#sel-not').hidden = !who;
+  $('#sel-not').disabled = !S.sel.size;
+  if (who) $('#sel-not').textContent = 'Not ' + who.name;
 }
 
 /* ---------------------------------------------------------------- saving */
-// A sheet of download links: the full-size picture, and the original for a RAW.
-const save = photos => { if (photos.length) openSheet(photos); };
+// A sheet of downloads: the full-size picture, and the original for a RAW. A JPEG made from a RAW
+// takes the PC a few seconds, so those come through fetch, to show progress and what went wrong.
+let saving = null;   // {photos, abort, busy}
+const PREPARE_MAX = 20;
+const HEIC = /\.(heic|heif)$/i;
 // The full-size export preserves HEIC/HEIF originals; label those truthfully too.
-const downloadLabel = p => 'Download ' + (/\.(heic|heif)$/i.exec(p.file)?.[1].toUpperCase() || 'JPEG');
-function openSheet(photos) {
+const downloadLabel = p => 'Download ' + (HEIC.exec(p.file)?.[1].toUpperCase() || 'JPEG');
+const jpegUrl = p => exportUrl(p.id, 's=full&dl=1' + (p.raw && $('#opt-auto').checked ? '&look=auto' : '') + ($('#opt-gps').checked ? '&gps=0' : ''));
+
+function save(photos) {
+  if (!photos.length) return;
+  saving = { photos, abort: new AbortController(), busy: false };
   $('#sheet-title').textContent = photos.length > 1 ? 'Save ' + photos.length + ' photos' : 'Save photo';
-  $('#sheet-list').innerHTML = photos.map(p =>
-    '<figure><figcaption><span>' + esc(p.file) + ' · ' + esc(shortDate(p.date)) + '</span><span class="dl">' +
-    '<a href="' + exportUrl(p.id, 's=full&dl=1') + '" download>' + downloadLabel(p) + '</a>' +
-    (p.raw ? '<a href="' + exportUrl(p.id, 's=original') + '" download>Download RAW · ' + esc(mb(p.bytes)) + '</a>' : '') +
-    '</span></figcaption></figure>').join('');
+  $('#opt-auto-row').hidden = !photos.some(p => p.raw);
+  $('#opt-auto').checked = load('gallery.autolook', true);
+  $('#opt-gps').checked = false;
+  $('#save-all').hidden = photos.length < 2;
+  $('#save-all-n').textContent = '';
+  drawSheet();
   $('#sheet').hidden = false;
+  prepare();
 }
-function closeSheet() { $('#sheet').hidden = true; $('#sheet-list').innerHTML = ''; }
+function drawSheet() {
+  const strip = $('#opt-gps').checked;
+  $('#opt-gps-note').textContent = strip && saving.photos.some(p => p.raw)
+    ? 'From the downloaded copy only. A RAW file always keeps it, so only JPEGs are offered.' : 'From the downloaded copy only.';
+  $('#sheet-list').innerHTML = saving.photos.map(p =>
+    '<figure data-id="' + p.id + '"><figcaption><span>' + esc(p.file) + (p.date ? ' · ' + esc(shortDate(p.date)) : '') + '</span><span class="dl">' +
+    '<a href="' + esc(jpegUrl(p)) + '" data-jpeg download>' + downloadLabel(p) + '</a>' +
+    (p.raw && !strip ? '<a href="' + exportUrl(p.id, 's=original') + '" download>Download RAW · ' + esc(mb(p.bytes)) + '</a>' : '') +
+    '<span class="dl-state" role="status"></span></span></figcaption></figure>').join('');
+}
+// Auto look renders are slow, so the PC starts them while the sheet is being read.
+function prepare() {
+  const ids = $('#opt-auto').checked ? saving.photos.filter(p => p.raw).slice(0, PREPARE_MAX).map(p => p.id) : [];
+  if (ids.length) CB.api('/m/api/export/prepare', { ids, s: 'full', look: 'auto' }).catch(() => {});   // only a head start
+}
+async function download(p) {   // true when the file was handed to the browser
+  const job = saving, row = $('#sheet-list [data-id="' + p.id + '"]'), link = row.querySelector('[data-jpeg]'), state = row.querySelector('.dl-state');
+  const strip = $('#opt-gps').checked;
+  if (link.dataset.busy) return false;
+  link.dataset.busy = '1';
+  state.className = 'dl-state';
+  state.textContent = p.raw ? 'Making the JPEG…' : 'Downloading…';
+  try {
+    let r;
+    try { r = await fetch(jpegUrl(p), { signal: job.abort.signal }); }
+    catch (e) { throw e.name === 'AbortError' ? e : new Error('the PC can’t be reached'); }
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || 'HTTP ' + r.status);
+    if (strip && r.headers.get('X-Culling-Bay-Location') !== 'removed') throw new Error('the location wasn’t removed');
+    const name = /filename="?([^";]+)"?/.exec(r.headers.get('Content-Disposition') || '')?.[1] || p.file.replace(/\.[^.]+$/, '.jpg');
+    const url = URL.createObjectURL(await r.blob()), a = document.createElement('a');
+    if (job.abort.signal.aborted) { URL.revokeObjectURL(url); return false; }
+    a.href = url; a.download = name;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+    state.textContent = 'Downloaded ✓';
+    return true;
+  } catch (e) {
+    if (e.name === 'AbortError') return false;
+    state.className = 'dl-state failed';
+    state.textContent = 'Couldn’t download it: ' + e.message;
+    return false;
+  } finally { delete link.dataset.busy; }
+}
+function lockOptions(on) { for (const id of ['#opt-auto', '#opt-gps', '#save-all-go']) $(id).disabled = on; }
+async function downloadAll() {
+  const job = saving, n = job.photos.length;
+  let done = 0;
+  lockOptions(true);   // every file of one batch gets the same treatment
+  for (const [i, p] of job.photos.entries()) {
+    $('#save-all-n').textContent = 'Downloading ' + (i + 1) + ' of ' + n + '…';
+    if (await download(p)) done++;
+    if (saving !== job) return;   // the sheet was closed
+  }
+  lockOptions(false);
+  $('#save-all-n').textContent = done === n ? 'All ' + n + ' downloaded ✓' : done + ' of ' + n + ' downloaded; the rest say why below';
+}
+function closeSheet() {
+  if (saving) saving.abort.abort();
+  saving = null;
+  lockOptions(false);
+  $('#sheet').hidden = true;
+  $('#sheet-list').innerHTML = '';
+}
 
 /* ---------------------------------------------------------------- viewer */
 const viewer = $('#viewer'), stage = $('#stage'), vimg = $('#vimg');
@@ -385,6 +505,9 @@ function show(i) {
   $('#v-cap').textContent = p.caption || '';
   viewerDetails();
   $('#v-day').hidden = S.route.kind === 'day';
+  const who = people.onPage(S.route);
+  $('#v-not').hidden = !who;
+  if (who) $('#v-not span').textContent = 'Not ' + who.name;
   // Preload two ahead in the direction you're stepping, and one behind. The Image objects are kept
   // so the requests aren't dropped.
   v.pre = [i + v.dir, i + 2 * v.dir, i - v.dir].filter(j => S.photos[j]).map(j => {
@@ -463,6 +586,20 @@ function step(d) {
   if (j < 0 || j >= S.photos.length) return;
   v.dir = d > 0 ? 1 : -1;
   show(j);
+  if (CB.detailsOpen()) openDetails();   // the drawer follows
+}
+
+// Camera details, Find in Lightroom and the people in the photo (shared.js). Fixing a face can
+// take the photo off the page of the person it was opened from.
+function openDetails() {
+  const p = S.photos[S.v.i];
+  CB.details({ id: p.id, file: p.file }, changed => { if (changed && ['person', 'group'].includes(S.route.kind)) reload(); });
+}
+async function notThem(photos) {
+  const buttons = [$('#sel-not'), $('#v-not')];
+  buttons.forEach(b => { b.disabled = true; });
+  try { if (await people.notInPhotos(S.route, photos, S.bursts)) setSelect(false); }
+  finally { buttons.forEach(b => { b.disabled = false; }); updateSelbar(); }
 }
 
 // The mouse: the wheel zooms where the pointer is, and a drag pans a zoomed photo.
@@ -490,13 +627,20 @@ stage.addEventListener('wheel', e => {
   zoomAt(S.v.s * Math.exp(-e.deltaY * (e.deltaMode === 1 ? .03 : .002)), e.clientX - r.left, e.clientY - r.top);
 }, { passive: false });
 document.addEventListener('keydown', e => {
+  if (document.querySelector('dialog[open]')) {   // the drawer only lets the arrows through
+    if (S.v && CB.detailsOpen() && !document.querySelector('.cb-ask, .cb-pick') && /^Arrow(Left|Right)$/.test(e.key)) {
+      e.preventDefault(); step(e.key === 'ArrowRight' ? 1 : -1);
+    }
+    return;
+  }
   if (e.ctrlKey || e.metaKey || e.altKey || e.target.closest('input, textarea, [contenteditable="true"]')) return;
   if (!$('#sheet').hidden) { if (e.key === 'Escape') { e.preventDefault(); closeSheet(); } return; }
   if (S.v && ['ArrowRight', 'ArrowLeft', 'Escape'].includes(e.key)) e.preventDefault();
-  if (!S.v) return;
+  if (!S.v) { people.key(e); return; }
   if (e.key === 'ArrowRight') step(1);
   else if (e.key === 'ArrowLeft') step(-1);
   else if (e.key === 'Escape') closeViewer(true);
+  else if (e.key.toLowerCase() === 'i') { e.preventDefault(); openDetails(); }
 });
 
 /* ---------------------------------------------------------------- wiring */
@@ -516,7 +660,10 @@ $('#f-select').addEventListener('click', () => setSelect(!S.select));
 $('#sel-clear').addEventListener('click', () => { S.sel.clear(); document.querySelectorAll('.tile.sel').forEach(t => t.classList.remove('sel')); updateSelbar(); });
 $('#sel-save').addEventListener('click', () => save(S.photos.filter(p => S.sel.has(p.id))));
 
+$('#sel-not').addEventListener('click', () => notThem(S.photos.filter(p => S.sel.has(p.id))));
+
 $('#main').addEventListener('click', e => {
+  if (people.click(e)) return;
   const t = e.target.closest('[data-i],[data-day],[data-act]');
   if (!t) return;
   if (t.dataset.act === 'year') { toggle(S.open.years, t.dataset.k); return; }
@@ -533,11 +680,27 @@ $('#main').addEventListener('click', e => {
 });
 
 $('#v-close').addEventListener('click', () => closeViewer(true));
+$('#v-info').addEventListener('click', openDetails);
+$('#v-not').addEventListener('click', () => notThem([S.photos[S.v.i]]));
 $('#v-save').addEventListener('click', () => save([S.photos[S.v.i]]));
 $('#v-like').addEventListener('click', () => { const p = S.photos[S.v.i]; go('like', String(p.id)); });
 $('#v-day').addEventListener('click', () => { const p = S.photos[S.v.i]; if (p.day) go('day', p.day); });
 $('#sheet-close').addEventListener('click', closeSheet);
+$('#sheet-list').addEventListener('click', e => {
+  const a = e.target.closest('[data-jpeg]');
+  if (!a || e.ctrlKey || e.metaKey || e.shiftKey) return;   // the browser's own ways to open a link still work
+  e.preventDefault();
+  download(saving.photos.find(p => p.id === +a.closest('[data-id]').dataset.id));
+});
+$('#opt-auto').addEventListener('change', () => { store('gallery.autolook', $('#opt-auto').checked); drawSheet(); prepare(); });
+$('#opt-gps').addEventListener('change', drawSheet);
+$('#save-all-go').addEventListener('click', downloadAll);
 $('#sheet').addEventListener('click', e => { if (e.target.id === 'sheet') closeSheet(); });
+
+// A link out of the open viewer replaces its history entry, as go() does.
+document.addEventListener('click', e => {
+  if (e.target.closest('a[href*="#/"]') && history.state && history.state.v) history.replaceState(null, '');
+}, true);
 
 window.addEventListener('popstate', () => { if (S.v && !(history.state && history.state.v)) closeViewer(false); });
 window.addEventListener('hashchange', route);

@@ -156,6 +156,7 @@ function detailView(c) {
     '<section class="p-brief"><h3>The challenge</h3><b>Only use:</b><ul class="p-tools">' + (c.tools || []).map(t => '<li>' + esc(t) + '</li>').join('') + '</ul>' +
     '<h3>Aim for:</h3><p>' + esc(c.aim) + '</p><h3>Why this photo:</h3><p>' + esc(c.why) + '</p>' + hintList + '</section>' +
     photoSteps +
+    '<button class="p-button p-details" type="button" data-action="details">Photo details and Find in Lightroom</button>' +
     '<label class="p-note-label" for="practice-note">How did it go?</label><textarea id="practice-note" maxlength="2000" placeholder="Add a short note…">' + esc(notes) + '</textarea>' +
     actions + '</article>';
 }
@@ -214,6 +215,7 @@ main.addEventListener('click', e => {
   else if (action === 'unskip') updateState(c, c.downloaded_at ? 'downloaded' : 'todo');
   else if (action === 'undo-done') updateState(c, c.downloaded_at ? 'downloaded' : 'todo');
   else if (action === 'preview') openPreview(c);
+  else if (action === 'details') CB.details({ id: c.photo.id, file: c.photo.file });
 });
 main.addEventListener('input', e => {
   if (e.target.id === 'practice-note') S.drafts[hashId()] = e.target.value;
@@ -232,7 +234,7 @@ function openPreview(c) {
 }
 function closePreview() { $('#preview').hidden = true; S.preview = ''; }
 $('#preview').addEventListener('click', e => { if (e.target.id === 'preview' || e.target.closest('.preview-close')) closePreview(); });
-document.addEventListener('keydown', e => { if (e.key === 'Escape') closePreview(); });
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && !document.querySelector('dialog[open]')) closePreview(); });
 window.addEventListener('hashchange', () => { closePreview(); render(); });
 load();
 })();

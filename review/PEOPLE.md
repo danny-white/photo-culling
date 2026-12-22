@@ -2,7 +2,8 @@
 
 Danny's ask: group faces like Apple Photos, name a group, merge groups that are the same person,
 confirm suggestions, flag and fix mistakes, and search by person. His decisions (2026-11-26):
-- People screens go in the native app only.
+- People screens go in the native app. Since 2026-12-21 the desktop Gallery has them too (DAN-479):
+  `static/m/people.js`, on the same routes and with the same words.
 - Named people go to Lightroom as keywords.
 - Faces come from the preview for now. A RAW pass for small faces is a possible later option.
 

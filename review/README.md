@@ -71,6 +71,13 @@ agent) gets a short page pointing to the iPhone app and `/m/ios/`, where its bui
 desktop layout needs 900 px; a narrower window scrolls sideways. There is no service worker or
 web app manifest any more (`desktop.js` removes one an older version registered).
 
+- **Shared by Cull, Gallery and Practice** (`shared.js`): the details drawer (I, or the button in the
+  rail) with Find in Lightroom, the camera details and the people in the photo; and a line under the
+  header while an import runs, waits or has gone quiet. Days also says when the last import finished.
+- **People** (`people.js`, in the Gallery): name groups of faces, answer "Is this ...?" and "Maybe not
+  ...?" a batch at a time, rename, merge, manage faces, and "Not ..." on someone's photos.
+- **Saving from the Gallery** offers the PC's Auto look for JPEGs made from RAWs (remembered) and
+  Remove location (off each time; the download is refused unless the server says it was removed).
 - **One pass of cards:** one stack per card, the photo beside a rail with its details, the RAW at
   1:1 where the camera focused (Sony, Canon and Nikon AF points) and the buttons, and the day's
   filmstrip below. Lightroom's keys: P keep, X reject, 1-5 keep with stars, arrows to browse, Z

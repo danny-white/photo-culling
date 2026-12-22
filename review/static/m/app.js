@@ -489,6 +489,7 @@ function detailHTML(s, f) {
     (d && d.note ? '<p class="sh-why">Lightroom note: ' + esc(d.note) + '</p>' : '') +
     (f.caption ? '<p class="sh-cap">“' + esc(f.caption) + '”</p>' : '') +
     (f.caption ? '<p class="sh-muted">The AI’s caption.</p>' : '') +
+    '<button class="pb2" data-act="details" data-id="' + f.id + '">Camera details, people, Find in Lightroom (I)</button>' +
     '<button class="pb2" data-act="like" data-id="' + f.id + '" data-name="' + esc(stem(f.file)) + '">More like this: days with similar photos</button>';
   return { head, body };
 }
@@ -759,8 +760,9 @@ function vDays() {
   if (!S.days) return top('<span class="sp"></span>', 'Culling Bay') + '<div class="empty-state">Loading days…</div>';
   const years = [];
   for (const d of S.days) { const y = yearOf(d); if (!years.includes(y)) years.push(y); }
-  return '<div class="head"><h1>Days</h1><span>mycloud · Pictures · ' + S.days.length + ' days</span>' +
-    '<a class="monitor-link" href="/">Monitor</a><a class="plink" href="/m/practice.html">Practice ›</a><a class="glink" href="/m/gallery.html">Gallery ›</a></div>' +
+  return '<div class="head"><h1>Days</h1><span>mycloud · Pictures · ' + S.days.length + ' days</span><span class="last-import" data-cb-last-import></span>' +
+    '<a class="monitor-link" href="/">Monitor</a><a class="people-link" href="/m/gallery.html#/people">People ›</a><a class="plink" href="/m/practice.html">Practice ›</a><a class="glink" href="/m/gallery.html">Gallery ›</a></div>' +
+    '<div class="cb-import" data-cb-import role="status" hidden></div>' +
     netDiv() +
     '<div class="dtools"><label class="sbox"><input class="search" id="day-search" type="search" placeholder="Search what, where, when" value="' + esc(S.daySearch) + '" autocomplete="off" enterkeyhint="search" aria-label="Search days">' +
     '<button class="sx" id="search-x" data-act="q-clear" aria-label="Clear the search"' + (S.daySearch || S.like ? '' : ' hidden') + '>×</button></label>' +
@@ -1309,6 +1311,7 @@ function draw() {
     : scr === 'picker' ? vStrip()
     : scr === 'summary' ? vSummary() : scr === 'focus' ? vFocus() : scr === 'grid' ? vGrid() : scr === 'large' ? vLarge() : vCull();
   view.dataset.screen = scr;
+  if (scr === 'days') window.CB?.paintImport();
   if (scr === 'days' && S.daysScroll) { const l = $('#days-list', view); if (l) l.scrollTop = S.daysScroll; }
   if (keepTop) { const l = $(':scope > .scroll', view); if (l) l.scrollTop = keepTop; }   // a drop or rescue redraws the review
   if (scr === 'summary' && ['cull', 'picker', 'focus'].includes(was)) refreshDay();
@@ -1588,12 +1591,14 @@ function rateFrame(n) {
   S.picker.rate[f.id] = n; selectFrame(f.id, true); draw();
 }
 
+const showDetails = f => { if (f) window.CB?.details({ id: f.id, file: f.file }); };
+
 function showKeys() {
   const merged = S.stacks[S.cursor]?.merged;
   const rows = [
     ['P / K / ↑', 'Keep · open a burst picker'], ['X / ↓', 'Reject'], ['1–5', 'Keep with stars · rate the frame in a burst'],
     ['← / →', 'Browse'], ['Z / F', 'Focus at the AF point or centre'], ['Ctrl / Cmd + Z', 'Undo'], ['Backspace', 'Undo, on a card or in a burst'],
-    ['G', 'Grid'], ...(merged ? [['B / Enter', 'Open sources'], ['Space', 'Toggle the current frame in Sources']]
+    ['G', 'Grid'], ['I', 'Camera details, people, Find in Lightroom'], ...(merged ? [['B / Enter', 'Open sources'], ['Space', 'Toggle the current frame in Sources']]
       : [['A', 'Keep all frames in a burst'], ['B / Enter', 'Open burst picker']]),
     ['Esc', 'Back (not from a card: Days is the button)'], ['?', 'Keyboard shortcuts'],
   ];
@@ -1607,7 +1612,7 @@ function showKeys() {
   $('[data-act="close-sheet"]', el).focus();
 }
 function onKey(e) {
-  if (document.querySelector('.pano-retry[open]')) return;
+  if (document.querySelector('dialog[open]')) return;
   const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
   if (e.target.closest('input, textarea, select, [contenteditable="true"]')) return;
   if (e.ctrlKey || e.metaKey || e.altKey) {
@@ -1669,6 +1674,11 @@ function onKey(e) {
     e.preventDefault();
     const f = picking ? s.frames[S.picker.view] : S.screen === 'large' ? frameById(S.large.ids[S.large.i]) : shown(s), sp = spotOf(f);
     return openFocus(f.id, sp[0], sp[1]);
+  }
+  if (k === 'i' && ['cull', 'picker', 'focus', 'large'].includes(S.screen)) {
+    e.preventDefault();
+    return showDetails(picking ? s.frames[S.picker.view] : S.screen === 'focus' ? frameById(S.focus.id)
+      : S.screen === 'large' ? frameById(S.large.ids[S.large.i]) : shown(s));
   }
   if (picking) {
     if (s.merged && k === ' ') { e.preventDefault(); if (!e.repeat) toggleFrame(s); return; }
@@ -1912,6 +1922,7 @@ document.addEventListener('click', e => {
       return openDay(b.dataset.day, h && h.match_ids.length ? { ids: h.match_ids, label: S.like ? 'photos like ' + S.like.name : '“' + S.daySearch.trim() + '”' } : null);
     }
     case 'q-clear': e.preventDefault(); return clearSearch();
+    case 'details': return showDetails(frameById(+b.dataset.id));
     case 'like': return showLike(+b.dataset.id, b.dataset.name);
     case 'matches': return toast(S.matches.n + ' stack' + (S.matches.n === 1 ? '' : 's') + ' matched ' + S.matches.label + ', so they come first. The rest of the day follows.');
     case 'toggle-year': {

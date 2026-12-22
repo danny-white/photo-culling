@@ -307,6 +307,13 @@ class BrowserCase(unittest.TestCase):
         self.page = self.new_page()
 
     def tearDown(self):
+        # A test can end on a tap that is still being saved. Let it land now: after the next test's
+        # reset() it would be a decision that test never made.
+        for page in self.context.pages:
+            try:
+                self.drain(page, timeout=1000)
+            except PlaywrightError:   # blocked on purpose, or a page without the queue
+                pass
         try:
             self.context.close()
         except PlaywrightError:
