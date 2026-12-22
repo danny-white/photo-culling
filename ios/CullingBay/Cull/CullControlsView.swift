@@ -104,7 +104,7 @@ struct CullControlsView: View {
     private var controlButtons: some View {
         CullControlButton(
             title: "Reject", systemImage: "xmark", tint: .red, isOn: card.pressed.reject
-        ) { session.reject() }
+        ) { session.tapReject() }
         CullControlButton(title: "Undo", systemImage: "arrow.uturn.backward", tint: .secondary, isOn: false) {
             session.undo()
         }
@@ -117,13 +117,13 @@ struct CullControlsView: View {
             CullControlButton(
                 title: card.keepAllLabel, systemImage: "rectangle.stack", tint: .accentColor,
                 isOn: card.pressed.keepAll, isSuggested: card.suggestsKeepAll
-            ) { session.keepAll() }
+            ) { session.tapKeepAll() }
         }
         CullControlButton(
             title: card.keepLabel, systemImage: card.isBurst ? "rectangle.stack" : "checkmark", tint: .green,
             isOn: card.pressed.keep
         ) {
-            if card.isBurst { session.openPicker() } else { session.keep() }
+            if card.isBurst { session.openPicker() } else { session.tapKeep() }
         }
     }
 }

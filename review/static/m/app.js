@@ -438,9 +438,24 @@ function commitMerged(s, sel, rates, via) {
     : 'Custom · kept ' + sel.size + ' of ' + s.frames.length + ' frames';
   commit(label, changes);
 }
+// Pressing the decision a stack already has takes it back: every frame goes to untagged and the
+// card stays. A Lightroom flag is not ours to clear, and a star tap re-rates rather than untags.
+function untag(s, a) {
+  const st = status(s);
+  const on = st.src === 'phone' && (a === 'reject' ? st.v === 'reject'
+    : a === 'all' ? !s.merged && s.frames.every(f => isPick(S.dec[f.id]))
+    : (s.merged || s.frames.length === 1) && isPick(S.dec[shown(s).id]));
+  if (!on || inPre() || S.picker) return false;
+  const label = 'Untagged ' + (s.frames.length > 1 ? 'all ' + s.frames.length : stem(s.frames[0].file));
+  act(label, s.frames.map(f => ({ id: f.id, flag: 'none', note: '', via: 'card' })));
+  saveProgress();
+  toast(label, true);
+  draw();
+  return true;
+}
 function decide(a, stars) {   // stars: from the star row, keeping the photo with that rating
   const s = S.stacks[S.cursor];
-  if (!s) return;
+  if (!s || (!stars && untag(s, a))) return;
   if (s.merged) {
     if (a === 'all') return;   // A is a burst shortcut. Source presets require an explicit save.
     const id = s.frames[0].id;
@@ -1958,6 +1973,7 @@ function onKey(e) {
   if (S.screen !== 'cull' && !focusCull) return;
   if (['p', 'k', 'ArrowUp', 'x', 'ArrowDown', 'a', 'b', 'Enter'].includes(k) || /^[1-5]$/.test(k)) {
     e.preventDefault();
+    if (e.repeat) return;   // a held key must not flip a photo between kept and untagged
     if (k === 'a' && !isBurst()) return;
     if ((k === 'b' || k === 'Enter') && s.frames.length < 2) return;
     const at = focusCull ? S.focus.id : null;   // a burst's picker opens on the frame in focus

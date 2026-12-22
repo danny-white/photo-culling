@@ -619,6 +619,37 @@ public final class CullSessionModel {
             stack.frames.map { CullChange(id: $0.id, flag: .reject, note: "", via: .card) })
     }
 
+    // MARK: Untagging
+
+    /// The card's Reject, Keep and Keep all buttons: the one that is already on takes its
+    /// decision back. Swipes call `reject()` and `keep()`, which never untag.
+    public func tapReject() {
+        if card?.pressed.reject == true, untag() { return }
+        reject()
+    }
+
+    public func tapKeep() {
+        if let card, !card.isBurst, card.pressed.keep, untag() { return }
+        keep()
+    }
+
+    public func tapKeepAll() {
+        if card?.pressed.keepAll == true, untag() { return }
+        keepAll()
+    }
+
+    /// Every frame of the stack back to untagged; the card stays. False when the decision is
+    /// Lightroom's, which is not ours to clear.
+    private func untag() -> Bool {
+        guard screen == .cards, let stack = currentStack, board.status(stack).source == .phone else { return false }
+        let label = "Untagged " + (stack.frames.count > 1
+            ? "all \(stack.frames.count)" : CullFormat.stem(stack.frames[0].file))
+        act(label, stack.frames.map { CullChange(id: $0.id, flag: .clear, note: "", via: .card) })
+        saveProgress()
+        showToast(label, offersUndo: true)
+        return true
+    }
+
     /// Keeps every frame of the stack and moves on.
     public func keepAll() {
         guard screen == .cards, let stack = currentStack, stack.merged == nil else { return }
@@ -757,7 +788,7 @@ public final class CullSessionModel {
         if stack.merged == nil && stack.frames.count > 1 {
             openPicker(fromStart: false)
         } else {
-            keep()
+            tapKeep()
         }
     }
 
@@ -765,7 +796,7 @@ public final class CullSessionModel {
     public func rejectFromFocus() {
         guard screen == .focus, focus?.returnScreen == .cards else { return }
         closeFocus()
-        reject()
+        tapReject()
     }
 
     /// Moves the cursor to stack `index` without saving the position or deciding anything. For

@@ -193,6 +193,24 @@ struct CullSessionModelTests {
         #expect(sentChanges(decided(rig)[0])[0]["stars"] as? Int == 3)
     }
 
+    @Test func tappingTheDecisionThatIsOnUntags() async {
+        let (model, rig) = await open(singles())
+        model.tapKeep()
+        model.go(-1)
+        model.tapKeep()
+        #expect(model.decisions[100]?.flag == .clear)
+        #expect(model.card?.stack.frames[0].id == 100 && model.card?.pressed.keep == false)
+        model.tapReject()
+        model.go(-1)
+        model.tapReject()
+        #expect(model.decisions[100]?.flag == .clear)
+        model.tapKeep()
+        model.go(-1)
+        model.keep()                                                   // a swipe never untags
+        #expect(model.decisions[100] == draft(.pick))
+        await rig.settle()
+    }
+
     @Test func keepingOneFrameOfABurstRejectsTheOthersWithANote() async {
         let day = cullDay([
             cullStack(0, .burst, [cullFrame(1, file: "B1.ARW"), cullFrame(2, file: "B2.ARW"), cullFrame(3, file: "B3.ARW")], lead: 2),
