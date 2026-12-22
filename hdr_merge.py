@@ -346,6 +346,73 @@ def light_ratio(frame, ref):
     return 2 ** (frame.ev_log2 - ref.ev_log2) * ref.iso / max(frame.iso, 1)
 
 
+def fill_clipped_highlights(
+    hdr_cam: np.ndarray,
+    unrecovered: np.ndarray,
+    neutral: list[float] | np.ndarray,
+    *,
+    floor_l: float = 1.0,
+    feather: float = 8.0,
+) -> int:
+    """Replace pixels clipped in every frame with neutral white matched to their surroundings.
+
+    Modifies hdr_cam in-place only where unrecovered is True, leaving all pixels with real
+    donor data untouched. Returns the number of pixels updated.
+    """
+    if not unrecovered.any():
+        return 0
+    n = np.maximum(np.asarray(neutral, dtype=np.float32), 0.05)
+    H, W = unrecovered.shape
+    min_l = float(max(1.0 / n.min(), 1.0))
+
+    if unrecovered.all():
+        hdr_cam[:] = float(max(floor_l, min_l)) * n
+        return int(H * W)
+
+    labels, _ = ndi.label(unrecovered)
+    slices = ndi.find_objects(labels)
+    pad = max(12, int(np.ceil(feather)) + 4)
+    updated = 0
+
+    for comp_id, sl in enumerate(slices, start=1):
+        if sl is None:
+            continue
+        sy, sx = sl
+        y0, y1 = max(0, sy.start - pad), min(H, sy.stop + pad)
+        x0, x1 = max(0, sx.start - pad), min(W, sx.stop + pad)
+
+        comp = labels[y0:y1, x0:x1] == comp_id
+        unrec_sub = unrecovered[y0:y1, x0:x1]
+        patch = hdr_cam[y0:y1, x0:x1]
+
+        ring = ndi.binary_dilation(comp, iterations=3) & ~unrec_sub
+        if ring.any():
+            ring_wb = patch[ring] / n
+            level = max(float(np.percentile(ring_wb.max(axis=-1), 99)), min_l)
+        else:
+            level = float(max(floor_l, min_l))
+
+        neutral_fill = (level * n).astype(np.float32)
+        if feather > 0 and (~unrec_sub).any():
+            dist, inds = ndi.distance_transform_edt(unrec_sub, return_indices=True)
+            nearest = patch[inds[0], inds[1]]
+            nearest_wb_max = (nearest / n).max(axis=-1)
+            # Feather inward only from bright highlight neighbors; keep a crisp white edge
+            # next to dark silhouettes (roofs, branches, horizons) or tiny specular glints.
+            sky_frac = np.clip((nearest_wb_max / max(level, 1e-6) - 0.35) / 0.35, 0.0, 1.0)
+            eff_feather = min(float(feather), max(1.0, float(dist[comp].max()) * 0.5))
+            t = np.clip(dist / eff_feather, 0.0, 1.0)
+            t = t * t * (3.0 - 2.0 * t)
+            eff_t = (1.0 - (1.0 - t) * sky_frac).astype(np.float32)
+            blended = nearest * (1.0 - eff_t[..., None]) + neutral_fill * eff_t[..., None]
+            patch[comp] = blended[comp]
+        else:
+            patch[comp] = neutral_fill
+        updated += int(comp.sum())
+
+    return updated
+
+
 def merge_n_frames_gpu(frames: list[FrameInfo], dev: torch.device, *, evidence=None) -> tuple[np.ndarray, dict]:
     """Align, deghost, and merge N exposure-bracketed frames into a linear float32 HDR image."""
     # Sort darkest -> brightest; choose middle frame as motion reference
@@ -402,6 +469,7 @@ def merge_n_frames_gpu(frames: list[FrameInfo], dev: torch.device, *, evidence=N
     # Strip-tiled full-res GPU merge (< 350 MB VRAM)
     t1 = time.perf_counter()
     hdr_np = np.empty_like(base_np)
+    unrecovered = np.zeros((H, W), dtype=bool)
     strip_h = 384
     pad = 8
     mask_tensors = {idx: torch.from_numpy(mq).unsqueeze(0).unsqueeze(0).to(dev) for idx, _, _, _, mq, _ in aligned_meta}
@@ -446,6 +514,7 @@ def merge_n_frames_gpu(frames: list[FrameInfo], dev: torch.device, *, evidence=N
 
             out = torch.where(den > 1e-6, num / den.clamp_min(1e-6), base)
             iy0, iy1 = y0 - py0, y1 - py0
+            unrecovered[y0:y1] = (den[:, 0, iy0:iy1, :] <= 1e-6).squeeze(0).cpu().numpy()
             if evidence is not None:
                 shadow = luma(base) < .03
                 clipped = base_max >= .995
@@ -462,6 +531,10 @@ def merge_n_frames_gpu(frames: list[FrameInfo], dev: torch.device, *, evidence=N
 
     del mask_tensors
     torch.cuda.empty_cache()
+    if unrecovered.any():
+        max_gain = max([1.0] + [float(g) for _, _, g, _, _, _ in aligned_meta])
+        n_min = max(float(min(ref.as_shot_neutral)), 0.05)
+        fill_clipped_highlights(hdr_np, unrecovered, ref.as_shot_neutral, floor_l=max_gain / n_min)
     t_merge = time.perf_counter() - t1
 
     stats = {

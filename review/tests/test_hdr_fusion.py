@@ -12,8 +12,62 @@ except ImportError:
 
 @unittest.skipIf(torch is None, "requires merge dependencies")
 class FusionTests(unittest.TestCase):
-    def frame(self, ev, data, iso=100):
-        return h.FrameInfo(Path(f"{ev}.ARW"), ev, "SONY", "test", [1]*3, None, iso, data.copy())
+    def frame(self, ev, data, iso=100, neutral=None):
+        return h.FrameInfo(Path(f"{ev}.ARW"), ev, "SONY", "test",
+                           list(neutral) if neutral is not None else [1]*3, None, iso, data.copy())
+
+    def test_all_clipped_sun_is_neutral_bright_and_rimless(self):
+        # Realistic camera neutral (Sony A7R III daylight: R/G/B ≈ [0.41, 1, 0.64]).
+        neutral = np.array([0.41, 1.0, 0.64], np.float32)
+        H, W = 128, 128
+        yy, xx = np.mgrid[:H, :W].astype(np.float32)
+        r = np.hypot(yy - H / 2, xx - W / 2)
+        # Warm sky rising smoothly into a bright sun core that clips even at -3 EV.
+        # Sky tint in WB space: warm golden [1.6, 1.0, 0.5] -> in camera space * neutral.
+        tint = np.array([1.6, 1.0, 0.5], np.float32) * neutral
+        intensity = 0.25 + 14.0 * np.exp(-((r / 28.0) ** 2))
+        scene = intensity[:, :, None] * tint[None, None, :]
+        # Keep a midtone border well below clip in all frames and a sun core clipped in all frames.
+        frames = [self.frame(ev, (scene * (2.0 ** ev)).clip(0, 1).astype(np.float32), neutral=neutral)
+                  for ev in (-3, 0, 3)]
+        with patch.object(h, "solve_homography_gpu", return_value=(np.eye(3, dtype=np.float32), {})), \
+             patch.object(h, "alignment_check", return_value=None):
+            output, _ = h.merge_n_frames_gpu(frames, torch.device("cpu"))
+
+        wb = output / neutral
+        luma = wb @ np.array([0.2126, 0.7152, 0.0722], np.float32)
+        darkest_clipped = (frames[0].img.max(axis=-1) >= 0.995)
+        self.assertGreater(darkest_clipped.sum(), 400, "test scene must have a real clipped disk")
+
+        # 1. Core of the clipped sun must be neutral white (R ≈ G ≈ B in WB space).
+        core = r < 6
+        core_wb = wb[core]
+        spread = (core_wb.max(axis=-1) - core_wb.min(axis=-1)) / np.maximum(core_wb.mean(axis=-1), 1e-6)
+        self.assertLess(float(spread.max()), 0.02, f"clipped core is tinted: {core_wb[0]}")
+
+        # 2. Clipped pixels must not be dimmer than the recovered sky ring around them.
+        import scipy.ndimage as ndi
+        ring = ndi.binary_dilation(darkest_clipped, iterations=3) & ~darkest_clipped
+        self.assertGreaterEqual(float(luma[core].min()), float(np.percentile(luma[ring], 95)),
+                                "clipped core is dimmer than surrounding sky")
+        # No dark dip anywhere inside the clipped region compared to the ring median.
+        self.assertGreaterEqual(float(luma[darkest_clipped].min()), float(np.median(luma[ring])) * 0.95)
+
+        # 3. Pixels where the darkest frame still has real unclipped data are not flattened.
+        unclipped_hi = (frames[0].img.max(axis=-1) > 0.3) & (frames[0].img.max(axis=-1) < 0.85)
+        np.testing.assert_allclose(output[unclipped_hi], scene[unclipped_hi], atol=0.02)
+
+    def test_all_clipped_full_frame_fallback_is_neutral(self):
+        neutral = np.array([0.41, 1.0, 0.64], np.float32)
+        white = np.ones((32, 32, 3), np.float32)
+        frames = [self.frame(ev, white, neutral=neutral) for ev in (-3, 0, 3)]
+        with patch.object(h, "solve_homography_gpu", return_value=(np.eye(3, dtype=np.float32), {})), \
+             patch.object(h, "alignment_check", return_value=None):
+            output, _ = h.merge_n_frames_gpu(frames, torch.device("cpu"))
+        wb = output / neutral
+        np.testing.assert_allclose(wb[..., 0], wb[..., 1], rtol=1e-3)
+        np.testing.assert_allclose(wb[..., 2], wb[..., 1], rtol=1e-3)
+        self.assertGreaterEqual(float(wb.min()), 1.0)
 
     def test_clipped_intermediate_and_edges(self):
         scene = np.repeat(np.array([.1, 1.5, 4, 8, 12, 16], np.float32), 64)
@@ -55,6 +109,32 @@ class FusionTests(unittest.TestCase):
 
 
 class InspectionTests(unittest.TestCase):
+    def test_plain_clipped_raw_preview_is_not_pink(self):
+        import tempfile
+        from PIL import Image
+        from review import hdr_render
+        neutral = np.array([0.41, 1.0, 0.64], np.float32)
+        base = np.broadcast_to((0.12 * neutral)[None, None, :], (64, 64, 3)).copy()
+        base[20:44, 20:44] = 1.0               # all 3 channels clipped in camera space
+        base[16:20, 20:44] = [1.0, 1.0, 0.5]   # R & G clipped, B unclipped
+        hdr = base.copy()
+        with tempfile.TemporaryDirectory() as td:
+            with patch.object(hdr_render, "ASSETS", Path(td)):
+                key = hdr_render.save_pair(base, hdr, neutral, None)
+                d = Path(td) / key
+                for ev, suffix in hdr_render.SHIFTS.items():
+                    rgb = np.asarray(Image.open(d / f"base-{suffix}.jpg"), dtype=np.int16)
+                    core = rgb[24:40, 24:40]
+                    # Clipped core must be neutral (not pink/magenta).
+                    self.assertLessEqual(int(np.abs(core[..., 0] - core[..., 1]).max()), 3,
+                                         f"base-{suffix} core R-G cast: {core[0, 0]}")
+                    self.assertLessEqual(int(np.abs(core[..., 2] - core[..., 1]).max()), 3,
+                                         f"base-{suffix} core B-G cast: {core[0, 0]}")
+                    # Partially clipped warm ring must not turn magenta (B must not exceed G).
+                    ring = rgb[17:19, 24:40]
+                    self.assertLessEqual(int((ring[..., 2] - ring[..., 1]).max()), 3,
+                                         f"base-{suffix} ring magenta cast: {ring[0, 0]}")
+
     def test_same_transform_preserves_midtones_across_shifts(self):
         from review.hdr_render import render, transform, SHIFTS
         base = np.full((32, 48, 3), .08, np.float32)
@@ -102,3 +182,54 @@ class InspectionTests(unittest.TestCase):
         for row, rev in [(1, key), (2, 'b'*32), (3, '../')]:
             with self.assertRaises(ValueError):
                 lookup(db, row, rev)
+
+
+@unittest.skipIf(torch is None, "requires merge dependencies")
+class RepairTests(unittest.TestCase):
+    def test_detect_and_repair_dng_without_raws(self):
+        import tempfile
+        import hdr_repair as hr
+
+        neutral = np.array([0.41, 1.0, 0.64], np.float32)
+        H, W = 96, 96
+        yy, xx = np.mgrid[:H, :W].astype(np.float32)
+        r = np.hypot(yy - H / 2, xx - W / 2)
+        # Recovered warm sky around a flat ~(1,1,1) base-fallback sun disk.
+        sky = (0.3 + 5.5 * np.exp(-((r / 24.0) ** 2)))[:, :, None] * (np.array([1.5, 1.0, 0.5], np.float32) * neutral)
+        img = sky.astype(np.float32)
+        disk = r < 14
+        img[disk] = 0.9995117  # exact float16 value observed in DSC04856-HDR.dng
+
+        ref = h.FrameInfo(Path("ref.ARW"), 0.0, "SONY", "ILCE-7RM3", neutral.tolist(), None, 100.0, None)
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "test-HDR.dng"
+            repaired = Path(td) / "test-HDR-repaired.dng"
+            with patch("hdr_merge.subprocess.run"), patch("hdr_repair.subprocess.run"):
+                h.write_compressed_float16_dng(src, img, ref, tile_size=64)
+                orig_bytes = src.read_bytes()
+
+                # Dry-run report: detects the disk without modifying the file.
+                dry = hr.inspect_or_repair_dng(src, apply=False, workers=2)
+                self.assertEqual(dry["status"], "affected")
+                self.assertEqual(dry["affected_pixels"], int(disk.sum()))
+                self.assertEqual(src.read_bytes(), orig_bytes)
+
+                # Repair to separate output without any RAWs.
+                rep = hr.inspect_or_repair_dng(src, out_path=repaired, workers=2)
+                self.assertEqual(rep["status"], "repaired")
+                self.assertEqual(src.read_bytes(), orig_bytes)
+
+                fixed, meta = hr.read_float16_dng(repaired, workers=2)
+                wb = fixed / np.array(meta.as_shot_neutral, np.float32)
+                core = r < 5
+                core_wb = wb[core]
+                spread = (core_wb.max(axis=-1) - core_wb.min(axis=-1)) / core_wb.mean(axis=-1)
+                self.assertLess(float(spread.max()), 0.02)
+                # Brighter than surrounding sky, and unclipped pixels untouched.
+                self.assertGreater(float(core_wb.mean()), 5.0)
+                outside = ~disk
+                np.testing.assert_allclose(fixed[outside], img[outside], rtol=1e-2, atol=1e-2)
+
+                # Re-scanning the repaired DNG reports clean.
+                again = hr.inspect_or_repair_dng(repaired, apply=False, workers=2)
+                self.assertEqual(again["status"], "clean")

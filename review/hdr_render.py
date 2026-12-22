@@ -69,13 +69,23 @@ def _tone_curve():
 _TONE = _tone_curve()
 
 
-def render(linear, color, ev):
+def _neutralize_clipped(strip, neutral):
+    """Prevent sensor-clipped camera-linear highlights from turning pink after white balance."""
+    wb = strip / neutral
+    clip = np.float32(1.0 / neutral.max())
+    wc = np.minimum(wb, clip)
+    return (wc + (wb - wc).mean(axis=-1, keepdims=True)) * neutral
+
+
+def render(linear, color, ev, *, clip_neutral=None):
     """Shared shoulder and sRGB transfer. Limit working memory to a strip."""
     out = np.empty(linear.shape, np.uint8)
     m = (color * (16384 * 2.0 ** ev)).T
+    neutral = np.maximum(np.asarray(clip_neutral, dtype=np.float32), 0.05) if clip_neutral is not None else None
     for start in range(0, len(linear), 256):
         sl = slice(start, start + 256)
-        rgb = linear[sl] @ m
+        chunk = _neutralize_clipped(linear[sl], neutral) if neutral is not None else linear[sl]
+        rgb = chunk @ m
         out[sl] = _TONE[rgb.clip(0, len(_TONE)-1).astype(np.int32)]
     return Image.fromarray(out)
 
@@ -91,9 +101,9 @@ def save_pair(base, hdr, neutral, matrix):
     directory = asset_dir(key)
     directory.mkdir(parents=True)
     try:
-        for role, linear in (("base", base), ("hdr", hdr)):
+        for role, linear, clip_n in (("base", base, neutral), ("hdr", hdr, None)):
             for ev, suffix in SHIFTS.items():
-                image = render(linear, color, ev)
+                image = render(linear, color, ev, clip_neutral=clip_n)
                 image.save(directory / f"{role}-{suffix}.jpg", **FULL_SIZE)
                 if not ev:
                     image.thumbnail((1616, 1616), Image.Resampling.LANCZOS)
