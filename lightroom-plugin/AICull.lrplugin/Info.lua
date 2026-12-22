@@ -1,5 +1,5 @@
 --[[
-  AI Cull Sync 2.6.3 for Lightroom Classic.
+  AI Cull Sync 2.7.0 for Lightroom Classic.
   Syncs waiting Culling Bay data on demand from the Library menu (no launch hook or auto-mount).
   The catalog's hidden fields track the metadata the plug-in writes.
 ]]
@@ -29,5 +29,5 @@ return {
     },
     LrInitPlugin        = 'Init.lua',
     URLHandler          = 'URLHandler.lua',
-    VERSION = { major = 2, minor = 6, revision = 3 },
+    VERSION = { major = 2, minor = 7, revision = 0 },
 }

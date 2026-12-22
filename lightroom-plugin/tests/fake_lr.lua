@@ -390,6 +390,10 @@ local modules = {
             return os.rename(src, dest)
         end,
         delete = function(p) return os.remove(p) ~= nil end,
+        recursiveFiles = function(p)
+            local h = io.popen('find "' .. p .. '" -type f'); local data = h:read('*a'); h:close()
+            return data:gmatch('[^\n]+')
+        end,
     },
     LrPathUtils = {
         parent = function(p) return (p:gsub('/[^/]*$', '')) end,

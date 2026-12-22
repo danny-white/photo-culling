@@ -188,6 +188,45 @@ Sync.checkAndOffer({})
 eq('misc merge imported alongside source', F.catalog.photos[2].path, trip .. 'C-HDR.dng')
 eq('misc merge decision applied', F.catalog.photos[2].rating, 4)
 
+-- Staging is the queue: merges nobody has culled import too, unflagged, with nothing else waiting.
+os.execute('rm -rf "' .. Sync.INBOX .. '/merges" "' .. shoot .. '"')
+files.createDirectory(shoot)
+files.createDirectory(staging)
+local stray = F.photo(root .. '/2026/' .. folder .. '/S.ARW')
+local source = F.photo(shoot .. 'F.ARW')
+F.catalog.photos = { source, stray }
+Sync.LIBRARY = root .. '/Pictures/'         -- so the stray folder of the same name is not a rival
+for _, name in ipairs({ 'F-HDR.dng', 'G-Pano.dng', 'H-HDR.dng.tmp.dng', 'I.dng' }) do write(staging .. name, name) end
+files.createDirectory(Sync.INBOX .. '/merges/2025/2025-01-01')
+write(Sync.INBOX .. '/merges/2025/2025-01-01/Z-HDR.dng', 'no shoot')
+os.remove(Sync.INBOX .. '/' .. Core.PEOPLE_FILE)
+F.dialog.answers = { 'cancel' }
+Sync.checkAndOffer({})
+eq('offer counts the merges', contains(F.dialog.confirms[#F.dialog.confirms], '2 new HDR or panorama merges'), true)
+eq('declining imports nothing', #F.catalog.photos, 2)
+F.failImport = true
+Sync.checkAndOffer({})
+F.failImport = false
+eq('failed import stays queued', read(staging .. 'F-HDR.dng'), 'F-HDR.dng')
+eq('failed import is reported', contains(message(), '2 merged photo(s) could not be imported'), true)
+Sync.checkAndOffer({}, { interactive = false, remote = { token = 'test' } })
+completed = F.http.posts[#F.http.posts].body
+eq('both imported', contains(completed, '"imported_merges":2'), true)
+eq('shoot missing from the catalog is mentioned', contains(completed, '1 merged photo(s) are waiting'), true)
+eq('imported beside the source', F.catalog.photos[3].path, shoot .. 'F-HDR.dng')
+eq('imported unflagged', F.catalog.photos[3].pickStatus or 0, 0)
+eq('source left alone', source.pickStatus or 0, 0)
+eq('partial render untouched', read(staging .. 'H-HDR.dng.tmp.dng'), 'H-HDR.dng.tmp.dng')
+eq('ordinary DNG in staging untouched', read(staging .. 'I.dng'), 'I.dng')
+Sync.checkAndOffer({}, { interactive = false, remote = { token = 'test' } })
+eq('second run has nothing to do', contains(F.http.posts[#F.http.posts].body, '"event":"nothing"'), true)
+eq('no duplicates', #F.catalog.photos, 4)
+
+-- A decision sent after the import still lands on it.
+decide('F-HDR.dng\tpick\t4\t')
+Sync.checkAndOffer({})
+eq('later pick applies', F.catalog.photos[3].pickStatus, 1)
+
 os.execute('rm -rf "' .. root .. '"')
 print(string.format('%d passed, %d failed', passed, failed))
 os.exit(failed == 0 and 0 or 1)

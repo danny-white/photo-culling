@@ -22,6 +22,7 @@ local RemoteReport = require 'RemoteReport'
 
 local M = {}
 M.INBOX               = '/Volumes/Passport/AICullInbox'
+M.LIBRARY             = '/Volumes/Passport/Pictures/'   -- the PC merges photos from here only
 local COLLECTION_NAME = 'Burst rejects, similar kept'
 local BATCH_SIZE      = 100  -- photos per write transaction; yield + update progress between batches
                              -- (the SDK disallows yielding while holding write access, so a batch
@@ -280,6 +281,26 @@ local function try(what, key, fn)
     if not ok then error(string.format('%s on %s: %s', what, key, tostring(err))) end
 end
 
+-- Finished HDR and panorama merges wait in <inbox>/merges until a sync imports them, whether or not
+-- they have been culled. That folder is the queue. Returns key -> { folder, fname, path }.
+local function stagedMerges()
+    local found = {}
+    local root = LrPathUtils.child(M.INBOX, 'merges')
+    if LrFileUtils.exists(root) ~= 'directory' then return found end
+    for path in LrFileUtils.recursiveFiles(root) do
+        local folder, fname = path:match('([^/]+)/([^/]+)$')
+        -- Only the exact place the PC stages a merge counts, so partial renders are never taken.
+        if folder and Core.stagedMergePath(M.INBOX, folder, fname) == path then
+            found[folder .. '/' .. fname] = { folder = folder, fname = fname, path = path }
+        end
+    end
+    return found
+end
+
+local function heldText(n)
+    return string.format('%d merged photo(s) are waiting: Lightroom has no single folder for their shoot.', n)
+end
+
 -- Commit the import before reading or changing metadata on the new LrPhoto.
 -- A failed catalog transaction doesn't undo a filesystem move.
 local function importMerge(catalog, target)
@@ -317,20 +338,33 @@ local function apply(context, work)
     progress:setCancelable(true)
     progress:setCaption('Reading matching photos…')
 
-    local photos, imported = {}, 0
-    for i, target in ipairs(targets) do
+    local photos, ready, imported, importErrors = {}, {}, 0, {}
+    for _, target in ipairs(targets) do
         if target.staged then
             if progress:isCanceled() then break end
-            progress:setCaption('Importing ' .. target.dec.fname)
-            try('import merged DNG', target.key, function()
+            progress:setCaption('Importing ' .. target.key)
+            local ok, err = LrTasks.pcall(try, 'import merged DNG', target.key, function()
                 target.photo = importMerge(catalog, target)
             end)
-            work.photos[#work.photos + 1] = target.photo
-            imported = imported + 1
+            if ok then
+                work.photos[#work.photos + 1] = target.photo
+                imported = imported + 1
+                if imported % 5 == 0 then
+                    work.emit('progress', { processed = 0, total = #targets, imported_merges = imported })
+                end
+            elseif target.dec then
+                error(err, 0)       -- keep the decision waiting
+            else                    -- nothing depends on this one: leave it staged for the next sync
+                importErrors[#importErrors + 1] = tostring(err)
+            end
             LrTasks.yield()
         end
-        photos[i] = target.photo
+        if target.photo then
+            ready[#ready + 1] = target
+            photos[#photos + 1] = target.photo
+        end
     end
+    targets = ready
     local total = #photos
     local fmt, props = {}, {}
     if total > 0 then
@@ -654,6 +688,11 @@ local function apply(context, work)
         stamp = stamp .. '-' .. LrUUID.generateUUID()
     end
     local notes = {}
+    if #importErrors > 0 then
+        notes[#notes + 1] = string.format('%d merged photo(s) could not be imported and will be tried again. %s',
+            #importErrors, importErrors[1])
+    end
+    if work.heldMerges > 0 then notes[#notes + 1] = heldText(work.heldMerges) end
     local receiptOK = true
     local receiptLeaf
     if work.decisions.path or #receipt > 0 then
@@ -711,8 +750,9 @@ local function apply(context, work)
     LrDialogs.message('AI Cull Sync complete', summary .. '\n\n' .. table.concat(notes, '\n'))
 end
 
-local function offerText(phone, ai, people, repairs)
+local function offerText(phone, ai, people, repairs, merges)
     local items = {}
+    if merges > 0 then items[#items + 1] = string.format('%d new HDR or panorama merge%s', merges, merges == 1 and '' or 's') end
     if phone > 0 then items[#items + 1] = string.format('%d phone cull%s', phone, phone == 1 and '' or 's') end
     if ai > 0 then
         items[#items + 1] = string.format('AI captions and keywords for %d photo%s', ai, ai == 1 and '' or 's')
@@ -766,8 +806,9 @@ local function check(context, opts)
     local people = readInbox(Core.PEOPLE_FILE, Core.parsePeopleLine, Core.isPeopleHeader, skipped)
     local repair = readInbox(Core.REPAIR_FILE, Core.parseRepairLine, Core.isRepairHeader, skipped, true)
     local warning = #skipped > 0 and ('Skipped inbox files: ' .. table.concat(skipped, ', ') .. '.')
-    local function nothingWaiting(missingRepairs)
+    local function nothingWaiting(missingRepairs, held)
         local message = 'Nothing is waiting from Culling Bay.'
+        if held and held > 0 then message = heldText(held) end
         if missingRepairs and missingRepairs > 0 then
             message = message .. string.format('\n\n%d caption(s) from the 29 Nov sync have no AI sentence.', missingRepairs)
         end
@@ -777,7 +818,9 @@ local function check(context, opts)
             LrDialogs.message('AI Cull Sync', warning and (message .. '\n\n' .. warning) or message)
         end
     end
-    if decisions.count + pending.count + waiting.count + people.count == 0 and not repair.path then
+    local missingMerges = stagedMerges()
+    if decisions.count + pending.count + waiting.count + people.count == 0 and not repair.path
+        and not next(missingMerges) then
         nothingWaiting()
         return
     end
@@ -797,14 +840,8 @@ local function check(context, opts)
     end
     local raw = catalog:batchGetRawMetadata(photos, { 'path', 'isVirtualCopy' })
     local captionProps = catalog:batchGetPropertyForPlugin(photos, _PLUGIN, { 'aiCaption' })
-    local missingMerges, shootPaths = {}, {}
-    for key, dec in pairs(decisions.rows) do
-        local staged = Core.stagedMergePath(M.INBOX, dec.folder, dec.fname)
-        if staged then
-            missingMerges[key] = staged
-            shootPaths[dec.folder] = {}
-        end
-    end
+    local shootPaths = {}
+    for _, staged in pairs(missingMerges) do shootPaths[staged.folder] = {} end
     local keysByPhoto, catalogKeys = {}, {}
     for _, photo in ipairs(photos) do
         local path = (raw[photo] or {}).path or ''
@@ -821,18 +858,28 @@ local function check(context, opts)
         end
     end
     -- Plan only. Declining the offer must leave both disk and catalog untouched.
-    local merges, mergeDirs = {}, {}
+    local merges, mergeDirs, newMerges, heldMerges = {}, {}, 0, 0
     for folder, paths in pairs(shootPaths) do
-        mergeDirs[folder] = Core.targetFolderPath(paths)
+        -- A same-named folder elsewhere in the catalog is not where a merge came from.
+        local library = {}
+        for _, path in ipairs(paths) do
+            if path:sub(1, #M.LIBRARY) == M.LIBRARY then library[#library + 1] = path end
+        end
+        mergeDirs[folder] = Core.targetFolderPath(#library > 0 and library or paths)
     end
     for key, staged in pairs(missingMerges) do
         local dec = decisions.rows[key]
-        local dir = mergeDirs[dec.folder]
-        if dir and LrFileUtils.exists(staged) == 'file' then
-            merges[#merges + 1] = { key = key, dec = dec, staged = staged, dest = LrPathUtils.child(dir, dec.fname) }
+        local dir = mergeDirs[staged.folder]
+        if dir then
+            merges[#merges + 1] = { key = key, dec = dec, staged = staged.path,
+                dest = LrPathUtils.child(dir, staged.fname) }
             catalogKeys[#catalogKeys + 1] = key
+            if not dec then newMerges = newMerges + 1 end
+        elseif not dec then
+            heldMerges = heldMerges + 1
         end
     end
+    table.sort(merges, function(x, y) return x.key < y.key end)
     local decPhotos, decCount = phonePhotos(catalog, decisions.rows)
     local twins = people.count > 0 and Core.peopleTwins(people.rows, catalogKeys) or {}
     local targets, peoplePhotos, namesByPhoto, matchedAI = {}, {}, {}, {}
@@ -881,14 +928,15 @@ local function check(context, opts)
         if target.names and #target.names > 0 then peopleCount = peopleCount + 1 end
         targets[#targets + 1] = target
     end
-    if decCount + aiCount + peopleCount + repairCount == 0 then
-        nothingWaiting(missingRepairs)
+    if decCount + aiCount + peopleCount + repairCount + newMerges == 0 then
+        nothingWaiting(missingRepairs, heldMerges)
         return
     end
     if remote then
         emit('ack', { catalog_path = catalogPath, total = #targets, phone_culls = decCount, ai_photos = aiCount,
-            people_photos = peopleCount, caption_repairs = repairCount, skipped_inbox_files = skipped })
-    elseif LrDialogs.confirm(offerText(decCount, aiCount, peopleCount, repairCount), warning or '', 'Apply', 'Not now') ~= 'ok' then
+            people_photos = peopleCount, caption_repairs = repairCount, new_merges = newMerges,
+            skipped_inbox_files = skipped })
+    elseif LrDialogs.confirm(offerText(decCount, aiCount, peopleCount, repairCount, newMerges), warning or '', 'Apply', 'Not now') ~= 'ok' then
         return
     end
 
@@ -896,7 +944,7 @@ local function check(context, opts)
     for key, row in pairs(aiByKey) do
         if not matchedAI[key] then waitingLines[#waitingLines + 1] = row.line end
     end
-    apply(context, { catalog = catalog, photos = photos, targets = targets, aiRows = aiRows,
+    apply(context, { catalog = catalog, photos = photos, heldMerges = heldMerges, targets = targets, aiRows = aiRows,
         pending = pending, waiting = waiting, waitingLines = waitingLines, decisions = decisions, people = people,
         repair = repair, repairCount = repairCount, missingRepairs = missingRepairs,
         remote = remote, emit = emit, catalogPath = catalogPath })
