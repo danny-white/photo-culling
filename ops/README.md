@@ -146,8 +146,10 @@ reads `ImportManifests/` directly and the container only needs its existing `Pic
   visit keeps `<shoot>.visited` (the signature that visit handled) in the markers folder until it
   is finished. Empty files (0 bytes) and
   photos that used all their tries are "unreadable": they stop holding the folder back. The log
-  says `retry pending for <folder>: N photos` while it waits. If Ollama isn't answering, `run`
-  exits 3 and the watcher logs `run deferred: Ollama not answering` and ends that poll.
+  says `retry pending for <folder>: N photos` while it waits. A photo that loses its GPU turn
+  or runs out of time on it stays as it was, without using a try. If Ollama isn't answering, or three
+  photos in a row get no GPU time, `run` exits 3 and the watcher logs `run deferred: Ollama not
+  answering, or the GPU is too busy` and ends that poll.
 - **Damaged RAW originals.** `raw_check` records the result of checking the original's sensor data
   (`ok`, `damaged`, or `unsupported`) and stays unset when the check is inconclusive. LibRaw can't
   decode some DNGs, such as Lightroom panoramas, so those are recorded as `unsupported` and don't

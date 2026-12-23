@@ -14,6 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+import httpx
 from PIL import Image
 
 REPO = Path(__file__).resolve().parents[2]
@@ -26,7 +27,7 @@ import gpu_queue  # noqa: E402
 import photo_cull as pc  # noqa: E402
 from review import gpu_export, search  # noqa: E402
 
-from gpu_scheduler.client import Client  # noqa: E402
+from gpu_scheduler.client import Client, ConflictError, LeaseLostError, TransportError  # noqa: E402
 
 
 def _load_scheduler_fakes():
@@ -139,6 +140,29 @@ class ScheduledPhotoCullingTests(HTTPFixture, unittest.TestCase):
                          ["photo-caption9.v1", "photo-caption9.v1", "photo-caption4.v1"])
         self.assertEqual([l["outcome"] for l in leases], ["oom", "oom", "ok"])
         self.assertEqual([l["proof"] for l in leases], ["response_end", "response_end", "response_end"])
+
+    def test_a_caption_that_runs_out_its_turn_is_a_lost_turn_and_is_not_tried_twice(self):
+        chats = []
+
+        class FakeOllama:
+            def chat(self, **kwargs):
+                chats.append(kwargs)
+                raise httpx.ReadTimeout("timed out")
+
+        with tempfile.NamedTemporaryFile(suffix=".jpg") as photo, mock.patch.object(pc.time, "sleep"):
+            Image.new("RGB", (64, 64), (120, 140, 160)).save(photo, "JPEG")
+            photo.flush()
+            with self.assertRaises(pc.GpuTurnLost):
+                pc.process_one(FakeOllama(), Path(photo.name), False)
+        self.assertEqual(len(chats), 1)
+
+    def test_scheduler_errors_are_told_apart_from_the_work_itself(self):
+        for err in (ConflictError("stale_fence", status=409), TransportError("request_deadline"),
+                    LeaseLostError("lease_lost")):
+            self.assertTrue(gpu_queue.is_scheduler_error(err), err)
+        self.assertFalse(gpu_queue.is_scheduler_error(ValueError("not JSON")))
+        with mock.patch.dict(os.environ, {"PHOTO_CULL_GPU_QUEUE": "off"}):
+            self.assertFalse(gpu_queue.is_scheduler_error(LeaseLostError("lease_lost")))
 
     def test_infer_daysum_acquires_summary_lease_with_keep_alive_zero(self):
         seen_body = {}

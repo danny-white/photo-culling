@@ -588,7 +588,7 @@ class RunExitCodes(WatcherCase):
         r = self.poll()
         self.assertEqual(r.returncode, 0)
         self.assertEqual(self.runs(), ["2026-10-01"])                   # the second folder is not tried
-        self.assertEqual(self.log_lines("run deferred"), ["run deferred: Ollama not answering"])
+        self.assertEqual(self.log_lines("run deferred"), ["run deferred: Ollama not answering, or the GPU is too busy"])
         self.assertNotIn("FAILED", self.log_text())
         self.assertIsNone(self.marker_text(a))
         self.assertIsNone(self.marker_text(b))

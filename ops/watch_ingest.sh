@@ -426,9 +426,10 @@ for folder in "${todo[@]}"; do
     run_step tagging "$PY" photo_cull.py run "$folder" --db "$DB" --retry-failed
     rc=$?
     if [ "$rc" -eq 3 ]; then
-        # Ollama isn't answering (see photo_cull.py EXIT_OLLAMA_DOWN). Nothing was lost and every
-        # other folder would hit the same wall, so stop here; the next poll starts again.
-        log "run deferred: Ollama not answering"
+        # Ollama isn't answering, or several photos in a row got no GPU time (see photo_cull.py
+        # EXIT_OLLAMA_DOWN). Nothing was lost and every other folder would hit the same wall, so
+        # stop here; the next poll starts again.
+        log "run deferred: Ollama not answering, or the GPU is too busy"
         break
     elif [ "$rc" -ne 0 ]; then
         log "run FAILED for $folder -- leaving unmarked, will retry next poll"

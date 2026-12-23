@@ -305,6 +305,50 @@ class OllamaDown(Fixture):
         self.assertFalse(pc.is_connect_error(ollama.ResponseError("boom", 500)))
 
 
+class GpuTurnLost(Fixture):
+    """Another app has the GPU. That isn't the photo's fault, so it never costs a try."""
+
+    class Lost(Exception):
+        pass
+
+    def setUp(self):
+        super().setUp()
+        patch = mock.patch.object(pc.gpu_queue, "is_scheduler_error", lambda e: isinstance(e, self.Lost))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_a_lost_turn_keeps_the_photo_as_it_was_and_the_rest_go_on(self):
+        for n in ("1.ARW", "2.ARW", "3.ARW"):
+            self.put(self.a, n)
+        self.register(self.a)
+        self.set_row(self.a / "2.ARW", status="error", error_class="model", attempts=3)
+        before = self.rows()["2.ARW"]
+        self.script = [None, self.Lost("stale_fence"), None]
+        code, out, err = self.run_cli(self.a, extra=("--retry-failed",))
+        self.assertEqual(code, 0)                       # so the watcher still indexes and exports the rest
+        self.assertIn("1 photo(s) left for the next run", err)
+        self.assertIn("LEFT PENDING", out)
+        rows = self.rows()
+        self.assertEqual(rows["2.ARW"], before)
+        self.assertEqual({rows["1.ARW"]["status"], rows["3.ARW"]["status"]}, {"ok"})
+        self.sleep.assert_not_called()
+        code, _, _ = self.run_cli(self.a, extra=("--retry-failed",))      # the GPU is free again
+        self.assertEqual((code, self.rows()["2.ARW"]["status"]), (0, "ok"))
+
+    def test_it_stops_after_three_in_a_row_but_not_three_in_all(self):
+        for n in range(1, 9):
+            self.put(self.a, f"{n}.ARW")
+        lost = self.Lost("request_deadline")
+        self.script = [lost, lost, None, lost, lost, lost]
+        code, _, err = self.run_cli(self.a)
+        self.assertEqual(code, pc.EXIT_OLLAMA_DOWN)
+        self.assertEqual(self.calls, [f"{n}.ARW" for n in range(1, 7)])
+        self.assertIn("7 photo(s) left for the next run", err)
+        rows = self.rows()
+        self.assertEqual([n for n in rows if rows[n]["status"] == "ok"], ["3.ARW"])
+        self.assertFalse([n for n in rows if n != "3.ARW" and (rows[n]["status"] != "pending" or rows[n]["attempts"])])
+
+
 class InlineRetry(Fixture):
     def one_photo(self):
         self.put(self.a, "1.ARW")

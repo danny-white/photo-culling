@@ -83,7 +83,8 @@ CALL_TIMEOUT = 120               # seconds; a hung inference errors out instead 
 MAX_ATTEMPTS = 4                 # total tries per photo (the first run plus retries) before it counts as unreadable
 TRANSIENT_WAIT_S = 10            # pause before the one in-run retry of a timeout / dropped connection / HTTP 5xx
 PREFLIGHT_TIMEOUT = 5            # seconds Ollama gets to answer before a run starts
-EXIT_OLLAMA_DOWN = 3             # `run` exit code: Ollama isn't answering, nothing was lost, try again later
+EXIT_OLLAMA_DOWN = 3             # `run` exit code: Ollama isn't answering or the GPU is too busy, nothing was lost, try again later
+MAX_LOST_TURNS = 3               # lost GPU turns in a row before a run stops and leaves the rest for later
 
 # Technical-quality thresholds. Sharpness (variance of Laplacian) is scene-dependent,
 # so SHARP_FLOOR is deliberately low — it only catches clearly soft/blurred frames;
@@ -1380,6 +1381,11 @@ class OllamaDown(Exception):
     error this says nothing about the photo, so the run records no attempt and stops."""
 
 
+class GpuTurnLost(Exception):
+    """The photo didn't get enough time on the GPU. That says nothing about the photo, so it isn't a
+    failed attempt: it stays as it was and a later run tries it again."""
+
+
 def is_connect_error(e: Exception) -> bool:
     """True when nothing is listening: ollama-python turns httpx.ConnectError into the builtin
     ConnectionError. A reset or aborted connection is a dropped one, not a missing server, and a
@@ -1410,7 +1416,8 @@ def is_transient_model_error(e: Exception) -> bool:
 def process_one(client, path: Path, fast: bool, parent_workflow: "str | None" = None) -> dict:
     """Full pipeline for one image. Returns a dict of DB columns to write.
     On failure returns status='error' with an error_class. A timeout, dropped connection or 5xx
-    gets one more try after TRANSIENT_WAIT_S. Raises OllamaDown if Ollama can't be reached."""
+    gets one more try after TRANSIENT_WAIT_S. Raises OllamaDown if Ollama can't be reached, and
+    GpuTurnLost if the GPU turn was lost or ran out."""
     try:
         if path.stat().st_size == 0:
             # Nothing to read, and nothing a retry could change: say so without loading the file.
@@ -1451,6 +1458,10 @@ def process_one(client, path: Path, fast: bool, parent_workflow: "str | None" = 
         except Exception as e:  # noqa: BLE001
             if is_connect_error(e):
                 raise OllamaDown(_exc_text(e)) from e
+            # A scheduled turn is no longer than CALL_TIMEOUT, so a timeout means the turn ran out:
+            # another app's model fills the GPU and this one is running on the CPU.
+            if gpu_queue.is_scheduler_error(e) or (gpu_queue.is_enabled() and is_timeout_error(e)):
+                raise GpuTurnLost(_exc_text(e)) from e
             if try_no == 1 and is_transient_model_error(e):
                 time.sleep(TRANSIENT_WAIT_S)
                 continue
@@ -1911,6 +1922,8 @@ def cmd_run(args):
         client = ollama.Client(timeout=CALL_TIMEOUT)
         done = 0
         left_pending = 0
+        lost_turns = lost_in_a_row = 0
+        gpu_taken = False
         t_start = time.time()
         try:
             with gpu_queue.Workflow("photo-ingest", priority="background", total=len(todo)) as wf:
@@ -1932,6 +1945,20 @@ def cmd_run(args):
                         left_pending = len(todo) - i + 1
                         wf.mark_failed()
                         break
+                    except GpuTurnLost as e:
+                        # Same for this photo. The next one may have better luck, but several in a
+                        # row mean the GPU is taken, and each can cost minutes.
+                        lost_turns += 1
+                        lost_in_a_row += 1
+                        wf.mark_failed()
+                        print(f"[{i}/{len(todo)}] {path.name:24s} -> LEFT PENDING, no GPU time: "
+                              f"{str(e)[:60]}  ({time.time() - t0:.1f}s)")
+                        if lost_in_a_row == MAX_LOST_TURNS:
+                            lost_turns += len(todo) - i
+                            gpu_taken = True
+                            break
+                        continue
+                    lost_in_a_row = 0
                     if was_ok and result["status"] != "ok":
                         # A stale re-run (or --force) must never replace a good result with an error:
                         # leave the old row untouched, attempts and prompt_version included, and move on.
@@ -1966,6 +1993,12 @@ def cmd_run(args):
         if left_pending:
             print(f"Ollama stopped answering; {left_pending} photos left pending", file=sys.stderr)
             sys.exit(EXIT_OLLAMA_DOWN)
+        if lost_turns:
+            print(f"The GPU was too busy; {lost_turns} photo(s) left for the next run", file=sys.stderr)
+            # Only a run that gave up is "try again later". After a stray lost turn the rest of the
+            # folder is done, and one photo that always runs out must not hold up every other folder.
+            if gpu_taken:
+                sys.exit(EXIT_OLLAMA_DOWN)
         print("\nNext: `photo_cull.py export --xmp` to write trial_out/report.csv + XMP sidecars.")
     finally:
         if pidfile:

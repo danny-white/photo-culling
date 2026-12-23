@@ -175,6 +175,12 @@ def _is_unavailable_error(err: Exception, gs_client) -> bool:
     ))
 
 
+def is_scheduler_error(err: BaseException) -> bool:
+    """True for an error about the GPU turn itself (not granted, lost, or the scheduler not
+    answering), as opposed to one from the work done during it."""
+    return is_enabled() and isinstance(err, _import_client_module().ClientError)
+
+
 @contextmanager
 def lease(
     app: str,
