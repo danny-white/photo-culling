@@ -79,6 +79,33 @@ class PanoRender(unittest.TestCase):
         np.testing.assert_allclose((bx - ax, by - ay), ([6], [2]), atol=.3)
         self.assertLess(np.abs(shifts.at(0, np.array([50.0]), np.array([350.0]))).max(), .1)
 
+    def followed(self, person, frames=4, step=180, size=1):
+        """A camera turning past a scene, step pixels per frame. person(i): where someone is in frame i."""
+        scene, out = texture(560, 800 + step * frames, 1), []
+        for i in range(frames):
+            image, at = scene[:, step * i:step * i + 800].copy(), person and person(i)
+            if at:
+                x, y = at
+                image[y:y + 160, x:x + 120] = texture(160, 120, 9)[:, :800 - x]
+            image = image.repeat(size, 0).repeat(size, 1)
+            out.append(((step * i * size, 0, (step * i + 800) * size, 560 * size), image, np.ones(image.shape, bool)))
+        return pr.followed(out)
+
+    def test_scenery_alone_has_nothing_that_was_followed(self):
+        self.assertEqual(self.followed(None), 0)
+
+    def test_someone_who_stays_put_in_the_scene_was_not_followed(self):
+        self.assertEqual(self.followed(lambda i: (600 - 180 * i, 200) if i < 4 else None), 0)
+
+    def test_someone_kept_in_view_was_followed(self):
+        self.assertGreater(self.followed(lambda i: (300, 200)), 10)
+        self.assertGreater(self.followed(lambda i: (300 + 40 * i, 200 - 6 * i)), 10)
+        self.assertGreater(self.followed(lambda i: (300, 200), frames=2), 5)
+
+    def test_followed_means_the_same_for_every_size_of_frame(self):
+        self.assertGreater(self.followed(lambda i: (300, 200), size=3), 10)
+        self.assertEqual(self.followed(None, size=3), 0)
+
     def test_a_contradicted_measurement_is_dropped(self):
         joins = np.array([[600, y, 0, 1, 2, 1, .5] for y in range(0, 400, 40)], float)
         joins[4, 4] = 30

@@ -6,8 +6,8 @@
   3. enblend picks the seams on the previews. What still doesn't meet along them is measured and
      taken out with small local shifts.
   4. Every full-size frame is resampled once and blended along those seams. Nothing is clipped.
-  5. Lossless 16-bit linear DNG (linear_dng). A panorama that doesn't line up is an error: its frames
-     are kept as they are.
+  5. Lossless 16-bit linear DNG (linear_dng). A panorama that doesn't line up, or whose frames follow
+     something that moves, is an error: its frames are kept as they are.
 
 Needs Hugin's command-line tools and enblend on PATH (Debian: hugin-tools, enblend). Set HUGIN_ENV
 to a shell file to source first, e.g. a user-local Hugin build's env.sh.
@@ -36,6 +36,8 @@ MAX_ROLL = 12       # degrees between the most and least rolled frame: 5 in real
 MIN_VIEW = 1.4      # a sweep shows at least this many frames' worth: bursts reach 1.33, real sweeps start at 1.46
 MAX_ERROR = 0.012   # median control-point error, as a fraction of the frame width
 MAX_MISMATCH = 0.12 # share of the seams along which two frames may show different things: 0.04 in real sweeps
+MAX_FOLLOWED = 1.5  # picture that went along with the camera, see pano_render.followed: 1.15 at most in real sweeps, 2.4
+                    # and up in every set that would have shown someone twice
 MAX_JOIN = 6        # median register error along the seams after local alignment, in output pixels
 TOOL_TIMEOUT = 1200
 ENCODE_WORKERS = 4
@@ -374,6 +376,10 @@ def _stitch(arw_paths: list[Path], out_dng: Path, work: Path, half_size: bool) -
     mismatch = pr.seam_mismatch(layers, owners)
     if mismatch > MAX_MISMATCH:
         raise RuntimeError(f"not one scene: the frames show different things along {mismatch:.0%} of the seams")
+    followed = pr.followed(layers)
+    if followed > MAX_FOLLOWED:
+        # It would often be in the panorama more than once, and the other moments would be lost.
+        raise RuntimeError("not a sweep: the camera followed something that moved")
     # Small local shifts take out what one global fit cannot: parallax and lens residue.
     shifts = pr.LocalShifts(pr.seam_errors(layers, pr.seam_points(owners, 1, 40), linear=False), reach=LOCAL_REACH)
     del layers
@@ -439,6 +445,7 @@ def _stitch(arw_paths: list[Path], out_dng: Path, work: Path, half_size: bool) -
             "render_s": round(seam_s + blend_s, 1), "total_s": round(time.perf_counter() - t0, 1),
             "lens_model": frames[0].lens.model, "scale": round(scale, 5),
             "recovered": [round(r, 5) for r in recovered], "mismatch": round(mismatch, 3),
+            "followed": round(followed, 2),
             "joins": joins, "joins_before": join_stats(shifts.joins, k), **align_info}
 
 

@@ -435,6 +435,75 @@ def seam_mismatch(frames, owners, step: int = 8, sigma: float = 7.5, contrast: f
     return bad / max(total, 1)
 
 
+def followed(frames, tile: int = 40, near: int = 8, contrast: float = 0.02, match: float = 0.6,
+             better: float = 0.3, drift: int = 4, reach: int = 45) -> float:
+    """How much of the picture the camera followed instead of sweeping past: 0 for scenery alone.
+
+    Someone kept in view while the camera turns stays put in the frame, so they look right where the
+    camera went and wrong where the scene is. A panorama would often show them more than once.
+    Counted are touching tiles that moved alike and keep their part of the frame from one pair of
+    frames to the next, as tiles per pair. frames: (box, green plane, valid) in the order taken."""
+    import cv2
+    # Every camera's frames are brought to about 1000 pixels across, the size the limits were set at.
+    s = max(1, round(math.sqrt(np.median([valid.sum() for _, _, valid in frames])) / 800))
+    small = []
+    for (x0, y0, _, _), image, valid in frames:
+        x, y = -(-x0 // s), -(-y0 // s)  # whole small pixels on one shared grid
+        image, valid = image[y * s - y0:, x * s - x0:], valid[y * s - y0:, x * s - x0:]
+        h, w = image.shape[0] // s, image.shape[1] // s
+        valid = valid[:h * s, :w * s].reshape(h, s, w, s).all((1, 3))
+        image = cv2.resize(image[:h * s, :w * s].astype(np.float32), (w, h), interpolation=cv2.INTER_AREA)
+        small.append((x, y, np.where(valid, image, 0), valid))
+
+    def find(patch, x, y, r, frame):
+        """The best match of a patch within r pixels of a place on the canvas: how good, and how far off."""
+        fx, fy, image, _ = frame
+        l, t = max(0, x - fx - r), max(0, y - fy - r)
+        area = image[t:max(0, y - fy + tile + r), l:max(0, x - fx + tile + r)]
+        if min(area.shape) < tile:
+            return 0.0, 0, 0
+        _, best, _, (mx, my) = cv2.minMaxLoc(cv2.matchTemplate(area, patch, cv2.TM_CCOEFF_NORMED))
+        return best, l + mx - (x - fx), t + my - (y - fy)
+
+    def travelled(one, two):
+        """{corner of a tile: how far it moved beyond the camera} for the tiles that went with the camera."""
+        (ax, ay, a, va), (bx, by, b, vb) = one, two
+        turn = round(bx - ax + (b.shape[1] - a.shape[1]) / 2), round(by - ay + (b.shape[0] - a.shape[0]) / 2)
+        far, out = int(max(12, .4 * math.hypot(*turn))), {}
+        for y in range(0, a.shape[0] - tile + 1, tile // 2):
+            for x in range(0, a.shape[1] - tile + 1, tile // 2):
+                i, j = y + ay - by, x + ax - bx
+                if min(i, j) < near or i + tile + near > b.shape[0] or j + tile + near > b.shape[1]:
+                    continue
+                patch = a[y:y + tile, x:x + tile]
+                if (not va[y:y + tile, x:x + tile].all() or not vb[i:i + tile, j:j + tile].all()
+                        or patch.std() < contrast):
+                    continue
+                moved, dx, dy = find(patch, x + ax + turn[0], y + ay + turn[1], far, two)
+                if moved > match and moved - find(patch, x + ax, y + ay, near, two)[0] > better:
+                    out[x, y] = dx, dy
+        return out
+
+    most, before, half = 0, [], tile // 2
+    for one, two in zip(small, small[1:]):
+        left, now = travelled(one, two), []
+        while left:
+            edge, group = [left.popitem()], []
+            while edge:
+                (x, y), (dx, dy) = edge.pop()
+                group.append((x, y, dx, dy))
+                for at in [(x + i, y + j) for i in (-half, 0, half) for j in (-half, 0, half)]:
+                    if at in left and max(abs(left[at][0] - dx), abs(left[at][1] - dy)) <= drift:
+                        edge.append((at, left.pop(at)))
+            x, y, dx, dy = np.mean(group, axis=0)
+            x, y = x - one[2].shape[1] / 2, y - one[2].shape[0] / 2
+            size = len(group) + max((n for n, u, v in before if math.hypot(x - u, y - v) <= reach), default=0)
+            now.append((size, x + dx, y + dy))
+            most = max(most, size)
+        before = now
+    return most / max(3, len(small) - 1)  # two frames alone can match by chance
+
+
 class LocalShifts:
     """Smooth per-frame corrections that bring neighbouring frames into register along their seams.
 
