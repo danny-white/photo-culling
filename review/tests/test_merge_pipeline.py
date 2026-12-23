@@ -83,6 +83,14 @@ class CandidateTests(unittest.TestCase):
                     self.assertEqual(result[0]["output_file"], f"DSC0010{count - 1}-Pano.dng")
         self.assertEqual(pipeline.eligible_merge_candidates(self.pano[:3], set()), [])
 
+    def test_a_sweep_shot_as_one_press_is_merged(self):
+        rows = [dict(self.pano[0], rowid=50 + i, filename=f"DSC0020{i}.ARW", path=str(self.folder / f"DSC0020{i}.ARW"),
+                     capture_ts=1000 + i, drive="continuous", seq=i + 1, phash=("0" if i % 2 else "f") * 16)
+                for i in range(6)]
+        found = pipeline.eligible_merge_candidates(rows, set(), lambda a, b: (0, 0.2, 0.2))
+        self.assertEqual([(c["kind"], len(c["source_paths"]), c["output_file"]) for c in found],
+                         [("pano", 6, "DSC00205-Pano.dng")])
+
     def test_lightroom_output_matches_any_source_stem(self):
         for rows, name in ((self.hdr, "DSC00000-HDR.dng"), (self.pano, "DSC00101-Pano.dng"),
                            (self.hdr, "dsc00001-hDr.TIF"), (self.pano, "DSC00102-Pano-2.DNG")):

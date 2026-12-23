@@ -303,6 +303,50 @@ class PressSweeps(unittest.TestCase):
         kinds_broken = [(s["kind"], len(s["frames"])) for s in stacks.build_stacks(rows, measure=broken)]
         self.assertEqual(kinds_broken, [("pano", 3), ("burst", 2), ("pano", 3)])
 
+    def burst(self, n, start=0.0, different=True, name="B"):
+        """One long press whose neighbours look like different pictures (or, as usual, don't)."""
+        looks = ("0" * 16, "f" * 16) if different else ("0" * 16, "0" * 15 + "1")
+        return [row(f"{name}{i:02d}.ARW", start + i * 0.5, drive="continuous", seq=i + 1, phash=looks[i % 2])
+                for i in range(n)]
+
+    def kinds(self, rows, steps):
+        """steps[i] is the step from rows[i] to rows[i + 1]."""
+        measure = self.measure_from({(a["filename"], b["filename"]): s for a, b, s in zip(rows, rows[1:], steps)})
+        return [(s["kind"], len(s["frames"])) for s in stacks.build_stacks(rows, measure=measure)]
+
+    def test_a_whole_burst_that_sweeps_is_a_pano(self):
+        left = (0.0, -0.2, 0.2)
+        self.assertEqual(self.kinds(self.burst(10), [left] * 9), [("pano", 10)])
+        self.assertEqual(self.kinds(self.burst(10), [(0.0, 0.0, 0.05)] + [left] * 8), [("single", 1), ("pano", 9)])
+
+    def test_a_burst_that_only_partly_slides_stays_a_burst(self):
+        left, still = (0.0, -0.2, 0.2), (0.0, -0.01, 0.3)
+        self.assertEqual(self.kinds(self.burst(10), [left] * 6 + [still] * 3), [("burst", 10)])   # following a runner
+        self.assertEqual(self.kinds(self.burst(3), [left] * 2), [("burst", 3)])                   # too few frames
+        self.assertEqual(self.kinds(self.burst(5), [(0.0, -0.09, 0.2)] * 4), [("burst", 5)])      # too little slide
+
+    def test_an_ordinary_burst_is_not_even_measured(self):
+        def measure(a, b):
+            self.fail("measured a burst of near-identical frames")
+        self.assertEqual([s["kind"] for s in stacks.build_stacks(self.burst(8, different=False), measure=measure)], ["burst"])
+
+    def test_a_frame_taken_twice_between_two_sweeps_leaves_them_one(self):
+        left, twice = (0.0, -0.2, 0.2), (0.01, -0.02, 0.36)
+        self.assertEqual(stacks.sweep_segments([left] * 3 + [twice] + [left] * 3), [(0, 7)])
+        self.assertEqual(stacks.sweep_segments([left] * 3 + [twice, twice] + [left] * 3), [(0, 3), (5, 8)])
+        self.assertEqual(stacks.sweep_segments([left] + [twice] + [left] * 3), [(2, 5)])          # one piece is no sweep
+        self.assertEqual(stacks.sweep_segments([left] * 3 + [(0.0, 0.0, 0.05)] + [left] * 3), [(0, 3), (4, 7)])
+        right = (0.0, 0.2, 0.2)
+        self.assertEqual(stacks.sweep_segments([left] * 3 + [twice] + [right] * 3), [(0, 3), (4, 7)])
+
+    def test_a_second_row_joins_but_a_second_try_does_not(self):
+        left, right = (0.0, -0.2, 0.2), (0.0, 0.2, 0.2)
+        row_down, same_row = (-0.17, -0.03, 0.07), (0.0, 0.03, 0.46)
+        self.assertEqual(self.kinds(self.burst(10), [right] * 4 + [row_down] + [left] * 4), [("pano", 10)])
+        self.assertEqual(self.kinds(self.burst(10), [right] * 4 + [same_row] + [left] * 4), [("pano", 5), ("pano", 5)])
+        self.assertEqual(self.kinds(self.burst(10), [right] * 4 + [(-0.17, 0.0, 0.02)] + [left] * 4),
+                         [("pano", 5), ("pano", 5)])                                             # no overlap at the turn
+
     def test_tight_overlap_step_with_strong_peak_stays_in_sweep(self):
         # 0.065 shift with strong peak (0.35) does not split the sweep
         steps = [(0, -0.15, 0.30), (0, -0.14, 0.30), (0, -0.065, 0.35), (0, -0.13, 0.30), (0, -0.12, 0.30)]

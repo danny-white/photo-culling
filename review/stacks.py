@@ -21,6 +21,7 @@ from __future__ import annotations
 import math
 import os
 import re
+from collections import Counter
 
 import numpy as np
 
@@ -52,6 +53,16 @@ PANO_TIGHT_PEAK = 0.15       # peak required to accept a tight overlap step (0.0
 PANO_PRESS_GAP_S = 3.0       # the presses of a hand-held sweep come at most this far apart
 PANO_STEP_MIN_PEAK = 0.035   # neighbours overlap: their phase-correlation peak reaches this (~0.02 unrelated)
 PANO_STEP_MAX_CV = 0.45      # and the camera turns about as far each time (spread of the steps over their mean)
+# A sweep inside one burst (one long press, or a camera without frame numbers shot about once a second).
+# A burst that follows a runner or a plane slides too, but only for part of the burst, so nearly the
+# whole burst has to sweep. Chosen on half the library's bursts and checked on the other half (Dec 2026).
+PANO_BURST_PHASH_BITS = 16   # its neighbours differ by this many phash bits (median); ordinary bursts by a few
+PANO_BURST_MIN_FRAMES = 4
+PANO_BURST_MIN_SLIDE = 0.4   # in all, of the frame: the stitcher refuses less than 1.4 frames' worth (pano_hugin.MIN_VIEW)
+PANO_BURST_MIN_SHARE = 0.8   # of the burst's frames belong to a sweep
+PANO_REPEAT_SHIFT = 0.03     # a frame taken twice mid-sweep: hardly any movement...
+PANO_REPEAT_PEAK = 0.15      # ...and a strong match
+PANO_ROW_SHIFT = 0.10        # the camera moves at least this far up or down before sweeping back for a second row
 
 
 def _stem(filename: str) -> str:
@@ -359,13 +370,18 @@ def _sweep_direction(step) -> tuple[str, bool, float] | None:
     return None
 
 
+def _is_repeat(step) -> bool:
+    """The same frame taken again: next to no movement and a strong match."""
+    return step is not None and max(abs(step[0]), abs(step[1])) <= PANO_REPEAT_SHIFT and step[2] >= PANO_REPEAT_PEAK
+
+
 def sweep_segments(steps: list) -> list[tuple[int, int]]:
     """Which frames of a run sweep, as (first, last) frame indices, inclusive. steps[i] is
     phase_step from frame i to frame i + 1, or None when it can't be measured. A sweep is at least
     PANO_MIN_FRAMES frames whose every step slides at least PANO_MIN_SHIFT of the frame along one
     axis, more than across it, the same way each time, with a peak of PANO_STEP_MIN_PEAK, and with
     steps of about the same size. A step that breaks the pattern ends one sweep and may start the
-    next."""
+    next, except that a frame taken twice between two sweeps the same way leaves them one sweep."""
     segs: list[tuple[int, int]] = []
     start, way, alongs = None, None, []
 
@@ -384,18 +400,63 @@ def sweep_segments(steps: list) -> list[tuple[int, int]]:
         close(i)
         start, way, alongs = (i, d[:2], [d[2]]) if d is not None else (None, None, [])
     close(len(steps))
-    return segs
+    joined: list[tuple[int, int]] = []
+    for first, last in segs:
+        if (joined and first == joined[-1][1] + 1 and _is_repeat(steps[first - 1])
+                and _sweep_direction(steps[first])[:2] == _sweep_direction(steps[first - 2])[:2]):
+            joined[-1] = (joined[-1][0], last)
+        else:
+            joined.append((first, last))
+    return joined
+
+
+def _changes_a_lot(group: list[dict]) -> bool:
+    dists = sorted(d for a, b in zip(group, group[1:]) if (d := phash_bits(a.get("phash"), b.get("phash"))) is not None)
+    return bool(dists) and dists[len(dists) // 2] >= PANO_BURST_PHASH_BITS
+
+
+def _whole_burst_sweeps(segs, flat, steps) -> list[tuple[int, int]]:
+    """Drop the segments that only carve a slice out of one burst. A segment across bursts stays; one
+    inside a burst needs enough frames and slide, and nearly all of that burst has to be sweeping."""
+    def slides(first, last):
+        return last - first + 1 >= PANO_BURST_MIN_FRAMES and any(
+            abs(sum(s[axis] for s in steps[first:last])) >= PANO_BURST_MIN_SLIDE for axis in (0, 1))
+
+    segs = [(a, b) for a, b in segs if flat[a][0] != flat[b][0] or slides(a, b)]
+    size = Counter(gi for gi, _ in flat)
+    swept = Counter(flat[k][0] for k in {k for a, b in segs for k in range(a, b + 1)})
+    return [(a, b) for a, b in segs if flat[a][0] != flat[b][0]
+            or swept[flat[a][0]] >= PANO_BURST_MIN_SHARE * size[flat[a][0]]]
+
+
+def _join_rows(segs, steps) -> list[tuple[int, int]]:
+    """A sweep, a move up or down, and a sweep back are two rows of one panorama. Sweeping back
+    without that move is a second try at the same row, and stays separate."""
+    out: list[tuple[int, int]] = []
+    for first, last in segs:
+        if out and first == out[-1][1] + 1:
+            turn, before, after = steps[first - 1], _sweep_direction(steps[first - 2]), _sweep_direction(steps[first])
+            if (turn is not None and before and after and before[0] == after[0] and before[1] != after[1]
+                    and turn[2] >= PANO_STEP_MIN_PEAK and abs(turn[0 if before[0] == "x" else 1]) >= PANO_ROW_SHIFT):
+                out[-1] = (out[-1][0], last)
+                continue
+        out.append((first, last))
+    return out
 
 
 def _sweep_runs(groups: list[list[dict]]) -> list[list[int]]:
     """Runs of consecutive non-bracket, non-derived groups from one camera, each taken within
     PANO_PRESS_GAP_S of the previous group's last frame, containing at least PANO_MIN_FRAMES
-    frames and at least two groups (so press-by-press sweeps and sweeps with brief multi-frame
-    shutter holds in continuous drive stay whole)."""
+    frames (so press-by-press sweeps and sweeps with brief multi-frame shutter holds in continuous
+    drive stay whole). A burst on its own is a run only when its neighbours look like different
+    pictures: ordinary bursts differ by a few bits, and measuring every one would be slow."""
+    def long_enough(run, frames):
+        return frames >= PANO_MIN_FRAMES and (len(run) >= 2 or _changes_a_lot(groups[run[0]]))
+
     runs, cur, cur_frames, prev = [], [], 0, None
     for i, group in enumerate(groups):
         if is_bracket(group) or any(is_derived(f["filename"]) for f in group):
-            if cur_frames >= PANO_MIN_FRAMES and len(cur) >= 2:
+            if cur and long_enough(cur, cur_frames):
                 runs.append(cur)
             cur, cur_frames, prev = [], 0, None
             continue
@@ -407,18 +468,19 @@ def _sweep_runs(groups: list[list[dict]]) -> list[list[int]]:
             cur.append(i)
             cur_frames += len(group)
         else:
-            if cur_frames >= PANO_MIN_FRAMES and len(cur) >= 2:
+            if cur and long_enough(cur, cur_frames):
                 runs.append(cur)
             cur, cur_frames = [i], len(group)
         prev = group[-1]
-    if cur_frames >= PANO_MIN_FRAMES and len(cur) >= 2:
+    if cur and long_enough(cur, cur_frames):
         runs.append(cur)
     return runs
 
 
 def merge_press_sweeps(groups: list[list[dict]], measure) -> tuple[list[list[dict]], set[int]]:
     """Join consecutive groups whose frames sweep steadily one way into one panorama group each.
-    Handles both press-by-press sweeps and sweeps interrupted by brief multi-frame bursts.
+    Handles press-by-press sweeps, sweeps interrupted by brief multi-frame bursts, and a whole burst
+    that is one sweep.
     measure(a, b) gives phase_step for two frames (or None when it can't). Returns the new groups
     and the indices (in the new list) of the joined ones, which are panoramas."""
     # Map group index -> list of replacement (frames, is_pano) entries for groups touched by a sweep
@@ -427,8 +489,7 @@ def merge_press_sweeps(groups: list[list[dict]], measure) -> tuple[list[list[dic
         flat = [(gi, f) for gi in run for f in groups[gi]]
         frames = [f for _, f in flat]
         steps = [measure(a, b) for a, b in zip(frames, frames[1:])]
-        # Only keep sweep segments that span at least 2 original groups (never carve a sub-slice out of one burst)
-        segs = [(first, last) for first, last in sweep_segments(steps) if flat[first][0] != flat[last][0]]
+        segs = _join_rows(_whole_burst_sweeps(sweep_segments(steps), flat, steps), steps)
         if not segs:
             continue
         # Only replace the span of groups actually involved in at least one sweep segment
