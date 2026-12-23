@@ -2,8 +2,8 @@
 
 Watches `/mnt/passport/Pictures/YYYY/YYYY-MM-DD` for new shoot folders (year-folders only —
 other top-level folders on the drive, like screenshot dumps or `$RECYCLE.BIN`, are deliberately
-out of scope), culls any that have gone quiet for 15+ minutes (avoids grabbing a still-copying
-import), and merges a plugin-data TSV for each into one accumulating `/mnt/Passport_AICullInbox/pending.tsv`
+out of scope), culls shoots once a finished import accounts for the new files or they have gone
+quiet for 15 minutes, and merges a plugin-data TSV for each into `/mnt/Passport_AICullInbox/pending.tsv`
 (so several shoots worth of syncing pile up into a single Lightroom sync instead of one file per
 shoot). Since the Mac
 already mounts that same path (as `/Volumes/Passport/AICullInbox`), no network push is needed;
@@ -17,7 +17,7 @@ This box mounts the passport share **twice**, deliberately narrow on both sides:
 
 | Mount | Path | Mode | Scope |
 |---|---|---|---|
-| `//mycloud/passport` | `/mnt/passport` | read-only (guest) | whole share, for scanning `Pictures/` only |
+| `//mycloud/passport` | `/mnt/passport` | read-only (guest) | whole share, for reading `Pictures/` and `ImportManifests/` |
 | `//mycloud/Passport/AICullInbox` | `/mnt/Passport_AICullInbox` | read-write | **only** this subfolder |
 
 The write mount targets the `AICullInbox` subpath directly (not the share root), so `Pictures/`
@@ -62,28 +62,38 @@ edit the one in `ops/`.
 |---|---|
 | `photo-review.service` | The review server: Culling Bay's web pages and API on port 8000, the desktop monitor. Starts at login, restarts on failure. `KillMode=process`, so a tagging run it started survives a restart. |
 | `photo-cull-ingest.service` | One poll of the ingest watcher (`watch_ingest.sh`). A oneshot with a 12-hour limit, so a run stuck on a stale NAS mount is stopped instead of blocking every later poll. |
-| `photo-cull-ingest.timer` | Starts the poll 5 minutes after boot, then every 15 minutes. |
+| `photo-cull-ingest.timer` | Starts the fallback poll 5 minutes after boot, then every 15 minutes. |
+| `photo-cull-import-signal.service` | Host watcher. Checks for finished imports about every 30 seconds and starts the ingest oneshot when their files are ready. |
 | `culling-bay-backup.service` | One run of `backup.sh`: the databases and small state to the NAS, then the code to GitHub (see "Backups"). Low CPU and disk priority, 1-hour limit. |
 | `culling-bay-backup.timer` | Runs it every night at 03:17. If the PC was off then, it runs once at the next boot. |
 
 ```bash
+mkdir -p ~/.config/systemd/user
 ln -sf ~/photo-culling/ops/photo-review.service ~/.config/systemd/user/
 ln -sf ~/photo-culling/ops/photo-cull-ingest.service ~/.config/systemd/user/
 ln -sf ~/photo-culling/ops/photo-cull-ingest.timer ~/.config/systemd/user/
+ln -sf ~/photo-culling/ops/photo-cull-import-signal.service ~/.config/systemd/user/
 ln -sf ~/photo-culling/ops/culling-bay-backup.service ~/.config/systemd/user/
 ln -sf ~/photo-culling/ops/culling-bay-backup.timer ~/.config/systemd/user/
 systemctl --user daemon-reload
 systemctl --user enable --now photo-cull-ingest.timer     # timers: enable --now
+systemctl --user enable --now photo-cull-import-signal.service
 systemctl --user enable --now culling-bay-backup.timer
 systemctl --user enable --now photo-review.service        # first install only
 ```
 
-After changing a unit in `ops/`, run `systemctl --user daemon-reload`. A changed `ExecStart`
-also needs `systemctl --user restart photo-review.service` (the server is down for a few seconds).
+After changing a unit in `ops/`, run `systemctl --user daemon-reload`. Restart the affected
+service to pick up a changed `ExecStart`.
+Before enabling the import signal, update the ingest container to an image with the matching
+`watch_ingest.sh` and `import_signal.py`. The host and container share `trial_out/`. The host
+reads `ImportManifests/` directly and the container only needs its existing `Pictures/` mount.
 
 ## Operating it
 
 - `journalctl --user -u photo-cull-ingest.service -f` — watch it fire.
+- `journalctl --user -u photo-cull-import-signal.service -f` shows when Passport becomes
+  unavailable or returns, and when the watcher cannot queue a start. The watcher backs off
+  during an outage. A missing or corrupt checkpoint starts a fresh baseline on the next readable poll.
 - `tail -f trial_out/ingest_watch.log` — the watcher's own log (what it culled/exported/skipped/
   aborted). It writes one `poll: <n> folders, <m> changed, <k> processed, <s>s` line at least
   once an hour, and on every poll that processed something, so a quiet log still shows it is
@@ -91,8 +101,9 @@ also needs `systemctl --user restart photo-review.service` (the server is down f
   has been written for over 2 hours.
 - **What an idle poll costs.** It reads each folder's own mtime (one `stat` for all of them) and
   compares it with the one in the folder's marker. Only folders that differ, folders with no
-  marker or an old-format one, and folders with failed photos to retry get the `find` that takes
-  the full signature. Once every 24 hours (`trial_out/ingest_markers/.last-full-scan`, delete it
+  marker or an old-format one, folders named by a finished import, and folders with failed photos
+  to retry get the `find` that takes the full signature. Once every 24 hours
+  (`trial_out/ingest_markers/.last-full-scan`, delete it
   to force one) every folder's signature is taken, which catches a photo rewritten in place
   without moving the folder's mtime. The hourly log line is stamped by `.last-heartbeat`.
 - `trial_out/ingest_markers/<shoot>.done` — one marker per finished shoot folder, holding its
@@ -108,7 +119,8 @@ also needs `systemctl --user restart photo-review.service` (the server is down f
   empty original, is caught by the size). If only the folder's own mtime moved, the marker is
   quietly rewritten and nothing is processed. A marker without the byte total (three numbers) is
   rewritten with it, without processing, when the newest photo and the count match. A folder is *busy*, and skipped for the
-  poll, while its own mtime or any file's mtime (photo or not) is under 15 minutes old.
+  poll, while its own mtime or any file's mtime (photo or not) is under 15 minutes old, unless a
+  finished import accounts for its new files.
   To force a re-cull + re-export of a folder, delete its marker. An overwrite that leaves the
   folder's own mtime alone is only found by the daily full pass (below).
   A folder with no photos in it is not processed; its marker just records its own mtime
@@ -146,6 +158,7 @@ also needs `systemctl --user restart photo-review.service` (the server is down f
   originals without changing them or re-running ingest.
 - **Trying it safely.** Every path is an environment variable with the live value as its default:
   `PROJ`, `DB`, `LIBRARY_ROOT`, `INBOX`, `INBOX_SOURCE`, `MARKERS`, `LOG`, `PY`, `STABLE_MINUTES`,
+  `INGEST_LOCK`, `INGEST_LOCK_WAIT`, `IMPORT_SIGNAL_REQUEST`, `IMPORT_SIGNAL_PY`,
   and `CHECK_MOUNT=0` (skips the two mount checks; tests only). `DRY_RUN=1` logs
   what it would do (to stdout and the log) and runs no step and writes no marker. Never run the
   script with the defaults to "see what happens": that is the live run. `review/tests/test_watch_ingest.py`
@@ -159,9 +172,42 @@ also needs `systemctl --user restart photo-review.service` (the server is down f
 
 ## Why polling instead of inotify
 
-Recursive `inotifywait` on a big passport-drive tree is expensive and fragile across mounts/
-unmounts. A 15-minute poll plus a 15-minute stability window is tolerant of the drive being
-unplugged between imports, and needs nothing running between polls.
+Recursive `inotifywait` on a large CIFS library is expensive and fragile across remounts. The
+host checks the small manifest directory about every 30 seconds and opens records only when their
+directory entries change. A new complete record can start ingest within about a minute. The
+15-minute poll and quiet window still cover T7 syncs, failed imports and missing records.
+
+### Finished import records and requests
+
+The SD importer on any machine writes `ImportManifests/<import_id>.json` on Passport by temp
+file and rename. Version 1 uses `version`, `import_id`, `state`, and `files`. The importer
+sets `state` to `complete` after publishing its files. A failed import writes `incomplete`
+under the same name and can replace it with `complete` after resuming. Each usable file entry
+has `state: "done"`, a `size` in bytes, and `outcome` of `copied`, `already_present`, or
+`renamed_conflict`. `dest_rel` is relative to `Pictures/`. The watcher ignores null paths and
+paths outside a matching `YYYY/YYYY-MM-DD*` shoot. Videos and sidecars with usable paths
+must also be the listed size. The first readable poll records existing names and revisions
+in `trial_out/import-signal-state.json` without starting ingest.
+
+`ops/import_signal.py` checks all usable paths against one listing per directory. It gives up
+after ten minutes if files do not verify. Once the ingest unit and the shared
+`trial_out/ingest.lock` are free, the host writes `trial_out/import-signal-request.json` by
+rename. The request contains `version: 1` and a `files` map from `dest_rel` to byte size. The
+host checkpoints the attempt before calling `systemctl --user start --no-block
+photo-cull-ingest.service`. If a start fails or the watcher is interrupted during dispatch,
+the next timer poll can claim the request. The host keeps a day of verified file lists so a
+later import into the same shoot can account for files from the previous one.
+
+`watch_ingest.sh` claims the request at scan time and uses it only to waive the quiet window.
+It checks listed sizes and defers to the quiet window for any unlisted recent file, rsync
+temporary file, or unlisted photo that differs from the DB's path, size or mtime. It checks
+again before tagging. The existing signatures and markers still decide whether any work is
+needed. The lock also covers manual runs of `watch_ingest.sh`. If a run fails after claiming
+the request, the next timer poll handles any work left over.
+
+For tests, `import_signal.py watch --help` lists path overrides, `--no-check-mount`, and the
+`--systemctl` override. Run the tests in `review/tests/test_import_signal.py` to exercise both
+watchers with temporary paths and a stub systemctl.
 
 ## Backups
 

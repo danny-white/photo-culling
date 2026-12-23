@@ -14,7 +14,7 @@
 # share root -- Pictures/ is structurally unreachable through it, so a bug here can't touch the
 # actual library. $LIBRARY_ROOT is a separate, read-only guest mount, used only for scanning.
 #
-# Run periodically by the `photo-cull-ingest.timer` systemd --user unit (see ops/README.md).
+# Run by the fallback timer or the host's import signal (see ops/README.md).
 # Safe to run concurrently with a manual `photo_cull.py run` -- both just resume the same DB.
 #
 # A folder is finished when its marker holds its current signature
@@ -61,6 +61,10 @@ SCORE_PY=${SCORE_PY:-/home/danny/danny-MS-7C37/photo-intelligence/.venv/bin/pyth
 CHECK_MOUNT=${CHECK_MOUNT:-1}                          # 0 skips both mount guards: for tests only
 STABLE_MINUTES=${STABLE_MINUTES:-15}                   # a folder must be quiet this long before we touch it
 DRY_RUN=${DRY_RUN:-0}                                  # 1: log what would happen, run nothing, write nothing
+INGEST_LOCK=${INGEST_LOCK:-$PROJ/trial_out/ingest.lock}
+INGEST_LOCK_WAIT=${INGEST_LOCK_WAIT:-10}
+IMPORT_SIGNAL_REQUEST=${IMPORT_SIGNAL_REQUEST:-$PROJ/trial_out/import-signal-request.json}
+IMPORT_SIGNAL_PY=${IMPORT_SIGNAL_PY:-python3}
 
 FULL_SCAN_EVERY=$((24 * 3600))   # seconds between passes that take every folder's signature
 HEARTBEAT_EVERY=3600             # seconds between "poll:" lines on a poll that processed nothing
@@ -68,8 +72,8 @@ SECONDS=0
 STEP_TOTAL=10                    # the steps a visit runs, for the status file; the pets step is the 11th when it runs
 
 STATUS_HELPER=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/ingest_status.py
+SIGNAL_HELPER=${STATUS_HELPER%/*}/import_signal.py
 STATUS=$(dirname -- "$DB")/ingest-status.json
-[ "$DRY_RUN" = 1 ] || mkdir -p "$MARKERS"
 cd "$PROJ" || exit 1
 if [ -x "$PETS_PY" ]; then STEP_TOTAL=$((STEP_TOTAL + 1)); fi
 if [ -x "$SCORE_PY" ] && [ -f "$PROJ/review/scores.py" ]; then STEP_TOTAL=$((STEP_TOTAL + 1)); fi
@@ -79,6 +83,22 @@ log() {
     echo "$line" >> "$LOG"
     if [ "$DRY_RUN" = 1 ]; then echo "$line"; fi
 }
+
+if [ "$DRY_RUN" != 1 ]; then
+    mkdir -p "$(dirname -- "$INGEST_LOCK")" || exit 1
+    exec 9>>"$INGEST_LOCK" || exit 1
+    # The host can hold this briefly while it queues a start. Keep it for the whole poll,
+    # including child steps, so a manual run cannot overlap the service.
+    flock -E 75 -w "$INGEST_LOCK_WAIT" 9 || {
+        rc=$?
+        if [ "$rc" = 75 ]; then
+            echo "another ingest is running; leaving this one out" >&2
+            exit 0
+        fi
+        exit "$rc"
+    }
+    mkdir -p "$MARKERS"
+fi
 
 write_resting_status() {
     local state=idle
@@ -149,6 +169,28 @@ shopt -s nullglob
 now=$(date +%s)
 window=$((STABLE_MINUTES * 60))
 
+# Claim the current batch once. A later request belongs to a later poll.
+declare -A signaled=() early_at_scan=()
+signal_scan="$IMPORT_SIGNAL_REQUEST"
+if [ "$DRY_RUN" != 1 ]; then
+    signal_scan="$IMPORT_SIGNAL_REQUEST.scan"
+    if [ -f "$signal_scan" ]; then rm -f -- "$signal_scan" || exit 1; fi
+    if [ -f "$IMPORT_SIGNAL_REQUEST" ]; then
+        mv -T -- "$IMPORT_SIGNAL_REQUEST" "$signal_scan" || exit 1
+        trap 'rm -f -- "$signal_scan"' EXIT
+    fi
+fi
+if [ -f "$signal_scan" ]; then
+    while IFS= read -r f; do
+        [ -z "$f" ] || signaled["$LIBRARY_ROOT/$f"]=1
+    done < <("$IMPORT_SIGNAL_PY" "$SIGNAL_HELPER" folders "$signal_scan" 2>>"$LOG")
+fi
+
+import_ready() {
+    [ -n "${signaled[$1]:-}" ] && "$IMPORT_SIGNAL_PY" "$SIGNAL_HELPER" check \
+        "$signal_scan" "$LIBRARY_ROOT" "${1#"$LIBRARY_ROOT"/}" "$DB" "$EXTS" "$window" 2>>"$LOG"
+}
+
 # Is it time for the daily pass that takes every folder's signature?
 full_scan=0
 if [ ! -e "$MARKERS/.last-full-scan" ] || [ $((now - $(stat -c %Y "$MARKERS/.last-full-scan"))) -ge "$FULL_SCAN_EVERY" ]; then
@@ -201,12 +243,12 @@ for folder in "${folders[@]}"; do
     [ -n "$d" ] || continue                                 # could not stat it
 
     # Unchanged since it was finished: same folder mtime as its v2 marker, nothing to retry. Skip
-    # it without a find or a Python call, except on the daily full pass.
+    # it without a find or a Python call, except on the daily full pass or after an import.
     flagged=1
     if [[ "$stored" =~ ^v2\ ([0-9]+)\  ]] && [ "${BASH_REMATCH[1]}" = "$d" ] && [ -z "${retryable[$folder]:-}" ]; then
         flagged=0
     fi
-    if [ "$flagged" = 0 ] && [ "$full_scan" = 0 ]; then
+    if [ "$flagged" = 0 ] && [ "$full_scan" = 0 ] && [ -z "${signaled[$folder]:-}" ]; then
         continue
     fi
     [ "$flagged" = 1 ] && n_changed=$((n_changed + 1))
@@ -214,10 +256,13 @@ for folder in "${folders[@]}"; do
     sig=$(folder_signature "$folder") || continue          # could not read it
     read -r dirm newest count anynewest bytes <<< "$sig"
     # Busy: copied into, or any file written, within the last STABLE_MINUTES (avoids culling a
-    # shoot mid-copy). Skipped this poll; the next one sees it again.
+    # shoot mid-copy). A finished import can waive this only if it accounts for the new files.
     if [ $((now - dirm)) -lt "$window" ] || [ $((now - anynewest)) -lt "$window" ]; then
-        waiting_folder=${waiting_folder:-${folder##*/}}
-        continue
+        if ! import_ready "$folder"; then
+            waiting_folder=${waiting_folder:-${folder##*/}}
+            continue
+        fi
+        early_at_scan["$folder"]=1
     fi
     cur="v2 $dirm $newest $count $bytes"
     if [ "$count" -eq 0 ]; then
@@ -230,7 +275,7 @@ for folder in "${folders[@]}"; do
         continue
     fi
     sig_at_scan["$folder"]="$cur"
-    # a change only the daily full pass could find (a photo rewritten without moving the folder's mtime)
+    # A photo can change without moving the folder's mtime, or within the same second.
     if [ "$flagged" = 0 ] && [ "$stored" != "$cur" ]; then n_changed=$((n_changed + 1)); fi
 
     # The signature the last visit handled, if it left the folder unfinished (see the header).
@@ -360,9 +405,11 @@ for folder in "${todo[@]}"; do
     now=$(date +%s)
     sig=$(folder_signature "$folder") || continue
     read -r dirm newest count anynewest bytes <<< "$sig"
-    if [ $((now - dirm)) -lt "$window" ] || [ $((now - anynewest)) -lt "$window" ]; then
-        waiting_folder=${waiting_folder:-$name}
-        continue
+    if [ -n "${early_at_scan[$folder]:-}" ] || [ $((now - dirm)) -lt "$window" ] || [ $((now - anynewest)) -lt "$window" ]; then
+        if ! import_ready "$folder"; then
+            waiting_folder=${waiting_folder:-$name}
+            continue
+        fi
     fi
     cur="v2 $dirm $newest $count $bytes"
 

@@ -1,0 +1,11 @@
+[Unit]
+Description=Watch for finished photo imports on Passport
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /home/danny/photo-culling/ops/import_signal.py watch
+Restart=on-failure
+RestartSec=30s
+
+[Install]
+WantedBy=default.target

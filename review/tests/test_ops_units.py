@@ -47,6 +47,15 @@ class OpsUnits(unittest.TestCase):
         self.assertEqual(t["OnUnitActiveSec"], "15min")
         self.assertNotIn("Persistent", t)
 
+    def test_import_signal_runs_on_the_host_and_restarts(self):
+        cp = unit("photo-cull-import-signal.service")
+        s = cp["Service"]
+        self.assertEqual(s["Type"], "simple")
+        self.assertEqual(s["ExecStart"].split(),
+                         ["/usr/bin/python3", "/home/danny/photo-culling/ops/import_signal.py", "watch"])
+        self.assertEqual(s["Restart"], "on-failure")
+        self.assertEqual(cp["Install"]["WantedBy"], "default.target")
+
     def test_backup_service_is_a_low_priority_oneshot_with_a_limit(self):
         s = unit("culling-bay-backup.service")["Service"]
         self.assertEqual(s["Type"], "oneshot")
