@@ -100,6 +100,7 @@ function Photo:getRawMetadata(k)
     if k == 'pickStatus' then return self.pickStatus end
     if k == 'rating' then return self.rating end
     if k == 'isVirtualCopy' then return self.virtual end
+    if k == 'smartPreviewInfo' then return self.smartPreview or {} end
     if k == 'captureTime' then return self.captureTime end
     -- copyName is a formatted key only; Lightroom answers 'Unknown key: "copyName"' for raw reads
     if k == 'keywords' then       -- an array of LrKeyword, only those on the photo itself
@@ -110,6 +111,12 @@ function Photo:getRawMetadata(k)
         return list
     end
     error('fake: unknown raw key ' .. k)
+end
+
+function Photo:buildSmartPreview()
+    if F.onSmartPreview then return F.onSmartPreview(self, inWrite) end
+    self.smartPreview = { smartPreviewPath = self.path .. '.smart-preview' }
+    return 'created'
 end
 function Photo:getFormattedMetadata(k)
     if k == 'caption' then return self.caption end
@@ -168,6 +175,7 @@ function catalog:getAllPhotos()
 end
 function catalog:addPhoto(path)
     needWrite('addPhoto')
+    if F.onAddPhoto then F.onAddPhoto(path) end
     assert(import('LrFileUtils').exists(path) == 'file', 'fake: file missing during import')
     for _, photo in ipairs(self.photos) do
         assert(photo.path ~= path, 'fake: duplicate import')
@@ -228,6 +236,7 @@ function catalog:withWriteAccessDo(name, fn, timeout)
     local ok, err = pcall(fn)
     inWrite = false
     if not ok then error(err, 0) end
+    return 'executed'
 end
 function catalog:createKeyword(name, syn, include, parent, returnExisting)
     needWrite('createKeyword')
@@ -319,6 +328,7 @@ end
 
 local modules = {
     LrApplication = { activeCatalog = function() return catalog end },
+    LrStringUtils = { lower = string.lower },
     LrDate = {
         currentTime = function() return F.now or 0 end,
         timeToUserFormat = function(t, fmt)
@@ -339,7 +349,10 @@ local modules = {
     LrTasks = {
         pcall = pcall,
         startAsyncTask = function(fn) F.asyncTasks[#F.asyncTasks + 1] = fn end,
-        yield = function() if inWrite then error('yield inside write access') end end,
+        yield = function()
+            assert(not inWrite, 'yield inside write access')
+            if F.onYield then F.onYield() end
+        end,
         execute = execute,
         sleep = function(seconds)
             assert(not inWrite, 'sleep inside write access')
@@ -365,9 +378,10 @@ local modules = {
         return log
     end,
     LrFunctionContext = { postAsyncTaskWithContext = function(_, fn) fn({}) end },
-    LrProgressScope = setmetatable({}, { __call = function()
+    LrProgressScope = setmetatable({}, { __call = function(_, opts)
         return { setCancelable = function() end, setCaption = function() end,
-                 setPortionComplete = function() end, isCanceled = function() return F.progressCanceled or false end,
+                 setPortionComplete = function() end,
+                 isCanceled = function() return F.progressCanceled == true or F.progressCanceled == opts.title end,
                  done = function() end }
     end }),
     LrFileUtils = {

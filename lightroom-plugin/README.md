@@ -46,16 +46,26 @@ read-write inbox mount. Culling Bay writes `cull-decisions.tsv` and `people.tsv`
   skipped files.
 - The question counts the waiting phone culls, photos with AI data, and photos with People
   changes. **Apply** syncs them together. **Not now** leaves the catalog and inbox files alone.
+- Since 2.7.1, a sent pick, reject or star rating can add an original in place from
+  `/Volumes/Passport/Pictures/<year>/<shoot>/<file>`. Lightroom adds picks first and matches
+  existing entries by shoot folder and filename, ignoring case across catalog locations.
+  The Apply dialog shows the number of originals to add and an estimate of 5.6 seconds per
+  photo. Flags, ratings, waiting AI metadata and People names apply in the same run.
 - After a complete sync, the plug-in writes the whole catalog's flags and ratings to
   `applied/<time>-catalog.tsv`. The receipt, when needed, records phone outcomes and any
   captions left as yours. When People keywords change, the receipt includes a People summary.
   Version 2.4.2 publishes both reports by renaming a completed temporary file and includes the
   send version in phone outcomes so Culling Bay can confirm the exact decision. After upgrading
   from an older plug-in, run another sync to confirm any versioned sends that are still queued.
-- The plug-in archives `pending.tsv` and `cull-decisions.tsv` under `applied/`. AI rows whose
-  photos are missing from Lightroom go into `pending-waiting.tsv`. The next check reads both
-  AI files, with `pending.tsv` taking precedence for duplicate rows. Unmatched phone culls
-  still appear as `missing` in the receipt.
+- The plug-in archives processed rows under `applied/`. A phone row whose original is absent
+  appears as `missing` in the receipt. Failed adds stay in `cull-decisions.tsv` with their send
+  versions so the next sync can retry them. If the NAS drops, catalog changes already made are
+  kept and inbox files can be retried when it returns. A newer Send during sync is preserved
+  by checking the inbox snapshot before replacing or removing it.
+- AI rows for photos still absent from Lightroom go into `pending-waiting.tsv`. The next check
+  reads both AI files, with `pending.tsv` taking precedence for duplicate rows. After recording
+  the culls, Lightroom builds Smart Previews for the added originals and reports preview
+  problems in the completion notes.
 - Files with the wrong header or malformed AI rows are skipped. Their names appear in the
   question or in the menu's status message.
 
@@ -136,6 +146,7 @@ Lightroom runs Lua 5.1, and so do the tests:
 lua5.1 lightroom-plugin/tests/test_cullcore.lua   # the rules
 lua5.1 lightroom-plugin/tests/test_sync.lua       # the manual menu sync and NAS/mount checks, on a fake SDK
 lua5.1 lightroom-plugin/tests/test_remote.lua     # the remote URL trigger, its events and JSON
+lua5.1 lightroom-plugin/tests/test_add_photos.lua # add-in-place, retries, approval and Smart Previews
 ```
 
 [`TESTING.md`](TESTING.md) has the 2.4 scratch-catalog checklist for Lightroom and Passport
@@ -152,13 +163,14 @@ lightroom://com.dannywhite.photocull.aicull/sync?job_id=<id>&token=<token>&port=
 ```
 
 It is an explicit user invocation, so the DAN-224 rules still hold: no startup hook, no polling,
-no automatic sync, no mounting of shares, and no direct catalog database writes. Only the action
-`sync` is accepted; anything else is logged and, if a token was sent, reported as `failed`.
+no automatic sync, no mounting of shares, and no direct catalog database writes. Supported
+actions are `sync` and `mirror`.
 
 - **No token:** the same flow as Library > Plug-in Extras > Sync with Culling Bay… (with dialogs).
-- **With a token:** the same `check` and `apply` code, so matching, CullCore rules, receipts, the
-  waiting file, `applied/` archiving and the catalog write-back are identical. The only differences:
-  no dialogs at all (the remote request is the confirmation), and events are POSTed as JSON to
+- **With a token:** the same matching, metadata rules, receipts, waiting file, archiving and
+  catalog write-back run without dialogs. For more than 40 NAS additions, the plug-in reports
+  the count and estimate before making changes. The dashboard reruns the sync with
+  `&approve=<count>`. If more originals now qualify, it asks again. Events are POSTed as JSON to
   `http://127.0.0.1:<port>/internal/plugin-event` (port 1024 to 65535, default 18793) with the headers
   `Content-Type: application/json` and `X-Plugin-Token: <token>`. The token is never logged. The
   Lightroom progress bar still shows.
@@ -171,9 +183,10 @@ Events, each with `job_id` and `event`, in order:
 | `failed` | `catalog` given and a different catalog is open (nothing is read); the inbox is unreachable; a Lua error; or Cancel in the progress bar | `error`, and `catalog_path`, or `processed` and `total` on cancel |
 | `accepted` | the busy and catalog checks passed | `catalog_path` |
 | `nothing` | nothing is waiting (terminal) | `catalog_path`, `message`, `missing_repairs`, `skipped_inbox_files` |
-| `ack` | where the menu flow would ask Apply? | `catalog_path`, `total`, `phone_culls`, `ai_photos`, `people_photos`, `caption_repairs`, `skipped_inbox_files` |
-| `progress` | after each write batch (and after the People read pass) | `processed`, `total`, `ai_applied`, `phone_applied`, `people_photos_changed` |
-| `completed` | instead of the final dialog | `catalog_path`, `total`, `processed`, `ai_rows`, `ai_applied`, `phone_rows`, `phone_applied`, `flags_set`, `flags_kept`, `stars_kept`, `captions_left`, `captions_repaired`, `captions_repair_left`, `people_rows`, `people_photos_changed`, `people_added`, `people_removed`, `unmatched_phone_rows`, `waiting_ai_rows`, `receipt`, `catalog_rows_sent`, `summary`, `notes` |
+| `approval_required` | NAS additions exceed the current limit (terminal) | `catalog_path`, `photos_to_add`, `estimated_seconds`, `summary` |
+| `ack` | where the menu flow would ask Apply? | `catalog_path`, `total`, `phone_culls`, `ai_photos`, `people_photos`, `caption_repairs`, `photos_to_add`, `skipped_inbox_files` |
+| `progress` | during NAS planning, registration, metadata writes and previews | NAS and preview phases send their own processed and total counts. Metadata progress sends `processed`, `total`, `ai_applied`, `phone_applied`, `people_photos_changed`. |
+| `completed` | instead of the final dialog | Includes `photos_added`, `phone_rows_for_retry`, `imported_merges`, the metadata counts, `unmatched_phone_rows`, `waiting_ai_rows`, `receipt`, `catalog_rows_sent`, `summary` and `notes`. |
 
 Install or update on the Mac: quit Lightroom (or use File > Plug-in Manager > Reload Plug-in),
 then copy `AICull.lrplugin` over `~/Pictures/Lightroom/plugins/AICull.lrplugin`. Lightroom

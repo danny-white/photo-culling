@@ -124,6 +124,18 @@ local function isLeaf(name)
         and not name:find('[/\\%c]')
 end
 
+function M.originalPath(library, folder, file)
+    if not isLeaf(folder) or not isLeaf(file) then return nil end
+    local year = folder:match('^(%d%d%d%d)')
+    if not year then return nil end
+    return library:gsub('/+$', '') .. '/' .. year .. '/' .. folder .. '/' .. file
+end
+
+function M.photoKey(path)
+    local folder, file = (path or ''):match('([^/\\]+)[/\\]([^/\\]+)$')
+    return folder and folder .. '/' .. file
+end
+
 function M.isMergedDng(file)
     if not isLeaf(file) then return false end
     local kind = file:lower():match('%-(%a+)%.dng$')

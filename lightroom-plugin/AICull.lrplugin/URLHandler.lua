@@ -3,6 +3,7 @@
   An explicit user invocation (the Photo Workflow dashboard button makes the Mac run `open <url>`);
   nothing here runs at startup, polls, or mounts anything. Only `sync` and `mirror` are allowed.
   mirror?..&approve=N runs Mirror Picked once; N approves taking out at most N held photos.
+  sync?..&approve=N approves adding at most N NAS originals in this run.
   Without a token it runs the same flow as the Library menu item; with one it runs the same
   check/apply with no dialogs and reports events over HTTP.
 ]]
@@ -75,7 +76,7 @@ local function handle(url)
         local catalog = params.catalog
         if catalog == '' then catalog = nil end
         Sync.checkAndOffer(context, { interactive = false, remote = {
-            job_id = ctx.job_id or '', token = token, port = ctx.port, catalog = catalog } })
+            job_id = ctx.job_id or '', token = token, port = ctx.port, catalog = catalog, approve = params.approve } })
     end)
 end
 

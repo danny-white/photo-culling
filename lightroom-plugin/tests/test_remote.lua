@@ -236,7 +236,7 @@ F.http.fail = false
 
 -- cancel in Lightroom's progress bar ---------------------------------------------------------
 inbox = fresh()
-F.progressCanceled = true
+F.progressCanceled = 'Syncing with Culling Bay'
 URL.URLHandler(remoteURL())
 F.progressCanceled = false
 ev = events()

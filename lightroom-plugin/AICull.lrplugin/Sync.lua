@@ -13,11 +13,13 @@ local LrDate            = import 'LrDate'
 local LrDialogs         = import 'LrDialogs'
 local LrTasks           = import 'LrTasks'
 local LrProgressScope   = import 'LrProgressScope'
+local LrStringUtils      = import 'LrStringUtils'
 local LrFileUtils       = import 'LrFileUtils'
 local LrPathUtils       = import 'LrPathUtils'
 local LrUUID            = import 'LrUUID'
 
 local Core = require 'CullCore'
+local AddPhotos = require 'AddPhotos'
 local RemoteReport = require 'RemoteReport'
 
 local M = {}
@@ -98,16 +100,40 @@ local function reachInbox()
 end
 
 -- Keep a batch if it changed while the offer was open or the sync was running.
-local function moveToApplied(input, stamp)
-    return LrTasks.pcall(function()
+local function moveToApplied(input, stamp, deferred)
+    local temp
+    local ok, err = LrTasks.pcall(function()
         local appliedDir = LrPathUtils.child(M.INBOX, 'applied')
         LrFileUtils.createDirectory(appliedDir)
         local dest = LrPathUtils.child(appliedDir, stamp .. '-' .. LrPathUtils.leafName(input.path))
         if readContents(input.path) ~= input.data then error('The inbox file changed during sync.') end
-        writeContents(dest, input.data)
+        local done = input.data
+        if deferred and next(deferred) then
+            local kept, finished = {}, {}
+            for line in input.data:gmatch('[^\n]*\n?') do
+                if line ~= '' then
+                    local row = line:gsub('\n$', '')
+                    local key = Core.parseDecisionVersion(row) or Core.parseDecisionLine(row)
+                    if not key or deferred[key] then kept[#kept + 1] = line end
+                    if not key or not deferred[key] then finished[#finished + 1] = line end
+                end
+            end
+            temp = input.path .. '.' .. LrUUID.generateUUID() .. '.tmp'
+            writeContents(temp, table.concat(kept))
+            done = table.concat(finished)
+        end
+        writeContents(dest, done)
         if readContents(input.path) ~= input.data then error('The inbox file changed during sync.') end
-        if not LrFileUtils.delete(input.path) then error('Could not remove the inbox file.') end
+        if temp then
+            if LrTasks.execute(shellCommand('/bin/mv', '-f', temp, input.path)) ~= 0 then
+                error('Could not keep the remaining decisions.')
+            end
+        elseif not LrFileUtils.delete(input.path) then
+            error('Could not remove the inbox file.')
+        end
     end)
+    if temp and not ok then LrFileUtils.delete(temp) end
+    return ok, err
 end
 
 local function writeWaiting(input, lines)
@@ -226,27 +252,22 @@ end
 
 -- Find phone cull shoots by walking Lightroom's folders, as at launch in 2.3.
 local function phonePhotos(catalog, rows)
-    local wanted, found, photos = {}, {}, {}
+    local wanted, photos = {}, {}
     for _, row in pairs(rows) do wanted[row.folder] = true end
-    if not next(wanted) then return photos, 0 end
+    if not next(wanted) then return photos end
 
     local function walk(folder)
         local name = folder:getName()
         if wanted[name] then
             for _, photo in ipairs(folder:getPhotos(false)) do
                 photos[photo] = true
-                found[name] = true
             end
         end
         for _, child in ipairs(folder:getChildren()) do walk(child) end
     end
     for _, top in ipairs(catalog:getFolders()) do walk(top) end
 
-    local count = 0
-    for _, row in pairs(rows) do
-        if found[row.folder] then count = count + 1 end
-    end
-    return photos, count
+    return photos
 end
 
 local function peopleWaiting(catalog, photos, namesByPhoto)
@@ -364,6 +385,29 @@ local function apply(context, work)
             photos[#photos + 1] = target.photo
         end
     end
+    local added = AddPhotos.register(catalog, work.additions, work.deferred, reachInbox, progress, work.emit)
+    for _, photo in ipairs(added) do work.photos[#work.photos + 1] = photo end
+    local inCatalog = {}
+    if #work.additions > 0 then
+        for _, photo in ipairs(work.photos) do inCatalog[photo] = true end
+    end
+    for _, entry in ipairs(work.additions) do
+        for _, target in ipairs(entry.targets) do
+            if target.photo then
+                local photo = target.photo
+                if not inCatalog[photo] then
+                    work.photos[#work.photos + 1] = photo
+                    inCatalog[photo] = true
+                end
+                ready[#ready + 1] = target
+                photos[#photos + 1] = photo
+                if target.ai then work.matchedAI[target.key] = true end
+            end
+        end
+    end
+    for key, row in pairs(work.aiByKey) do
+        if not work.matchedAI[key] then work.waitingLines[#work.waitingLines + 1] = row.line end
+    end
     targets = ready
     local total = #photos
     local fmt, props = {}, {}
@@ -380,13 +424,14 @@ local function apply(context, work)
     end
 
     local rejectKeywords, collectionNote = {}
-    if decRows > 0 then
-        catalog:withWriteAccessDo('AI Cull: reject keywords', function()
+    if decRows > 0 and total > 0 and not progress:isCanceled() then
+        local status = catalog:withWriteAccessDo('AI Cull: reject keywords', function()
             local parent = catalog:createKeyword('Cull', {}, false, nil, true)
             for _, name in ipairs({ 'Burst reject', 'Merged source' }) do
                 rejectKeywords[name] = catalog:createKeyword(name, {}, true, parent, true)
             end
         end, { timeout = 60 })
+        assert(status == 'executed', 'Catalog write access unavailable for cull keywords.')
         local ok, err = LrTasks.pcall(function()
             catalog:withWriteAccessDo('AI Cull: burst-rejects collection', function()
                 catalog:createSmartCollection(COLLECTION_NAME, {
@@ -401,7 +446,7 @@ local function apply(context, work)
 
     -- Read People keywords before writing. Yield between groups of reads.
     local peoplePlan = {}       -- photo index -> Core.peoplePlan(...), plus .objs: the keywords to remove
-    if peopleRows > 0 then
+    if peopleRows > 0 and not progress:isCanceled() then
         progress:setCaption('Reading People keywords…')
         local reads = 0
         for idx = 1, total do
@@ -478,7 +523,7 @@ local function apply(context, work)
         local fa, sa, flagNow, starsNow, note
         if dec then
             counts.dec = counts.dec + 1
-            seenDec[s.key] = true
+            seenDec[dec.folder .. '/' .. dec.fname] = true
             local mineFlag, mineStars
             try('read flag and rating', s.key, function()
                 flagNow = photo:getRawMetadata('pickStatus')
@@ -572,14 +617,14 @@ local function apply(context, work)
         if not dec then return wrote end
         if fa == 'kept' then
             counts.flagKept = counts.flagKept + 1
-            receipt[#receipt + 1] = Core.receiptLine(folder, fname, 'your_flag_kept',
+            receipt[#receipt + 1] = Core.receiptLine(dec.folder, dec.fname, 'your_flag_kept',
                 flagNow == 1 and 'you picked it' or 'you rejected it', dec.version)
         else
-            receipt[#receipt + 1] = Core.receiptLine(folder, fname, 'applied', dec.flag, dec.version)
+            receipt[#receipt + 1] = Core.receiptLine(dec.folder, dec.fname, 'applied', dec.flag, dec.version)
         end
         if sa == 'kept' then
             counts.starsKept = counts.starsKept + 1
-            receipt[#receipt + 1] = Core.receiptLine(folder, fname, 'your_stars_kept',
+            receipt[#receipt + 1] = Core.receiptLine(dec.folder, dec.fname, 'your_stars_kept',
                 tostring(starsNow) .. ' stars', dec.version)
         end
         return wrote
@@ -617,7 +662,7 @@ local function apply(context, work)
     while i <= total do
         if progress:isCanceled() then break end
         local batchEnd = math.min(i + BATCH_SIZE - 1, total)
-        catalog:withWriteAccessDo('Sync with Culling Bay', function()
+        local status = catalog:withWriteAccessDo('Sync with Culling Bay', function()
             for idx = i, batchEnd do
                 local s = targets[idx]
                 local wrote = false
@@ -626,6 +671,7 @@ local function apply(context, work)
                 if wrote then counts.changed = counts.changed + 1 end
             end
         end, { timeout = 60 })
+        assert(status == 'executed', 'Catalog write access unavailable while applying culls.')
         progress:setPortionComplete(batchEnd, total)
         progress:setCaption(string.format('%d / %d photos (%d AI, %d phone, %d people)',
             batchEnd, total, counts.ai, counts.dec, counts.peoplePhotos))
@@ -635,8 +681,6 @@ local function apply(context, work)
         LrTasks.yield()  -- only safe between batches, outside write access
         i = batchEnd + 1
     end
-    progress:done()
-
     local summary = string.format(
         '%d matching photo(s).\nAI data: %d row(s), applied to %d photo(s).\nPhone culls: %d row(s), '
             .. 'applied to %d photo(s); %d flag(s) set, %d of your flags kept, %d of your ratings kept.\n'
@@ -646,6 +690,7 @@ local function apply(context, work)
     if imported > 0 then
         summary = summary .. string.format('\nMerged DNGs imported: %d.', imported)
     end
+    summary = summary .. string.format('\nPhotos added from the NAS: %d.', #added)
     if work.repair.path or work.repairCount + work.missingRepairs > 0 then
         summary = summary .. string.format('\n29 Nov captions: %d repaired, %d left as yours, %d without an AI sentence.',
             counts.captionRepaired, counts.captionRepairLeft, work.missingRepairs)
@@ -657,12 +702,14 @@ local function apply(context, work)
     if collectionNote then summary = summary .. '\n\n' .. collectionNote end
 
     if progress:isCanceled() and work.remote then
+        progress:done()
         work.emit('failed', { error = string.format('Canceled in Lightroom after %d of %d photos. '
             .. 'Already-applied changes were kept; run it again to finish.', i - 1, total),
             processed = i - 1, total = total })
         return
     end
     if progress:isCanceled() then
+        progress:done()
         LrDialogs.message('AI Cull Sync canceled',
             summary .. '\n\nStopped after ' .. (i - 1) .. ' photo(s). Already-applied changes were '
                 .. 'kept; the input files stay in place, so re-run to finish.')
@@ -670,9 +717,14 @@ local function apply(context, work)
     end
 
     -- A complete run records unmatched phone rows and keeps unmatched AI rows for later.
-    local missing = 0
+    local missing, retryCount, retryExample = 0, 0, nil
     for key, dec in pairs(work.decisions.rows) do
-        if not seenDec[key] then
+        if seenDec[key] then
+            work.deferred[key] = nil
+        elseif work.deferred[key] then
+            retryCount = retryCount + 1
+            retryExample = retryExample or (key .. ': ' .. work.deferred[key])
+        else
             missing = missing + 1
             receipt[#receipt + 1] = Core.receiptLine(dec.folder, dec.fname, 'missing', 'not in the catalog', dec.version)
         end
@@ -681,61 +733,71 @@ local function apply(context, work)
         table.insert(receipt, 1, string.format('#people photos=%d added=%d removed=%d',
             counts.peoplePhotos, counts.peopleAdded, counts.peopleRemoved))
     end
-    local stamp = LrDate.timeToUserFormat(LrDate.currentTime(), '%Y%m%d-%H%M%S')
-    local appliedDir = LrPathUtils.child(M.INBOX, 'applied')
-    if LrFileUtils.exists(LrPathUtils.child(appliedDir, stamp .. '-receipt.tsv'))
-            or LrFileUtils.exists(LrPathUtils.child(appliedDir, stamp .. '-catalog.tsv')) then
-        stamp = stamp .. '-' .. LrUUID.generateUUID()
-    end
     local notes = {}
     if #importErrors > 0 then
         notes[#notes + 1] = string.format('%d merged photo(s) could not be imported and will be tried again. %s',
             #importErrors, importErrors[1])
     end
     if work.heldMerges > 0 then notes[#notes + 1] = heldText(work.heldMerges) end
-    local receiptOK = true
-    local receiptLeaf
-    if work.decisions.path or #receipt > 0 then
-        local ok, info = writeReceipt(M.INBOX, stamp, receipt)
-        receiptOK = ok
-        if ok then receiptLeaf = LrPathUtils.leafName(info) end
-        notes[#notes + 1] = ok and ('Receipt: applied/' .. LrPathUtils.leafName(info))
-            or ('Could not write the receipt: ' .. tostring(info))
+    if retryCount > 0 then
+        notes[#notes + 1] = string.format('%d phone row(s) kept for retry. %s', retryCount, retryExample)
     end
-
-    local waitingOK = true
-    if #work.waitingLines > 0 or work.waiting.path then
-        local err
-        if work.waiting.invalid then
-            waitingOK, err = false, 'The existing file was skipped.'
-        else
-            waitingOK, err = writeWaiting(work.waiting, work.waitingLines)
+    local receiptLeaf, cok, cinfo
+    if (#work.additions > 0 or retryCount > 0) and not AddPhotos.reachable(reachInbox) then
+        notes[#notes + 1] = 'The NAS is unavailable. Catalog changes were kept and inbox files will be retried.'
+    else
+        local stamp = LrDate.timeToUserFormat(LrDate.currentTime(), '%Y%m%d-%H%M%S')
+        local appliedDir = LrPathUtils.child(M.INBOX, 'applied')
+        if LrFileUtils.exists(LrPathUtils.child(appliedDir, stamp .. '-receipt.tsv'))
+                or LrFileUtils.exists(LrPathUtils.child(appliedDir, stamp .. '-catalog.tsv')) then
+            stamp = stamp .. '-' .. LrUUID.generateUUID()
         end
-        notes[#notes + 1] = waitingOK
-            and string.format('%d AI row(s) kept in %s.', #work.waitingLines, Core.WAITING_FILE)
-            or ('Could not update ' .. Core.WAITING_FILE .. ': ' .. tostring(err))
-    end
-
-    local function archive(input)
-        local ok, err = moveToApplied(input, stamp)
-        if not ok then
-            notes[#notes + 1] = 'Could not move ' .. LrPathUtils.leafName(input.path) .. ' to applied/: ' .. tostring(err)
+        local receiptOK = true
+        if (work.decisions.path and (retryCount == 0 or decRows > retryCount)) or #receipt > 0 then
+            local ok, info = writeReceipt(M.INBOX, stamp, receipt)
+            receiptOK = ok
+            if ok then receiptLeaf = LrPathUtils.leafName(info) end
+            notes[#notes + 1] = ok and ('Receipt: applied/' .. LrPathUtils.leafName(info))
+                or ('Could not write the receipt: ' .. tostring(info))
         end
+        local waitingOK = true
+        if #work.waitingLines > 0 or work.waiting.path then
+            local err
+            if work.waiting.invalid then
+                waitingOK, err = false, 'The existing file was skipped.'
+            else
+                waitingOK, err = writeWaiting(work.waiting, work.waitingLines)
+            end
+            notes[#notes + 1] = waitingOK
+                and string.format('%d AI row(s) kept in %s.', #work.waitingLines, Core.WAITING_FILE)
+                or ('Could not update ' .. Core.WAITING_FILE .. ': ' .. tostring(err))
+        end
+        local function archive(input, deferred)
+            local ok, err = moveToApplied(input, stamp, deferred)
+            if not ok then
+                notes[#notes + 1] = 'Could not move ' .. LrPathUtils.leafName(input.path) .. ' to applied/: ' .. tostring(err)
+            end
+        end
+        if work.pending.path and waitingOK then archive(work.pending) end
+        if work.decisions.path and receiptOK and (retryCount == 0 or decRows > retryCount) then
+            archive(work.decisions, work.deferred)
+        end
+        if work.repair.path and receiptOK then archive(work.repair) end
+        if missing > 0 then
+            notes[#notes + 1] = string.format('%d phone row(s) matched no catalog photo; the receipt lists them.', missing)
+        end
+        cok, cinfo = writeCatalog(catalog, work.photos, M.INBOX, stamp)
+        notes[#notes + 1] = cok and string.format('Flags and ratings of %d photo(s) sent back to Culling Bay.', cinfo)
+            or ('Could not write the catalog file for Culling Bay: ' .. tostring(cinfo))
     end
-    if work.pending.path and waitingOK then archive(work.pending) end
-    if work.decisions.path and receiptOK then archive(work.decisions) end
-    if work.repair.path and receiptOK then archive(work.repair) end
-    if missing > 0 then
-        notes[#notes + 1] = string.format('%d phone row(s) matched no catalog photo; the receipt lists them.', missing)
-    end
-    local cok, cinfo = writeCatalog(catalog, work.photos, M.INBOX, stamp)
-    notes[#notes + 1] = cok and string.format('Flags and ratings of %d photo(s) sent back to Culling Bay.', cinfo)
-        or ('Could not write the catalog file for Culling Bay: ' .. tostring(cinfo))
+    AddPhotos.previews(catalog, added, reachInbox, progress, work.emit, notes)
+    progress:done()
     if work.remote then
         work.emit('completed', {
             catalog_path = work.catalogPath, total = total, processed = i - 1, changed = counts.changed,
             ai_rows = work.aiRows, ai_applied = counts.ai,
             phone_rows = decRows, phone_applied = counts.dec, imported_merges = imported,
+            photos_added = #added, phone_rows_for_retry = retryCount,
             flags_set = counts.flags, flags_kept = counts.flagKept, stars_kept = counts.starsKept,
             captions_left = counts.captionLeft, captions_repaired = counts.captionRepaired,
             captions_repair_left = counts.captionRepairLeft,
@@ -813,7 +875,7 @@ local function check(context, opts)
             message = message .. string.format('\n\n%d caption(s) from the 29 Nov sync have no AI sentence.', missingRepairs)
         end
         emit('nothing', { catalog_path = catalogPath, message = message, missing_repairs = missingRepairs or 0,
-            skipped_inbox_files = skipped })
+            photos_added = 0, skipped_inbox_files = skipped })
         if interactive then
             LrDialogs.message('AI Cull Sync', warning and (message .. '\n\n' .. warning) or message)
         end
@@ -834,22 +896,34 @@ local function check(context, opts)
 
     local catalog = LrApplication.activeCatalog()
     local photos = catalog:getAllPhotos()
-    if #photos == 0 then
+    if #photos == 0 and decisions.count == 0 then
         nothingWaiting()
         return
     end
-    local raw = catalog:batchGetRawMetadata(photos, { 'path', 'isVirtualCopy' })
-    local captionProps = catalog:batchGetPropertyForPlugin(photos, _PLUGIN, { 'aiCaption' })
+    local raw, captionProps = {}, {}
+    if #photos > 0 then
+        raw = catalog:batchGetRawMetadata(photos, { 'path', 'isVirtualCopy' })
+        captionProps = catalog:batchGetPropertyForPlugin(photos, _PLUGIN, { 'aiCaption' })
+    end
     local shootPaths = {}
     for _, staged in pairs(missingMerges) do shootPaths[staged.folder] = {} end
-    local keysByPhoto, catalogKeys = {}, {}
+    local keysByPhoto, catalogKeys, registered = {}, {}, {}
+    local masterKeys, masterByFold = {}, {}
     for _, photo in ipairs(photos) do
-        local path = (raw[photo] or {}).path or ''
-        local folder, file = path:match('([^/\\]+)[/\\]([^/\\]+)$')
-        if folder then
-            local key = folder .. '/' .. file
+        local path = (raw[photo] or {}).path
+        local key = Core.photoKey(path)
+        if key then
+            local folder = key:match('^([^/]+)/')
             keysByPhoto[photo] = key
             catalogKeys[#catalogKeys + 1] = key
+            local folded = LrStringUtils.lower(key)
+            registered[folded] = true
+            if not raw[photo].isVirtualCopy then
+                masterKeys[key] = true
+                if not masterByFold[folded] then
+                    masterByFold[folded] = photo
+                end
+            end
             local paths = shootPaths[folder]
             if paths then
                 missingMerges[key] = nil
@@ -870,17 +944,49 @@ local function check(context, opts)
     for key, staged in pairs(missingMerges) do
         local dec = decisions.rows[key]
         local dir = mergeDirs[staged.folder]
-        if dir then
+        local folded = LrStringUtils.lower(key)
+        if dir and not registered[folded] then
             merges[#merges + 1] = { key = key, dec = dec, staged = staged.path,
                 dest = LrPathUtils.child(dir, staged.fname) }
             catalogKeys[#catalogKeys + 1] = key
+            registered[folded] = true
             if not dec then newMerges = newMerges + 1 end
-        elseif not dec then
+        elseif not dec and not registered[folded] then
             heldMerges = heldMerges + 1
         end
     end
     table.sort(merges, function(x, y) return x.key < y.key end)
-    local decPhotos, decCount = phonePhotos(catalog, decisions.rows)
+    local decPhotos = phonePhotos(catalog, decisions.rows)
+    local fallback = {}
+    for key, dec in pairs(decisions.rows) do
+        local master = masterByFold[LrStringUtils.lower(key)]
+        if master and not masterKeys[key] then
+            fallback[master] = fallback[master] or {}
+            fallback[master][#fallback[master] + 1] = { key = key, dec = dec }
+        end
+    end
+    local additions, deferred, canceled = AddPhotos.plan(
+        context, M.LIBRARY, decisions.rows, registered, reachInbox, emit)
+    if canceled then
+        local message = 'Canceled in Lightroom while checking NAS originals.'
+        emit('failed', { error = message })
+        if interactive then LrDialogs.message('AI Cull Sync canceled', message) end
+        return
+    end
+
+    local addCount = #additions
+    local limit = remote and tonumber(remote.approve)
+    if not limit or limit < 1 or limit ~= math.floor(limit) or limit == math.huge then
+        limit = AddPhotos.APPROVAL_THRESHOLD
+    end
+    if remote and addCount > limit then
+        emit('approval_required', { catalog_path = catalogPath, photos_to_add = addCount,
+            estimated_seconds = AddPhotos.estimate(addCount), summary = AddPhotos.offer(addCount) })
+        return
+    end
+    for _, entry in ipairs(additions) do
+        catalogKeys[#catalogKeys + 1] = entry.targets[1].key
+    end
     local twins = people.count > 0 and Core.peopleTwins(people.rows, catalogKeys) or {}
     local targets, peoplePhotos, namesByPhoto, matchedAI = {}, {}, {}, {}
     local aiCount, repairCount, missingRepairs = 0, 0, 0
@@ -914,6 +1020,20 @@ local function check(context, opts)
         if ai or dec or names or repairRow then
             targets[#targets + 1] = { photo = photo, key = key, ai = ai, dec = dec, names = names, repair = repairRow }
         end
+        for _, alias in ipairs(fallback[photo] or {}) do
+            alias.photo = photo
+            alias.ai = not ai and aiByKey[alias.key] or nil
+            if alias.ai then
+                matchedAI[alias.key] = true
+                aiCount = aiCount + 1
+            end
+            alias.names = not names and people.rows[alias.key] and people.rows[alias.key].names or nil
+            if alias.names then
+                peoplePhotos[#peoplePhotos + 1] = photo
+                namesByPhoto[photo] = alias.names
+            end
+            targets[#targets + 1] = alias
+        end
     end
 
     local peopleCount = peopleWaiting(catalog, peoplePhotos, namesByPhoto)
@@ -928,24 +1048,38 @@ local function check(context, opts)
         if target.names and #target.names > 0 then peopleCount = peopleCount + 1 end
         targets[#targets + 1] = target
     end
+    local addTargets = 0
+    for _, entry in ipairs(additions) do
+        for _, target in ipairs(entry.targets) do
+            local key = target.key
+            target.ai = aiByKey[key]
+            if target.ai then aiCount = aiCount + 1 end
+            target.names = people.rows[key] and people.rows[key].names or twins[key]
+            if target.names and #target.names > 0 then peopleCount = peopleCount + 1 end
+            addTargets = addTargets + 1
+        end
+    end
+    local decCount = decisions.count
     if decCount + aiCount + peopleCount + repairCount + newMerges == 0 then
         nothingWaiting(missingRepairs, heldMerges)
         return
     end
     if remote then
-        emit('ack', { catalog_path = catalogPath, total = #targets, phone_culls = decCount, ai_photos = aiCount,
+        emit('ack', { catalog_path = catalogPath, total = #targets + addTargets, phone_culls = decCount,
+            photos_to_add = addCount, ai_photos = aiCount,
             people_photos = peopleCount, caption_repairs = repairCount, new_merges = newMerges,
             skipped_inbox_files = skipped })
-    elseif LrDialogs.confirm(offerText(decCount, aiCount, peopleCount, repairCount, newMerges), warning or '', 'Apply', 'Not now') ~= 'ok' then
-        return
-    end
-
-    local waitingLines = {}
-    for key, row in pairs(aiByKey) do
-        if not matchedAI[key] then waitingLines[#waitingLines + 1] = row.line end
+    else
+        local details = warning or ''
+        if addCount > 0 then
+            details = AddPhotos.offer(addCount) .. (warning and '\n\n' .. warning or '')
+        end
+        if LrDialogs.confirm(offerText(decCount, aiCount, peopleCount, repairCount, newMerges),
+                details, 'Apply', 'Not now') ~= 'ok' then return end
     end
     apply(context, { catalog = catalog, photos = photos, heldMerges = heldMerges, targets = targets, aiRows = aiRows,
-        pending = pending, waiting = waiting, waitingLines = waitingLines, decisions = decisions, people = people,
+        pending = pending, waiting = waiting, waitingLines = {}, aiByKey = aiByKey, matchedAI = matchedAI,
+        decisions = decisions, people = people, additions = additions, deferred = deferred,
         repair = repair, repairCount = repairCount, missingRepairs = missingRepairs,
         remote = remote, emit = emit, catalogPath = catalogPath })
 end
