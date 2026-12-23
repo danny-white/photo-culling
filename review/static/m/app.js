@@ -191,9 +191,18 @@ async function sendQueued() {
     qChange(items => items.filter(x => x.id !== it.id &&
       !(err && it.kind === 'decide' && x.kind === 'undo' && x.body.action_id === it.body.action_id)));
     if (err) dropped(it, r.status, err);
-    else if (it.kind === 'undo' && S.days?.some(d => d.day === it.day && d.finished)) refreshDayList();
+    else if (it.kind === 'undo') undoSaved(it, await r.json().catch(() => null));
     showNet();
   }
+}
+// The PC's answer to an Undo says whether the day is still finished. It stays finished when every stack
+// still has a decision; otherwise it is reopened, and the toast and the days list say why. An older PC
+// sends no `finished`: the list is read again, as it always was.
+const needDecision = n => (typeof n === 'number' ? n + (n === 1 ? ' stack needs' : ' stacks need') + ' a decision' : 'some stacks may need a decision');
+function undoSaved(it, body) {
+  const reopened = !!(body && body.reopened);
+  if (reopened) toast('Day reopened: ' + needDecision(body.open_stacks));
+  if (reopened || (!(body && body.finished) && S.days?.some(d => d.day === it.day && d.finished))) refreshDayList();
 }
 function retryPaused() {
   qChange(items => items.map(it => paused(it) ? { ...it, refusal: { ...it.refusal, attempts: 0, retryAt: 0 } } : it));
@@ -652,6 +661,7 @@ function dayRow(d, hit) {   // hit: a search result for the day, {why, ids}
     : resting(d) ? '<span class="tag quiet" title="Shot in the last two days">Resting</span>' : '';
   const meta = [d.frames + ' frames', d.stacks + ' stacks'];
   if (d.lr_done && d.lr_done < d.stacks) meta.push(d.lr_done + ' done in Lightroom');
+  if (d.open_stacks > 0 && !d.finished) meta.push(needDecision(d.open_stacks));
   if (!d.date) meta.push(d.day);
   // a search hit shows its matching photos first, topped up from the day's own
   const thumbs = hit && hit.ids.length ? hit.ids.concat(d.thumbs.filter(id => !hit.ids.includes(id))).slice(0, 3) : d.thumbs;
@@ -821,7 +831,7 @@ function drawSendAll() {
   const n = all.filter(x => A.sel.has(x.d.day)).length, decisions = all.filter(x => A.sel.has(x.d.day)).reduce((t, x) => t + x.n, 0);
   const row = x => '<button class="sa-row" role="checkbox" aria-checked="' + A.sel.has(x.d.day) + '" data-act="sa-tick" data-day="' + esc(x.d.day) + '"' +
     (A.sending || A.sent ? ' disabled' : '') + '><i>' + IC.check + '</i><span><b>' + esc(dayTitle(x.d)) + '</b><small>' +
-    esc([x.d.place && town(x.d.place), x.n + ' decision' + (x.n === 1 ? '' : 's')].filter(Boolean).join(' · ')) + '</small></span></button>';
+    esc([x.d.place && town(x.d.place), x.n + ' decision' + (x.n === 1 ? '' : 's'), x.d.open_stacks > 0 && !x.d.finished && needDecision(x.d.open_stacks)].filter(Boolean).join(' · ')) + '</small></span></button>';
   const every = n === all.length;
   el.innerHTML = '<div class="sheet send-sheet" role="dialog" aria-modal="true" aria-label="Send to Lightroom">' +
     '<div class="sa-head"><p class="sh-q">Send to Lightroom</p>' + (all.length && !A.sent ? '<button class="link" data-act="sa-all"' + (A.sending ? ' disabled' : '') + '>' + (every ? 'None' : 'All') + '</button>' : '') + '</div>' +

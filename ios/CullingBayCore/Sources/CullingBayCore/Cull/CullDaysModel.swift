@@ -180,13 +180,17 @@ public final class CullDaysModel {
         await fetch()
     }
 
-    /// A newly committed Undo clears the server's completion marker. Update the local list
+    /// A newly committed Undo may clear the server's completion marker. Update the local list
     /// before any subsequent fetch, including when the phone goes offline right after Undo.
-    public func clearFinished(_ day: String) {
-        guard let i = days.firstIndex(where: { $0.day == day }), days[i].finished else { return }
+    /// `stillFinished` is the server's answer: true keeps the mark, false clears it, and nil (a
+    /// server that does not say) clears it, as every Undo once did. `openStacks` is the reason.
+    public func clearFinished(_ day: String, stillFinished: Bool? = nil, openStacks: Int? = nil) {
+        guard stillFinished != true, let i = days.firstIndex(where: { $0.day == day }),
+              days[i].finished else { return }
         generation += 1
         var updated = days
         updated[i].finished = false
+        updated[i].openStacks = openStacks
         apply(updated)
     }
 
@@ -421,6 +425,7 @@ public final class CullDaysModel {
         let tag = tag(day, percent: percent, onPhone: false)
         var meta = ["\(day.frames) frames", "\(day.stacks) stacks"]
         if day.lrDone > 0 && day.lrDone < day.stacks { meta.append("\(day.lrDone) done in Lightroom") }
+        if let open = day.openStacks, open > 0, !day.finished { meta.append(CullFormat.needDecision(open)) }
         if day.date?.isEmpty ?? true { meta.append(day.day) }
         // A search hit shows its matching photos first, topped up from the day's own.
         var thumbs = day.thumbs

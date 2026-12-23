@@ -611,7 +611,8 @@ class MobileApi(unittest.TestCase):
     DAY = {"day": str, "folder": str, "date": (str, None), "frames": int, "stacks": int, "thumbs": list,
            "last_ts": (int, float), "place": (str, None), "places": list, "gps_frames": int,
            "summary": (str, None), "decided": int, "sent": int, "landed": int, "conflicts": int,
-           "lr_done": int, "finished": bool, "sent_at": (str, None), "unsent": int}
+           "lr_done": int, "finished": bool, "sent_at": (str, None), "unsent": int,
+           "open_stacks": (int, None)}
     PHOTO = {"id": int, "day": str, "date": (str, None), "ts": ((int, float), None), "file": str,
              "bytes": (int, None), "camera": (str, None), "lens": (str, None), "caption": (str, None),
              "place": (str, None), "stars": int, "picked": bool, "rejected": bool, "raw": bool}
@@ -790,11 +791,12 @@ class MobileApi(unittest.TestCase):
         self.assertEqual(self.frames()[0]["DSC05061.ARW"]["decision"]["flag"], "pick")
 
         # undo puts the rows back as they were: no decision at all
-        self.assertEqual(post("/m/api/undo", {"action_id": act}).get_json(), {"ok": True})
+        self.assertEqual(post("/m/api/undo", {"action_id": act}).get_json(), {"ok": True, "finished": False, "reopened": False, "open_stacks": None})
         fr, _ = self.frames()
         self.assertIsNone(fr["DSC05061.ARW"]["decision"])
         self.assertIsNone(fr["DSC05036.ARW"]["decision"])
-        self.assertEqual(post("/m/api/undo", {"action_id": act}).get_json(), {"ok": True, "replay": True})
+        self.assertEqual(post("/m/api/undo", {"action_id": act}).get_json(),
+                         {"ok": True, "replay": True, "finished": False})
         self.assertEqual(post("/m/api/decide", body).get_json(), {"ok": True, "replay": True})   # still seen
         self.assertIsNone(self.frames()[0]["DSC05061.ARW"]["decision"])
         r = post("/m/api/undo", {"action_id": "never-made"})
@@ -972,10 +974,10 @@ class MobileApi(unittest.TestCase):
             self.assertEqual(inbox.read_text().splitlines()[1:], [other.rstrip("\n")])
             self.assertEqual(self.frames()[0][frame["file"]]["decision"]["state"], "draft")
             # Undoing the second decision restores the queued pick and both file rows.
-            self.assertEqual(post("/m/api/undo", {"action_id": second}).get_json(), {"ok": True})
+            self.assertEqual(post("/m/api/undo", {"action_id": second}).get_json(), {"ok": True, "finished": False, "reopened": False, "open_stacks": None})
             self.assertEqual(set(inbox.read_text().splitlines()), set(queued.decode().splitlines()))
             self.assertEqual(self.frames()[0][frame["file"]]["decision"]["state"], "queued")
-            self.assertEqual(post("/m/api/undo", {"action_id": action}).get_json(), {"ok": True})
+            self.assertEqual(post("/m/api/undo", {"action_id": action}).get_json(), {"ok": True, "finished": False, "reopened": False, "open_stacks": None})
             self.assertIsNone(self.frames()[0][frame["file"]]["decision"])
             self.assertEqual(inbox.read_text().splitlines()[1:], [other.rstrip("\n")])
 
@@ -983,7 +985,8 @@ class MobileApi(unittest.TestCase):
             post("/m/api/decide", dict(original, action_id=str(uuid.uuid4())))
             post(f"/m/api/day/{DAY}/send", {})
             queued = inbox.read_bytes()
-            self.assertEqual(post("/m/api/undo", {"action_id": action}).get_json(), {"ok": True, "replay": True})
+            self.assertEqual(post("/m/api/undo", {"action_id": action}).get_json(),
+                             {"ok": True, "replay": True, "finished": False})
             self.assertEqual(inbox.read_bytes(), queued)
 
     def sync_5061(self, outcome):

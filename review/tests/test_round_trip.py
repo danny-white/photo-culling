@@ -277,15 +277,17 @@ class ReceiptPolling(unittest.TestCase):
                               json={"pass": 2, "cursor": 0, "finished": True})
         self.assertEqual(response.status_code, 200)
 
-    def test_undo_reopens_a_finished_day_and_replay_preserves_a_later_finish(self):
+    def test_undo_that_leaves_a_stack_open_reopens_a_finished_day_and_replay_preserves_a_later_finish(self):
         self.post("decide", {"day": DAY, "action_id": "last-tap", "changes": [
             {"id": self.row, "flag": "pick", "via": "card"}]})
         self.finish()
         self.assertTrue(self.day_status()[DAY]["finished"])
-        self.assertEqual(self.post("undo", {"action_id": "last-tap"}), {"ok": True})
+        self.assertEqual(self.post("undo", {"action_id": "last-tap"}),
+                         {"ok": True, "finished": False, "reopened": True, "open_stacks": 2})
         self.assertFalse(self.day_status()[DAY]["finished"])
         self.finish()
-        self.assertEqual(self.post("undo", {"action_id": "last-tap"}), {"ok": True, "replay": True})
+        self.assertEqual(self.post("undo", {"action_id": "last-tap"}),
+                         {"ok": True, "replay": True, "finished": True})
         self.assertTrue(self.day_status()[DAY]["finished"])
 
     def test_receipt_during_undo_lock_wait_refuses_undo_and_preserves_finished(self):
@@ -394,7 +396,8 @@ class ReceiptPolling(unittest.TestCase):
                 self.assertTrue(entered.wait(2))
                 undoing = pool.submit(lambda: self.w.app.test_client().post(
                     "/m/api/undo", json={"action_id": "unrelated-draft"}, headers=H))
-                self.assertEqual(undoing.result(timeout=2).get_json(), {"ok": True})
+                self.assertEqual(undoing.result(timeout=2).get_json(),
+                                 {"ok": True, "finished": False, "reopened": True, "open_stacks": 1})
                 self.assertFalse(self.day_status()[DAY]["finished"])
             finally:
                 release.set()

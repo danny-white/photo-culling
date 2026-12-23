@@ -93,7 +93,7 @@ public final class CullWriteQueue {
     private var failedWrites: [CullFailedWrite]
     private var legacyFailure: CullSaveFailure?
 
-    @ObservationIgnored private let onSaved: @MainActor (CullWrite) -> Void
+    @ObservationIgnored private let onSaved: @MainActor (CullWrite, CullAck) -> Void
     @ObservationIgnored private var stopped = false
     @ObservationIgnored private var needsRestart = false
     @ObservationIgnored private var inFlight: CullWrite?
@@ -120,13 +120,21 @@ public final class CullWriteQueue {
         weak var owner: AnyObject?
         let onRetry: @MainActor ([CullWrite]) -> Void
         let handler: @MainActor (Drop) -> Void
+        let onReopen: @MainActor (Reopened) -> Void
+    }
+
+    /// An Undo that took the finished mark off a day, and why.
+    public struct Reopened: Sendable, Equatable {
+        public let day: String
+        /// Stacks with no decision; nil when the server could not count them.
+        public let openStacks: Int?
     }
 
     /// Takes what the store holds; `start()` sends it. `retryDelay` is the web app's 4 s.
     public init(
         client: CullingBayClient, store: any CullWriteStore, retryDelay: Duration = .seconds(4),
         sleep: @escaping CullSleep = CullClock.system,
-        onSaved: @escaping @MainActor (CullWrite) -> Void = { _ in }
+        onSaved: @escaping @MainActor (CullWrite, CullAck) -> Void = { _, _ in }
     ) {
         self.client = client
         self.store = store
@@ -254,10 +262,11 @@ public final class CullWriteQueue {
     public func observeDrops(
         _ owner: AnyObject,
         onRetry: @escaping @MainActor ([CullWrite]) -> Void = { _ in },
+        onReopen: @escaping @MainActor (Reopened) -> Void = { _ in },
         _ handler: @escaping @MainActor (Drop) -> Void
     ) {
         observers.removeAll { $0.owner == nil }
-        observers.append(DropObserver(owner: owner, onRetry: onRetry, handler: handler))
+        observers.append(DropObserver(owner: owner, onRetry: onRetry, handler: handler, onReopen: onReopen))
     }
 
     public func stopObservingDrops(_ owner: AnyObject) {
@@ -304,7 +313,12 @@ public final class CullWriteQueue {
                     // The server did not change the day. Any completion since that Undo stands.
                     break
                 default:
-                    onSaved(write)
+                    onSaved(write, ack)
+                    if case .undo(_, let context?) = write, ack.reopened {
+                        observers.removeAll { $0.owner == nil }
+                        let reopened = Reopened(day: context.day, openStacks: ack.openStacks)
+                        for observer in observers { observer.onReopen(reopened) }
+                    }
                 }
                 remove(write)
             case .drop(let error):

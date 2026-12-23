@@ -84,6 +84,42 @@ struct CullDaysModelTests {
         #expect(model.inProgress.first?.day.finished == false)
     }
 
+    @Test func anUndoThatLeavesEveryStackDecidedKeepsTheDayFinished() async {
+        let day = listDay("2026-10-09", decided: 4, finished: true)
+        let (model, _) = makeModel([day])
+        await model.load()
+        model.clearFinished(day.day, stillFinished: true)
+        #expect(model.inProgress.isEmpty)
+        #expect(model.years.first?.months.first?.rows.first?.tag?.text == "Done")
+    }
+
+    @Test func anUndoThatReopensTheDayLeavesTheReasonOnItsRow() async {
+        let day = listDay("2026-10-09", decided: 4, finished: true)
+        let (model, _) = makeModel([day])
+        await model.load()
+        model.clearFinished(day.day, stillFinished: false, openStacks: 2)
+        let row = model.inProgress.first
+        #expect(row?.day.finished == false)
+        #expect(row?.meta == "100 frames · 80 stacks · 2 stacks need a decision")
+        model.clearFinished(day.day, stillFinished: false, openStacks: 1)       // already open: nothing to do
+        #expect(model.inProgress.first?.meta.hasSuffix("2 stacks need a decision") == true)
+    }
+
+    @Test func aStartedDayShowsHowManyStacksStillNeedADecision() async {
+        let open = Day(
+            day: "2026/2026-10-12", folder: "2026-10-12", date: "2026-10-12", frames: 100, stacks: 80, thumbs: [],
+            lastTs: 1_700_000_000, places: [], gpsFrames: 0, decided: 10, sent: 0, landed: 0, conflicts: 0,
+            lrDone: 0, finished: false, openStacks: 1)
+        let done = Day(
+            day: "2026/2026-10-11", folder: "2026-10-11", date: "2026-10-11", frames: 100, stacks: 80, thumbs: [],
+            lastTs: 1_700_000_000, places: [], gpsFrames: 0, decided: 10, sent: 0, landed: 0, conflicts: 0,
+            lrDone: 0, finished: true, openStacks: 5)
+        let (model, _) = makeModel([open, done])
+        await model.load()
+        #expect(model.inProgress.first?.meta == "100 frames · 80 stacks · 1 stack needs a decision")
+        #expect(model.years.first?.months.first?.rows.first?.meta == "100 frames · 80 stacks")   // finished: no reason
+    }
+
     @Test func theNewestYearStartsOpenAndTheRestAreToggled() async {
         let (model, _) = makeModel([listDay("2026-10-10"), listDay("2025-10-10")])
         await model.load()

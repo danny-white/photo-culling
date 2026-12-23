@@ -623,20 +623,37 @@ public struct CullAck: Codable, Sendable, Hashable {
     public let ok: Bool
     /// The server had already seen this action id and did nothing.
     public let replay: Bool
+    /// An Undo's answer: whether the day is still marked finished afterwards. Nil from a server
+    /// older than that, which clears the mark on every Undo.
+    public let finished: Bool?
+    /// An Undo's answer: this Undo took the finished mark off the day.
+    public let reopened: Bool
+    /// An Undo's answer when it reopened the day: the stacks with no decision, nil if unknown.
+    public let openStacks: Int?
 
-    public init(ok: Bool = true, replay: Bool = false) {
+    public init(
+        ok: Bool = true, replay: Bool = false, finished: Bool? = nil, reopened: Bool = false,
+        openStacks: Int? = nil
+    ) {
         self.ok = ok
         self.replay = replay
+        self.finished = finished
+        self.reopened = reopened
+        self.openStacks = openStacks
     }
 
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         ok = try container.decode(Bool.self, forKey: .ok)
         replay = try container.decodeIfPresent(Bool.self, forKey: .replay) ?? false
+        finished = try container.decodeIfPresent(Bool.self, forKey: .finished)
+        reopened = try container.decodeIfPresent(Bool.self, forKey: .reopened) ?? false
+        openStacks = try container.decodeIfPresent(Int.self, forKey: .openStacks)
     }
 
     enum CodingKeys: String, CodingKey {
-        case ok, replay
+        case ok, replay, finished, reopened
+        case openStacks = "open_stacks"
     }
 }
 

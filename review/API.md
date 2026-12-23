@@ -44,6 +44,7 @@ its reports are logged as `device: "iphone"`, `app: "ios"`.
 | `summary` | string? | One-line summary of the day |
 | `decided`, `sent`, `landed`, `conflicts`, `lr_done` | int | Cull progress (Cull tab) |
 | `finished` | bool | Day finished in the cull |
+| `open_stacks` | int? | For a day with decisions that is not finished: its stacks that still have no decision (the rule the apps use for a finished day, counted over the days list's stacks); else null. Older servers omit it. |
 | `unsent` | int | Decisions available to send to Lightroom: drafts, photos missing from the last sync, and deliveries with no receipt after three hours. |
 | `sent_at` | string? | When the day was last sent to Lightroom |
 
@@ -435,8 +436,13 @@ body still gets 400. To decide again after an undo, use a new `action_id`.
 
 `400` for missing or invalid fields above; an unknown frame id, or one from another day.
 
-**`POST /m/api/undo`**: `{action_id}` → `{ok: true}`. Restores the decisions from before the action
-and clears the day's finished flag. `{ok: true, replay: true}` if already undone. `404` for an
+**`POST /m/api/undo`**: `{action_id}` → `{ok, finished, reopened, open_stacks}`. Restores the decisions from
+before the action. A finished day stays finished when every stack of the day (as `GET /m/api/day/<day>` returns
+them) still has a decision, on the phone or by hand in Lightroom; otherwise the flag is cleared. An undo never marks
+a day finished. `finished` is the day's state afterwards, `reopened` is true when this undo cleared the flag, and
+`open_stacks` is the number of stacks without a decision (null when the day was not finished, or when its stacks
+could not be worked out, which also clears the flag). Older servers send only `{ok: true}`: clients treat that as
+cleared. `{ok: true, replay: true, finished}` if already undone, with `finished` as it is now and nothing changed. `404` for an
 unknown `action_id`. `400` if `action_id` is not a non-empty string. Applied decisions are recognized
 when the background Lightroom report scan processes the receipt.
 Current `queued` rows and their partners
@@ -452,7 +458,7 @@ The server stores that photo's library path. On the next day read, `progress.cur
 of the stack containing that photo, including as a pair partner. If the path is absent, it falls back to the
 saved integer cursor. Omitting `lead` (or sending null) clears the path and saves only the integer cursor, as older clients do.
 `finished`, if present, must be a bool (`400` otherwise). `finished: true` marks the day
-finished (the `finished` field in Days). A successful undo or reset clears the flag. Sending `finished: false`
+finished (the `finished` field in Days). A reset clears the flag; an undo clears it only if a stack is left without a decision. Sending `finished: false`
 leaves it as it was. The web app saves 600 ms after the last move, and at once with `finished: true` when the last
 open stack is decided. On opening a day it jumps to the stack whose `id` is `progress.cursor`.
 

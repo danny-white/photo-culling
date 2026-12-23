@@ -119,7 +119,8 @@ class SendAndStartOver(BrowserCase):
         self.assertNotIn("receipt overdue", self.text(".scroll"))
         self.assertIn(f"{total} waiting for the next Sync AI Cull Data", self.text(".scroll"))
 
-    def test_undo_reopens_a_finished_day_in_the_desktop_list(self):
+    def finished_day(self):
+        """Fifteen stacks rejected through the API, the last one on the page: the day is finished."""
         total = frame_count(self.server.reject_all(DAY, stacks=15, finish=False))
         self.open_day()
         self.key("x")
@@ -129,15 +130,44 @@ class SendAndStartOver(BrowserCase):
         self.page.click('.foot [data-act="days"]')
         day = self.page.locator(f'.day[data-day="{DAY}"]')
         day.get_by_text("Finished, not sent").wait_for()
+        return total, day
+
+    def test_undo_that_leaves_a_stack_open_reopens_a_finished_day_in_the_desktop_list(self):
+        total, day = self.finished_day()
         day.click()
         self.wait_screen("summary")
         self.key("Control+z")
         self.wait_toast("Undone:")
         self.drain()
+        self.wait_toast("Day reopened: 1 stack needs a decision")      # the PC's answer, with the reason
         self.page.click('.top [data-act="days"]')
         day.get_by_text(f"{total - 1} unsent").wait_for()
         day.get_by_text("Finished, not sent").wait_for(state="hidden")
+        day.get_by_text("1 stack needs a decision").wait_for()           # and the list says it too
         self.assertEqual(self.server.sql("SELECT finished_at FROM cull_days WHERE day=?", DAY), [(None,)])
+        self.page.click("[data-act=send-all]")
+        self.assertIn("1 stack needs a decision", self.text(f'.sa-row[data-day="{DAY}"]'))
+        self.assertIn("Not finished yet", self.text("#sheet"))
+
+    def test_undo_that_leaves_every_stack_decided_keeps_a_finished_day_finished(self):
+        total, day = self.finished_day()
+        day.click()
+        self.wait_screen("summary")
+        self.key("g")                                   # decide the first stack again, then take that back
+        self.wait_screen("grid")
+        self.page.click('.gv-t[data-stack="0"]')
+        self.wait_screen("cull")
+        self.key("p")
+        self.wait_toast("Kept")
+        self.key("Control+z")
+        self.wait_toast("Undone:")
+        self.drain()
+        self.page.wait_for_timeout(300)
+        self.assertNotIn("Day reopened", self.toast())
+        self.page.click('.top [data-act="days"]')
+        day.get_by_text("Finished, not sent").wait_for()
+        self.assertIsNotNone(self.server.sql("SELECT finished_at FROM cull_days WHERE day=?", DAY)[0][0])
+        self.assertNotIn("need a decision", day.inner_text())
 
     def test_start_over_is_refused_once_a_decision_is_in_lightroom(self):
         self.server.reject_all(DAY, stacks=1, finish=False)

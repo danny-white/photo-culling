@@ -139,9 +139,10 @@ public final class CullSessionModel {
         self.workingOffline = workingOffline
         self.warmer = warmer
         self.newActionID = newActionID
-        queue.observeDrops(self, onRetry: { [weak self] writes in self?.queueRetried(writes) }) {
-            [weak self] drop in self?.queueDropped(drop)
-        }
+        queue.observeDrops(
+            self, onRetry: { [weak self] writes in self?.queueRetried(writes) },
+            onReopen: { [weak self] reopened in self?.dayReopened(reopened) }
+        ) { [weak self] drop in self?.queueDropped(drop) }
     }
 
     /// Call when the day's screen goes away. A position save still waiting goes out anyway.
@@ -900,6 +901,12 @@ public final class CullSessionModel {
         screen = .cards
         saveProgress()
         warmCards()
+    }
+
+    /// The server took the finished mark off this day after an Undo: say why, as the web app does.
+    private func dayReopened(_ reopened: CullWriteQueue.Reopened) {
+        guard reopened.day == day?.day || reopened.day == dayID else { return }
+        showToast(CullFormat.dayReopened(openStacks: reopened.openStacks))
     }
 
     private func queueRetried(_ writes: [CullWrite]) {

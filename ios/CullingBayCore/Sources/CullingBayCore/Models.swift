@@ -29,6 +29,9 @@ public struct Day: Codable, Sendable, Hashable, Identifiable {
     /// Decisions ready to send to Lightroom (draft, missing, or overdue); nil from a
     /// server older than the Send all sheet.
     public let unsent: Int?
+    /// For a started day that is not finished: its stacks that still have no decision. Nil
+    /// otherwise, and from a server older than that.
+    public internal(set) var openStacks: Int?
 
     public var id: String { day }
 
@@ -39,7 +42,8 @@ public struct Day: Codable, Sendable, Hashable, Identifiable {
         day: String, folder: String, date: String? = nil, frames: Int, stacks: Int,
         thumbs: [Int], lastTs: Double, place: String? = nil, places: [String],
         gpsFrames: Int, summary: String? = nil, decided: Int, sent: Int, landed: Int,
-        conflicts: Int, lrDone: Int, finished: Bool, sentAt: String? = nil, unsent: Int? = nil
+        conflicts: Int, lrDone: Int, finished: Bool, sentAt: String? = nil, unsent: Int? = nil,
+        openStacks: Int? = nil
     ) {
         self.day = day
         self.folder = folder
@@ -60,6 +64,7 @@ public struct Day: Codable, Sendable, Hashable, Identifiable {
         self.finished = finished
         self.sentAt = sentAt
         self.unsent = unsent
+        self.openStacks = openStacks
     }
 
     enum CodingKeys: String, CodingKey {
@@ -72,6 +77,7 @@ public struct Day: Codable, Sendable, Hashable, Identifiable {
         case finished
         case sentAt = "sent_at"
         case unsent
+        case openStacks = "open_stacks"
     }
 }
 

@@ -348,7 +348,7 @@ struct CullWriteQueueTests {
                 : Reply(body: #"{"ok":true,"replay":true}"#)
         }
         var saved: [CullWrite] = []
-        let queue = CullWriteQueue(client: rig.client, store: rig.store, onSaved: { saved.append($0) })
+        let queue = CullWriteQueue(client: rig.client, store: rig.store, onSaved: { write, _ in saved.append(write) })
         let undo = CullWrite.undo(actionID: "saved", context: UndoContext(
             day: day, before: [.init(id: 1, decision: nil)], changes: [CullChange(id: 1, flag: .pick, via: .card)]))
         queue.enqueue(undo)
@@ -358,6 +358,33 @@ struct CullWriteQueueTests {
         #expect(rig.server.calls("/m/api/undo").count == 2)
         #expect(queue.failure == nil)
         #expect(saved.isEmpty)
+    }
+
+    @Test func aSavedUndoPassesTheServersAnswerOnAndTellsObserversWhenItReopenedTheDay() async {
+        let rig = rig()
+        rig.server.on("POST /m/api/undo") { count in
+            switch count {
+            case 0: Reply(body: #"{"ok":true,"finished":false,"reopened":true,"open_stacks":3}"#)
+            case 1: Reply(body: #"{"ok":true,"finished":true,"reopened":false,"open_stacks":0}"#)
+            default: Reply(body: #"{"ok":true,"replay":true,"finished":false}"#)
+            }
+        }
+        var answers: [CullAck] = []
+        let queue = CullWriteQueue(client: rig.client, store: rig.store, onSaved: { _, ack in answers.append(ack) })
+        var reopened: [CullWriteQueue.Reopened] = []
+        let owner = NSObject()
+        queue.observeDrops(owner, onReopen: { reopened.append($0) }) { _ in }
+        func undo(_ id: String) -> CullWrite {
+            .undo(actionID: id, context: UndoContext(
+                day: day, before: [.init(id: 1, decision: nil)], changes: [CullChange(id: 1, flag: .pick, via: .card)]))
+        }
+        for id in ["a", "b", "c"] {
+            queue.enqueue(undo(id))
+            #expect(await eventually { await queue.pending == 0 })
+        }
+        #expect(answers.map(\.finished) == [false, true])                          // the replay is not a save
+        #expect(reopened == [.init(day: day, openStacks: 3)])
+        queue.stopObservingDrops(owner)
     }
 
     @Test func anAnswerThatCannotBeReadDoesNotCountAsSaved() async {

@@ -71,7 +71,7 @@ struct CullSendAllView: View {
                         .foregroundStyle(model.isSelected(item.id) ? Color.accentColor : Color.secondary)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(item.title).font(.body.weight(.semibold))
-                        Text([item.place, item.countText].compactMap { $0 }.joined(separator: " · "))
+                        Text([item.place, item.countText, item.openText].compactMap { $0 }.joined(separator: " · "))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }

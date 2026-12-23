@@ -152,13 +152,15 @@ public final class OfflineStore: Sendable {
         }
     }
 
-    public func recordSavedWrite(_ write: CullWrite) throws {
+    /// `ack` is the server's answer: an Undo that says the day is still finished leaves the mark in
+    /// the saved days list; any other answer (or none, from an older server) clears it.
+    public func recordSavedWrite(_ write: CullWrite, ack: CullAck? = nil) throws {
         guard let day = write.day else { return }
         try state.withLock { state in
             state.dayRevisions[day, default: 0] += 1
             if case .undo = write {
                 state.daysRevision += 1
-                try clearFinishedInDays(day)
+                if ack?.finished != true { try clearFinishedInDays(day, openStacks: ack?.openStacks) }
             }
             guard state.records[day] != nil, let data = readDay(day),
                   var body = try JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -182,13 +184,14 @@ public final class OfflineStore: Sendable {
         }
     }
 
-    private func clearFinishedInDays(_ day: String) throws {
+    private func clearFinishedInDays(_ day: String, openStacks: Int?) throws {
         guard let data = readDays(),
               var body = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               var days = body["days"] as? [[String: Any]],
               let i = days.firstIndex(where: { $0["day"] as? String == day }),
               days[i]["finished"] as? Bool == true else { return }
         days[i]["finished"] = false
+        days[i]["open_stacks"] = openStacks ?? NSNull()
         body["days"] = days
         try Self.write(JSONSerialization.data(withJSONObject: body, options: .sortedKeys), to: daysURL)
     }

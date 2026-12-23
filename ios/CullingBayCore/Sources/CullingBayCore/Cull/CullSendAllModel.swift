@@ -16,6 +16,11 @@ public final class CullSendAllModel {
         public let unsent: Int
 
         public var id: String { day.day }
+        /// `2 stacks need a decision`, for a day not finished: the stacks whose picks could be missed.
+        public var openText: String? {
+            guard let open = day.openStacks, open > 0, !day.finished else { return nil }
+            return CullFormat.needDecision(open)
+        }
         /// `46 decisions`.
         public var countText: String { "\(unsent) decision" + (unsent == 1 ? "" : "s") }
     }

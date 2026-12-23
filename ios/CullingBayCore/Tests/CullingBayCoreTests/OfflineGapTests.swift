@@ -124,7 +124,7 @@ struct OfflineGapTests {
                 baseURL: testBaseURL,
                 transport: OfflineTransport(base: server.transport(), store: phone, isEnabled: { true }))
             queue = CullWriteQueue(client: client, store: InMemoryCullWriteStore(), sleep: sleeper.sleep,
-                                   onSaved: { try? phone.recordSavedWrite($0) })
+                                   onSaved: { write, ack in try? phone.recordSavedWrite(write, ack: ack) })
         }
 
         @MainActor
@@ -163,6 +163,34 @@ struct OfflineGapTests {
         struct Days: Decodable { let days: [Day] }
         let days = try JSONDecoder().decode(Days.self, from: saved).days
         #expect(days.first?.finished == false)
+    }
+
+    @Test func anUndoThatLeavesTheDayFinishedKeepsTheMarkInTheSavedDaysList() throws {
+        let root = TempRoot()
+        let store = root.store()
+        let day = listDay("2026-10-01", decided: 3, finished: true)
+        try store.writeDays(Data(daysJSON([day]).utf8))
+        let undo = CullWrite.undo(actionID: "a", context: UndoContext(day: day.day, before: [], changes: []))
+        struct Days: Decodable { let days: [Day] }
+        func saved() throws -> Day {
+            try JSONDecoder().decode(Days.self, from: #require(store.readDays())).days[0]
+        }
+        try store.recordSavedWrite(undo, ack: CullAck(finished: true, openStacks: 0))
+        #expect(try saved().finished)
+        try store.recordSavedWrite(undo, ack: CullAck(finished: false, reopened: true, openStacks: 2))
+        #expect(try !saved().finished && saved().openStacks == 2)
+    }
+
+    @Test func aSavedDaysListFromAnOlderServerClearsTheMarkOnEveryUndo() throws {
+        let root = TempRoot()
+        let store = root.store()
+        let day = listDay("2026-10-01", decided: 3, finished: true)
+        try store.writeDays(Data(daysJSON([day]).utf8))
+        let undo = CullWrite.undo(actionID: "a", context: UndoContext(day: day.day, before: [], changes: []))
+        try store.recordSavedWrite(undo, ack: CullAck())          // an answer without `finished`
+        struct Days: Decodable { let days: [Day] }
+        let saved = try JSONDecoder().decode(Days.self, from: #require(store.readDays())).days[0]
+        #expect(!saved.finished && saved.openStacks == nil)
     }
 
     @Test func aSavedDayReopenedOfflineShowsTheTapsThatWereSentOnline() async throws {

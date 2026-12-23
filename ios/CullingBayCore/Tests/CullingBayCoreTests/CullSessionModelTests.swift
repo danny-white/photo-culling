@@ -487,6 +487,30 @@ struct CullSessionModelTests {
         #expect(rig.server.allCalls.map(\.path).prefix(3) == ["/m/api/day/2026/2026-10-01", "/m/api/decide", "/m/api/undo"])
     }
 
+    @Test func anUndoThatReopensTheFinishedDaySaysWhy() async {
+        let (model, rig) = await open(singles(2))
+        rig.server.on("POST /m/api/undo") { _ in
+            Reply(body: #"{"ok":true,"finished":false,"reopened":true,"open_stacks":2}"#)
+        }
+        model.keep()
+        model.undo()
+        #expect(model.toast?.text == "Undone: Kept S100")
+        await rig.settle()
+        #expect(await eventually { await model.toast?.text == "Day reopened: 2 stacks need a decision" })
+    }
+
+    @Test func anUndoThatKeepsTheDayFinishedSaysNothingMore() async {
+        let (model, rig) = await open(singles(2))
+        rig.server.on("POST /m/api/undo") { _ in
+            Reply(body: #"{"ok":true,"finished":true,"reopened":false,"open_stacks":0}"#)
+        }
+        model.keep()
+        model.undo()
+        await rig.settle()
+        for _ in 0..<50 { await Task.yield() }
+        #expect(model.toast?.text == "Undone: Kept S100")
+    }
+
     @Test func undoRestoresAnEarlierDecisionOnTheSameFrame() async {
         let (model, _) = await open(singles(2))
         model.keep(stars: 2)

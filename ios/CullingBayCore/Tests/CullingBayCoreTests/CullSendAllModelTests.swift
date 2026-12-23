@@ -43,6 +43,17 @@ struct CullSendAllModelTests {
         #expect(m.selected.count == 3)
     }
 
+    @Test func anUnfinishedDayRowSaysHowManyStacksStillNeedADecision() {
+        let rig = CullRig(day: cullDay([]))
+        var open = day("2026/2026-08-04", finished: false, unsent: 3)
+        open.openStacks = 2
+        var done = day("2026/2026-09-29", finished: true, unsent: 12)
+        done.openStacks = 2
+        let m = model([open, done, day("2026/2026-08-03", finished: false, unsent: 1)], rig: rig)
+        #expect(m.unfinished.map(\.openText) == ["2 stacks need a decision", nil])
+        #expect(m.finished.map(\.openText) == [nil])
+    }
+
     @Test func withWorkOfflineOnSendAllSaysSoAtOnce() async {
         let rig = CullRig(day: cullDay([]))
         let m = CullSendAllModel(

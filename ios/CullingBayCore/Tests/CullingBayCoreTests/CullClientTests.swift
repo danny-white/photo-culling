@@ -138,6 +138,18 @@ struct CullClientTests {
         #expect(requests[0].httpBody == requests[1].httpBody)
     }
 
+    @Test func undoAnswersWhetherTheDayIsStillFinishedAndAnOlderServerSaysNothing() async throws {
+        let (closed, _) = client(body: #"{"ok":true,"finished":false,"reopened":true,"open_stacks":2}"#)
+        let reopened = try await closed.undo(actionID: "A-1")
+        #expect(reopened.finished == false && reopened.reopened && reopened.openStacks == 2)
+        let (kept, _) = client(body: #"{"ok":true,"finished":true,"reopened":false,"open_stacks":0}"#)
+        let still = try await kept.undo(actionID: "A-1")
+        #expect(still.finished == true && !still.reopened && still.openStacks == 0)
+        let (older, _) = client(body: #"{"ok":true}"#)
+        let old = try await older.undo(actionID: "A-1")
+        #expect(old.finished == nil && !old.reopened && old.openStacks == nil)
+    }
+
     @Test func undoPostsTheActionId() async throws {
         let (client, transport) = client(body: #"{"ok":true,"replay":true}"#)
         let ack = try await client.undo(actionID: "A-1")

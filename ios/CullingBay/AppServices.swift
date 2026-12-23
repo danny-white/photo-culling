@@ -251,10 +251,10 @@ final class AppServices {
         })
         let queue = CullWriteQueue(
             client: client, store: FileCullWriteStore(directory: cullStoreDirectory(for: url)),
-            onSaved: { write in
-                if OfflinePreferences.isEnabled { try? offlineStore.recordSavedWrite(write) }
+            onSaved: { write, ack in
+                if OfflinePreferences.isEnabled { try? offlineStore.recordSavedWrite(write, ack: ack) }
                 if case .undo(_, let context) = write, let context {
-                    cullDays.clearFinished(context.day)
+                    cullDays.clearFinished(context.day, stillFinished: ack.finished, openStacks: ack.openStacks)
                 }
             })
         // The downloader fetches through the link, not through the saved days, and only while the

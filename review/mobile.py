@@ -209,6 +209,28 @@ def bounded_text(value, limit: int) -> bool:
     return True
 
 
+def lr_marks(con, day: str | None = None) -> dict[str, int]:
+    """What you did in Lightroom, by path: -1 when you rejected the photo, 1 when you picked it or gave it
+    stars (without a reject). The app's lrMark(), as a number."""
+    where, args = ("day=? AND ", (day,)) if day else ("", ())
+    marks = {}
+    for r in con.execute(f"SELECT path, pick, rating, flag_by, stars_by FROM lr_state WHERE {where}"
+                         "((flag_by='you' AND pick != 0) OR (stars_by='you' AND rating > 0))", args):
+        marks[r["path"]] = -1 if r["flag_by"] == "you" and r["pick"] == -1 else 1
+    return marks
+
+
+def stack_decided(paths, flag_of, lr_of) -> bool:
+    """The apps' status(): a stack has a decision when a frame is picked, or every frame is rejected, on
+    the phone; or, failing that, when you picked or rated a frame in Lightroom, or rejected every frame
+    there. flag_of(path) is the phone's flag or None, lr_of(path) is lr_marks()'s -1, 1 or None."""
+    flags = [flag_of(p) for p in paths]
+    if "pick" in flags or all(f == "reject" for f in flags):
+        return True
+    marks = [lr_of(p) for p in paths]
+    return 1 in marks or all(m == -1 for m in marks)
+
+
 def guarded(fn):
     """Writes need a JSON body and the X-Culling-Bay header. A cross-site page can send neither
     without a CORS preflight, which this server never answers."""
@@ -1008,12 +1030,14 @@ def make_blueprint(*, db_ro, anno, pc, cache_dir: Path, static_dir: Path, state_
     def opened_day_stacks(day, rows):
         # An opened day's input is already in hand. Keep only recently viewed days.
         # The response decorates frames with fresh decisions and removes private paths.
+        previews_key = file_stamp(cache_dir)
         with opened_days_lock:
             entry = opened_days.get(day)
-            previews_key = file_stamp(cache_dir)
-            if entry is None or entry[0] != rows or entry[1] != previews_key:
-                entry = list(rows), previews_key, day_stacks_of(rows)
-                opened_days[day] = entry
+        if entry is None or entry[0] != rows or entry[1] != previews_key:
+            # Grouping a big day is slow: a decide or an Undo wants this lock too, so it is not held for it.
+            entry = list(rows), previews_key, day_stacks_of(rows)
+        with opened_days_lock:
+            opened_days[day] = entry
             opened_days.move_to_end(day)
             if len(opened_days) > 8:
                 opened_days.popitem(last=False)
@@ -1601,11 +1625,12 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
             days_state = {r["day"]: dict(r) for r in con.execute("SELECT * FROM cull_days")}
             # what you did in Lightroom: a reject flag rejects; a pick flag or any star rating
             # (without a reject) means you have already been through the photo
-            lr = {}
-            for r in con.execute("SELECT path, pick, rating, flag_by, stars_by FROM lr_state "
-                                 "WHERE (flag_by='you' AND pick != 0) OR (stars_by='you' AND rating > 0)"):
-                rejected = r["flag_by"] == "you" and r["pick"] == -1
-                lr[r["path"]] = -1 if rejected else 1
+            lr = lr_marks(con)
+            # started days not finished: their decisions, to count the stacks still waiting for one
+            open_days = [d for d, row in decided.items() if row[0] and not days_state.get(d, {}).get("finished_at")]
+            flags = {r["path"]: r["flag"] for r in con.execute(
+                "SELECT path, flag FROM cull_decisions WHERE day IN (SELECT value FROM json_each(?))",
+                (json.dumps(open_days),))} if open_days else {}
         finally:
             con.close()
         out = []
@@ -1615,8 +1640,13 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
             # a stack is culled in Lightroom when you picked a frame there, or rejected all of them
             lr_done = sum(1 for paths in snapshot["stack_paths"].get(d["day"], [])
                           if any(lr.get(p) == 1 for p in paths) or all(lr.get(p) == -1 for p in paths)) if lr else 0
+            finished = bool(ds.get("finished_at"))
+            # stacks with no decision yet, for a started day that is not finished (else None)
+            waiting = None if finished or not n else sum(
+                1 for paths in snapshot["stack_paths"].get(d["day"], [])
+                if not stack_decided(paths, flags.get, lr.get))
             out.append(dict(d, decided=n, sent=sent, landed=landed, conflicts=conflicts, lr_done=lr_done,
-                            finished=bool(ds.get("finished_at")), sent_at=ds.get("sent_at"), unsent=unsent))
+                            finished=finished, sent_at=ds.get("sent_at"), unsent=unsent, open_stacks=waiting))
         return jsonify({"days": out})
 
     @bp.route("/api/search")
@@ -1636,6 +1666,14 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
             return jsonify({"error": "no such photo"}), 404
         return jsonify(out)
 
+    def grouped_day_stacks(day, rows):
+        """The stacks GET /api/day/<day> hands the apps (merges attached, panoramas confirmed), with the
+        day's recorded merges."""
+        day_stacks = opened_day_stacks(day, rows)
+        confirm_panos(day_stacks)
+        records = day_merges(day)
+        return stacks.attach_merges(day_stacks, records), records
+
     @bp.route("/api/day/<path:day>")
     def api_day(day):
         with perf.stage("rows"):
@@ -1644,10 +1682,7 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
             return jsonify({"error": "no such day"}), 404
         carry_decisions()
         with perf.stage("stacks"):
-            day_stacks = opened_day_stacks(day, rows)
-            confirm_panos(day_stacks)
-            records = day_merges(day)
-            day_stacks = stacks.attach_merges(day_stacks, records)
+            day_stacks, records = grouped_day_stacks(day, rows)
             for stack in day_stacks:
                 merge = stack.get("merged")
                 if not merge or merge["kind"] != "pano":
@@ -1850,21 +1885,50 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
         action_id = request.get_json(silent=True).get("action_id")
         if not action_id or not bounded_text(action_id, MAX_ACTION_ID):
             return jsonify({"error": "action_id must be a non-empty string"}), 400
-        with lock, contextlib.closing(anno_db()) as con:
-            result = undo_action(con, action_id, inbox_locked=False)
-            if result is not None:
-                return result
-        # An inbox mutation needs the file lock first. Recheck the action under
-        # both locks because a Send, receipt or other Undo could have run since.
-        with inbox_write_lock(), lock, contextlib.closing(anno_db()) as con:
-            return undo_action(con, action_id, inbox_locked=True)
+        layout = None
+        while True:
+            try:
+                with lock, contextlib.closing(anno_db()) as con:
+                    result = undo_action(con, action_id, inbox_locked=False, layout=layout)
+                    if result is not None:
+                        return result
+                # An inbox mutation needs the file lock first. Recheck the action under
+                # both locks because a Send, receipt or other Undo could have run since.
+                with inbox_write_lock(), lock, contextlib.closing(anno_db()) as con:
+                    return undo_action(con, action_id, inbox_locked=True, layout=layout)
+            except NeedStacks as need:
+                layout = day_layout(need.day)    # slow the first time: done with no lock held
 
-    def undo_action(con, action_id: str, *, inbox_locked: bool):
+    class NeedStacks(Exception):
+        """Raised before anything is written: an Undo on a finished day needs its stacks."""
+        def __init__(self, day):
+            self.day = day
+
+    def day_layout(day: str):
+        """The frame paths of each stack of the day, as the apps get them, or False when they can't be
+        worked out (the photos are gone, the library can't be read)."""
+        try:
+            rows = day_rows(day)
+            if not rows:
+                return False
+            carry_decisions()
+            day_stacks, _ = grouped_day_stacks(day, rows)
+            return [[f["path"] for f in s["frames"]] for s in day_stacks]
+        except Exception:
+            log.warning("could not group %s for an Undo", day, exc_info=True)
+            return False
+
+    def undo_action(con, action_id: str, *, inbox_locked: bool, layout=None):
+        """layout: day_layout() of the action's day, None until an Undo on a finished day asks for it."""
         a = con.execute("SELECT * FROM cull_actions WHERE action_id=?", (action_id,)).fetchone()
         if not a:
             return jsonify({"error": "unknown action"}), 404
+        marked = con.execute("SELECT finished_at FROM cull_days WHERE day=?", (a["day"],)).fetchone()
+        marked = bool(marked and marked["finished_at"])
         if a["undone"]:
-            return jsonify({"ok": True, "replay": True})
+            return jsonify({"ok": True, "replay": True, "finished": marked})
+        if marked and layout is None:
+            raise NeedStacks(a["day"])
         before = json.loads(a["before"])
         q = ",".join("?" * len(before))
         current = [dict(r) for r in con.execute(
@@ -1893,9 +1957,20 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
         if restore_queued:
             queue_decisions(con, restore_queued, restore=True)
         con.execute("UPDATE cull_actions SET undone=1 WHERE action_id=?", (action_id,))
-        con.execute("UPDATE cull_days SET finished_at=NULL WHERE day=?", (a["day"],))
+        # A finished day stays finished when every stack still has a decision once this is undone; it
+        # is read here, under the decision lock, so a tap or receipt that came meanwhile is counted.
+        waiting = None
+        if marked and layout:
+            flags = {r["path"]: r["flag"] for r in con.execute(
+                "SELECT path, flag FROM cull_decisions WHERE day=?", (a["day"],))}
+            lr = lr_marks(con, a["day"])
+            waiting = sum(1 for paths in layout if not stack_decided(paths, flags.get, lr.get))
+        reopened = marked and waiting != 0
+        if reopened:
+            con.execute("UPDATE cull_days SET finished_at=NULL WHERE day=?", (a["day"],))
         con.commit()
-        return jsonify({"ok": True})
+        return jsonify({"ok": True, "finished": marked and not reopened, "reopened": reopened,
+                        "open_stacks": waiting})
 
     @bp.route("/api/day/<path:day>/progress", methods=["PUT"])
     @guarded

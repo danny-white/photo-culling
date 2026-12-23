@@ -11,6 +11,17 @@ extension CullMerged {
 /// Strings and small helpers the Cull tab shares, ported from `app.js`. Pure and deterministic,
 /// with no locale: the web app's text is English (British spelling) whatever the phone is set to.
 public enum CullFormat {
+    /// `2 stacks need a decision` (a day row, a Send all row, the Day reopened toast).
+    public static func needDecision(_ stacks: Int) -> String {
+        "\(stacks) stack\(stacks == 1 ? " needs" : "s need") a decision"
+    }
+
+    /// The toast when an Undo takes the finished mark off a day; `open` nil when the server could
+    /// not count the stacks.
+    public static func dayReopened(openStacks open: Int?) -> String {
+        "Day reopened: " + (open.map(needDecision) ?? "some stacks may need a decision")
+    }
+
     static func customSelection(kept: Int, total: Int) -> String {
         "Custom · kept \(kept) of \(total) frames"
     }
