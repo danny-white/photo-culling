@@ -51,6 +51,7 @@ import photo_cull as pc  # noqa: E402
 import gpu_queue  # noqa: E402
 import mobile  # noqa: E402  -- Culling Bay Mobile, the phone routes under /m
 from eval_audit import make_eval_blueprint  # noqa: E402
+from review import decode_memory  # noqa: E402
 import previews  # noqa: E402
 import perf  # noqa: E402  -- request timing: trial_out/perf.jsonl and Server-Timing
 
@@ -166,10 +167,7 @@ def api_thumb(rowid):
     perf.note(cache="hit" if cached.exists() else "miss", ext=Path(path).suffix.lower())
     if not cached.exists():
         try:
-            with perf.stage("load"):
-                im = pc.load_source(Path(path))
-            with perf.stage("resize"):
-                im = pc.to_working(im, edge)
+            im = app.blueprints["mobile"].small_picture(path, edge)
             with perf.stage("encode"):
                 previews.write_atomic(im, cached, quality=86)
         except Exception as e:
@@ -588,6 +586,8 @@ def main():
         f"[{host}]" if ":" in host and not host.startswith("[") else host
         for host in hosts if host not in ("0.0.0.0", "::", "*"))]
     configure_logging()
+    if not decode_memory.return_freed_pictures():
+        log.warning("freed pictures may stay in this process's memory (mallopt is unavailable)")
     CFG["db"] = a.db
     CFG["annotations"] = a.annotations or a.db.with_name("annotations.db")
     CFG["log"] = a.log

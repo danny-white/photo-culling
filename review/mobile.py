@@ -42,7 +42,7 @@ import previews
 import region_decode
 import search
 import stacks
-from review import gpu_export, raw_render, hdr_render, panorama, scores
+from review import decode_memory, gpu_export, raw_render, hdr_render, panorama, scores
 
 log = logging.getLogger(__name__)
 
@@ -85,7 +85,12 @@ EXPORT_DATE_TAGS = (
 LOCATION_TAG = re.compile(r"gps|location|latitude|longitude|geotag|geoposition|^city$|province|"
                           r"country|postal|street|^state$|motionphotovideo", re.I)
 CROP_MAX = 2400          # longest side of a crop, in source pixels
-FULL_CACHE_FRAMES = 16   # full decodes kept in memory (~127 MB each for 42 MP, ~2 GB in all)
+MERGED_DNG = re.compile(r"-(hdr|pano)(-\d+)?\.dng$", re.I)   # three colours a pixel, not a sensor's mosaic
+REGION_BYTES = 150 * 1024**2   # region_decode's peak for a 42 MP ARW is 120 MB
+AUTO_EXTRA = 4           # bytes a pixel an Auto render takes beyond its decode
+EXPORTS_AT_ONCE = 2      # each holds a whole picture, and Pillow's copy of it, while it is encoded
+FULL_CACHE_FRAMES = 16   # full decodes kept in memory at most (~127 MB each for 42 MP); decode_memory
+                         # drops the oldest sooner when a decode needs the room
 DECODES_AT_ONCE = 2      # decodes someone is waiting for (a 1:1 check, an HD zoom, a save)
 WARM_WORKERS = 2         # decode-ahead: RAWs decoded in the background once their picture is asked for
 WARM_QUEUE = 4           # decode-ahead requests waiting; swiping fast drops the oldest
@@ -316,6 +321,32 @@ def storage_failure(e: BaseException | None) -> bool:
     return False
 
 
+def ev_table(ev: float) -> np.ndarray:
+    """What an exposure shift does to each 8-bit value. (Working it out for every pixel of a
+    large JPEG took over 1 GB.)"""
+    lin = np.power(np.arange(256, dtype=np.float32) / 255.0, 2.2) * float(2.0 ** ev)
+    return (np.power(np.clip(lin, 0.0, 1.0), 1.0 / 2.2) * 255.0).astype(np.uint8)
+
+
+def shrink(frame: np.ndarray, edge: int) -> Image.Image:
+    """A full decode at `edge` px, as Image.thumbnail makes it. Pillow halves (or thirds, ...) a big
+    picture before the fine resize; doing that part in strips saves a copy of the whole frame, which
+    is 0.2 GB for a panorama."""
+    h, w = frame.shape[:2]
+    scale = edge / max(w, h)
+    if scale >= 1:
+        return Image.fromarray(frame)
+    size = max(1, round(w * scale)), max(1, round(h * scale))
+    factor = max(1, int(min(w / size[0], h / size[1]) / 2))
+    if factor == 1:
+        return Image.fromarray(frame).resize(size, Image.LANCZOS)
+    step = 256 // factor * factor
+    small = np.concatenate([np.asarray(Image.fromarray(frame[y:y + step]).reduce(factor))
+                            for y in range(0, h, step)])
+    # the last row and column may stand for fewer pixels than the others
+    return Image.fromarray(small).resize(size, Image.LANCZOS, box=(0, 0, w / factor, h / factor))
+
+
 def decode_failed(pc, rowid: int, path: str | None, e: Exception):
     """Return a retryable 503 for a storage read failure, or 415 for a decode failure."""
     unavailable = storage_failure(e)
@@ -439,33 +470,55 @@ def make_blueprint(*, db_ro, anno, pc, cache_dir: Path, static_dir: Path, state_
     opened_days = collections.OrderedDict()
     opened_days_lock = threading.Lock()
     precull_by_day = collections.OrderedDict()
-    full_cache: dict[str, Image.Image] = {}          # path -> full-resolution decode, oldest first
+    memory = decode_memory.DecodeMemory()             # what full decodes and Auto renders may take in all
+    full_cache: dict[str, np.ndarray] = {}           # path -> full-resolution decode, oldest first
     full_lock = threading.Lock()
     decode_slots = threading.Semaphore(DECODES_AT_ONCE)
     offline_slots = threading.Semaphore(2)            # the phone saving days for offline: two at a time
+    export_slots = threading.Semaphore(EXPORTS_AT_ONCE)
     decoding: dict[str, threading.Event] = {}         # path -> set when its decode has finished
     ahead: set[str] = set()                           # decoded in the background, not yet used
     warm_pending: collections.deque[str] = collections.deque(maxlen=WARM_QUEUE)
     warm_cond = threading.Condition()
 
-    def decode_raw(path: Path, ev: float = 0.0) -> Image.Image:
-        if raw_decoder is not None:
-            if abs(ev) >= 0.05:
-                try:
-                    return raw_decoder(path, ev=ev)
-                except TypeError:
-                    pass
-            return raw_decoder(path)
-        return raw_render.decode_raw(path, ev=ev)
+    def fake_raw(path: Path, ev: float) -> np.ndarray:
+        if abs(ev) >= 0.05:
+            try:
+                return np.asarray(raw_decoder(path, ev=ev))
+            except TypeError:
+                pass
+        return np.asarray(raw_decoder(path))
 
-    def apply_ev_shift(im: Image.Image, ev: float) -> Image.Image:
-        if abs(ev) < 0.05:
-            return im
-        import numpy as np
-        arr = np.asarray(im, dtype=np.float32) / 255.0
-        lin = np.power(np.clip(arr, 0.0, 1.0), 2.2) * float(2.0 ** ev)
-        out = np.power(np.clip(lin, 0.0, 1.0), 1.0 / 2.2) * 255.0
-        return Image.fromarray(np.clip(out, 0.0, 255.0).astype(np.uint8))
+    @contextlib.contextmanager
+    def decoded(src: Path, ev: float = 0.0, background: bool = False):
+        """A photo's whole frame, upright, as an 8-bit RGB array. The memory its decode reserved is
+        held until the block ends, so a caller that keeps the frame can have it counted first."""
+        with contextlib.ExitStack() as held:
+            if src.suffix.lower() not in stacks.RAW_EXTENSIONS:
+                im = held.enter_context(Image.open(src))
+                with perf.stage("decode_wait"):
+                    held.enter_context(memory.reserve(im.width * im.height * decode_memory.OPENED, background))
+                with perf.stage("full_decode"):
+                    upright = ImageOps.exif_transpose(im).convert("RGB")
+                    im.close()
+                    frame = np.asarray(upright)
+                    del upright
+                    if abs(ev) >= 0.05:
+                        frame = ev_table(ev)[frame]
+            elif raw_decoder is not None:
+                with perf.stage("full_decode"):
+                    frame = fake_raw(src, ev)
+            else:
+                import rawpy
+                raw = held.enter_context(rawpy.imread(str(src)))
+                with perf.stage("decode_wait"):
+                    held.enter_context(memory.reserve(
+                        decode_memory.raw_cost(src, raw_render.pixels(raw)), background))
+                with perf.stage("full_decode"):
+                    frame = raw_render.develop(raw, ev)
+                raw.close()                            # LibRaw's own copies go before the frame is used
+            yield frame
+
     people_index = people.PeopleIndex(db_ro=db_ro, anno=anno, pc=pc, refresh_s=people_refresh_s)
     finder = search.Search(db_ro=db_ro, pc=pc, day_of=day_of, day_date=day_date, ollama_url=ollama_url,
                            library_root=LIBRARY_ROOT, people=people_index.name_photos)
@@ -481,29 +534,32 @@ def make_blueprint(*, db_ro, anno, pc, cache_dir: Path, static_dir: Path, state_
     if prime_search:
         threading.Thread(target=people_index.warm, daemon=True, name="people-warm-up").start()
 
-    def offline_decode(path: str) -> Image.Image:
+    def offline_decode(path: str) -> np.ndarray:
         """A full decode for the phone's offline copy of a day (`keep=0` on a crop): one at a
         time beside the decodes someone is waiting for, and not kept, so saving a day doesn't
         push your recent 1:1s out of the cache. A frame already in memory is used as it is."""
         with full_lock:
-            im = full_cache.get(path)
-        if im is not None:
+            frame = full_cache.get(path)
+        if frame is not None:
             perf.note(decode_cache="hit")
-            return im
+            return frame
         perf.note(decode_cache="offline", ext=Path(path).suffix.lower())
         with perf.stage("decode_wait"):
             offline_slots.acquire()
         try:
-            src = Path(path)
-            with perf.stage("full_decode"):
-                if src.suffix.lower() in stacks.RAW_EXTENSIONS:
-                    return decode_raw(src)
-                return ImageOps.exif_transpose(Image.open(src)).convert("RGB")
+            with decoded(Path(path)) as frame:
+                return frame
         finally:
             offline_slots.release()
 
-    def full_decode(path: str, background: bool = False, ev: float = 0.0) -> Image.Image:
-        """The whole frame at full resolution, upright. RAWs go through a full rawpy decode
+    def drop_frame(key: str, frame: np.ndarray) -> None:
+        with full_lock:
+            if full_cache.get(key) is frame:          # not one decoded again since
+                del full_cache[key]
+                ahead.discard(key)
+
+    def full_decode(path: str, background: bool = False, ev: float = 0.0) -> np.ndarray:
+        """The whole frame at full resolution, upright, as an RGB array. RAWs go through a full rawpy decode
         (about 2.5 s for a 42 MP ARW); anything else is opened directly. One decode per photo
         at a time: a request for a photo already being decoded (often decode-ahead's) waits for
         that decode instead of starting another. background: a decode-ahead, which neither
@@ -515,16 +571,17 @@ def make_blueprint(*, db_ro, anno, pc, cache_dir: Path, static_dir: Path, state_
         waited = False
         while True:
             with full_lock:
-                im = full_cache.pop(cache_key, None)
-                if im is not None:
-                    full_cache[cache_key] = im        # most recently used goes last
+                frame = full_cache.pop(cache_key, None)
+                if frame is not None:
+                    full_cache[cache_key] = frame     # most recently used goes last
+                    memory.touch(cache_key)
                     if not background:
                         # hit: decoded for an earlier request; ahead: decode-ahead had it ready;
                         # ahead-wait: decode-ahead was still running and this waited for it.
                         first_use = cache_key in ahead
                         ahead.discard(cache_key)
                         perf.note(decode_cache=("ahead-wait" if waited else "ahead") if first_use else "hit")
-                    return im
+                    return frame
                 running = decoding.get(cache_key)
                 if running is None:
                     decoding[cache_key] = done = threading.Event()
@@ -540,26 +597,21 @@ def make_blueprint(*, db_ro, anno, pc, cache_dir: Path, static_dir: Path, state_
                 with perf.stage("decode_wait"):       # queued behind other full decodes
                     decode_slots.acquire()
             try:
-                src = Path(path)
-                with (perf.stage("full_decode") if not background else contextlib.nullcontext()):
-                    if src.suffix.lower() in stacks.RAW_EXTENSIONS:
-                        im = decode_raw(src, ev=ev_key)
-                    else:
-                        im = ImageOps.exif_transpose(Image.open(src)).convert("RGB")
-                        if ev_key != 0.0:
-                            im = apply_ev_shift(im, ev_key)
+                with decoded(Path(path), ev_key, background) as frame:
+                    with full_lock:
+                        full_cache[cache_key] = frame
+                        if background:
+                            ahead.add(cache_key)
+                        while len(full_cache) > FULL_CACHE_FRAMES:
+                            oldest = next(iter(full_cache))
+                            del full_cache[oldest]
+                            ahead.discard(oldest)
+                            memory.forget(oldest)
+                    memory.keep(cache_key, frame.nbytes, functools.partial(drop_frame, cache_key, frame))
             finally:
                 if not background:
                     decode_slots.release()
-            with full_lock:
-                full_cache[cache_key] = im
-                if background:
-                    ahead.add(cache_key)
-                while len(full_cache) > FULL_CACHE_FRAMES:
-                    oldest = next(iter(full_cache))
-                    del full_cache[oldest]
-                    ahead.discard(oldest)
-            return im
+            return frame
         finally:
             with full_lock:
                 decoding.pop(cache_key, None)
@@ -2035,18 +2087,19 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
         try:
             # keep=0 otherwise: the whole frame decoded aside, not cached
             if ev == 0.0 and request.args.get("keep") == "0":
-                im = offline_decode(r["path"])
+                frame = offline_decode(r["path"])
             else:
-                im = full_decode(r["path"], ev=ev)
+                frame = full_decode(r["path"], ev=ev)
         except Exception as e:
             return decode_failed(pc, rowid, r["path"], e)
-        W, H = im.size
+        H, W = frame.shape[:2]
         w, h = min(w, W), min(h, H)
         cx = min(max(x, 0.0), 1.0) * W
         cy = min(max(y, 0.0), 1.0) * H
         left = int(min(max(cx - w / 2, 0), W - w))
         top_ = int(min(max(cy - h / 2, 0), H - h))
-        return crop_response(im.crop((left, top_, left + w, top_ + h)), left, top_, w, h, W, H)
+        crop = Image.fromarray(np.ascontiguousarray(frame[top_:top_ + h, left:left + w]))
+        return crop_response(crop, left, top_, w, h, W, H)
 
     def crop_response(crop: Image.Image, left: int, top: int, w: int, h: int, W: int, H: int) -> Response:
         buf = io.BytesIO()
@@ -2063,7 +2116,7 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
     def offline_region(path: str, x: float, y: float, w: int, h: int):
         """(crop, box) for an offline crop of a RAW not already in memory, or None to decode the
         whole frame instead (in memory already, not a RAW, or a RAW region_decode can't read)."""
-        if Path(path).suffix.lower() not in stacks.RAW_EXTENSIONS:
+        if Path(path).suffix.lower() not in stacks.RAW_EXTENSIONS or MERGED_DNG.search(path):
             return None
         with full_lock:
             if path in full_cache:
@@ -2072,7 +2125,7 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
         with perf.stage("decode_wait"):
             offline_slots.acquire()
         try:
-            with perf.stage("region_decode"):
+            with memory.reserve(REGION_BYTES), perf.stage("region_decode"):
                 made = decode(path, x, y, w, h)
             perf.note(decode_cache="region", ext=Path(path).suffix.lower())
             return made
@@ -2702,8 +2755,27 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
             expires, size, _ = next(iter(render_cache.values()))
             if expires > now and render_bytes <= RENDER_CACHE_BYTES:
                 break
-            render_cache.popitem(last=False)
+            key, _ = render_cache.popitem(last=False)
             render_bytes -= size
+            memory.forget(key)
+
+    def drop_render(key, result):
+        nonlocal render_bytes
+        with render_cond:
+            kept = render_cache.get(key)
+            if kept is not None and kept[2] is result:
+                del render_cache[key]
+                render_bytes -= kept[1]
+
+    def auto_cost(path):
+        """An Auto render's peak. A file whose header can't be read is counted as a 42 MP one."""
+        try:
+            import rawpy
+            with rawpy.imread(str(path)) as raw:
+                size = raw_render.pixels(raw)
+        except Exception:  # noqa: BLE001 - the render itself reports what is wrong
+            size = 42_400_000
+        return decode_memory.raw_cost(path, size) + size * AUTO_EXTRA
 
     def start_prepare_worker():
         nonlocal prepare_thread
@@ -2760,7 +2832,7 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
             perf.note(render_cache=cache_status)
             faces = render_faces(path)
             slots = contextlib.nullcontext() if background else decode_slots
-            with slots:
+            with slots, memory.reserve(auto_cost(path), background):
                 im, info = gpu_export.render_auto(Path(path), faces=faces, edge=edge)
             # Pillow temporarily stores encoder options on the Image during save().
             encode_lock = threading.Lock()
@@ -2775,6 +2847,7 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
                     now = time.monotonic()
                     render_cache[key] = (now + RENDER_TTL_S, size, result)
                     render_bytes += size
+                    memory.keep(key, size, functools.partial(drop_render, key, result))
                     expire_renders(now)
                     if render_cache:
                         start_prepare_worker()
@@ -2854,11 +2927,7 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
             im, encode_lock = auto_render(rowid, r["path"], edge)
         else:
             encode_lock = contextlib.nullcontext()
-            im = full_decode(r["path"])
-            if edge and max(im.size) > edge:
-                with perf.stage("resize"):
-                    im = im.copy()
-                    im.thumbnail((edge, edge), Image.LANCZOS)
+            im = None
         exif = Image.Exif()
         if r["capture_ts"]:
             stamp = datetime.fromtimestamp(r["capture_ts"]).strftime("%Y:%m:%d %H:%M:%S")
@@ -2875,9 +2944,16 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
             gps[1], gps[2] = ("N" if r["gps_lat"] >= 0 else "S"), dms(r["gps_lat"])
             gps[3], gps[4] = ("E" if r["gps_lon"] >= 0 else "W"), dms(r["gps_lon"])
         buf = io.BytesIO()
-        with perf.stage("encode"), encode_lock:
-            options = {} if keep_gps else {"comment": b""}
-            im.save(buf, "JPEG", quality=92, exif=exif, **options)
+        options = {} if keep_gps else {"comment": b""}
+        with contextlib.ExitStack() as held:
+            if im is None:
+                frame = full_decode(r["path"])
+                held.enter_context(memory.claim(frame.size // 3 * 4))
+                with perf.stage("resize"):
+                    im = shrink(frame, edge or max(frame.shape))
+                del frame
+            with perf.stage("encode"), encode_lock:
+                im.save(buf, "JPEG", quality=92, exif=exif, **options)
         return buf.getvalue(), Path(r["filename"]).stem + ".jpg"
 
     @bp.route("/api/export/<int:rowid>")
@@ -2922,7 +2998,12 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
             except OSError as e:
                 return decode_failed(pc, rowid, r["path"], e)
         try:
-            made = export_jpeg(rowid, edge, keep_gps=keep_gps, look=request.args.get("look"))
+            with perf.stage("decode_wait"):
+                export_slots.acquire()
+            try:
+                made = export_jpeg(rowid, edge, keep_gps=keep_gps, look=request.args.get("look"))
+            finally:
+                export_slots.release()
         except Exception as e:
             return decode_failed(pc, rowid, photo_path(rowid), e)
         if made is None:
@@ -3062,15 +3143,39 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
     def make_preview(rowid: int, path: str, edge: int, cached: Path):
         """Make a photo's missing preview JPEG at `edge` px. None on success, else an error response."""
         try:
-            with perf.stage("load"):          # NAS read + embedded preview (or full open)
-                src = pc.load_source(Path(path))
-            with perf.stage("resize"):
-                im = pc.to_working(src, edge)
+            im = small_picture(path, edge)
             with perf.stage("encode"):
                 previews.write_atomic(im, cached)
         except Exception as e:
             return decode_failed(pc, rowid, path, e)
         return None
+
+    def small_picture(path: str, edge: int) -> Image.Image:
+        """A photo at `edge` px: from a RAW's embedded preview, or the whole picture where it has none.
+
+        A merge has none. A grid of new merges used to decode every one whole, all at once, at 0.8 to
+        1.2 GB each. They take turns now, and share the decode with the 1:1 check that comes next."""
+        src = Path(path)
+        ext = src.suffix.lower()
+        if ext == ".dng" and raw_decoder is None:
+            whole = False
+            with perf.stage("load"), contextlib.suppress(Exception):   # load_source reports a bad file
+                whole = not raw_render.has_preview(src)
+            if whole:
+                frame = full_decode(path)
+                with perf.stage("resize"):
+                    return shrink(frame, edge)
+        cost = 0
+        if ext not in stacks.RAW_EXTENSIONS:
+            with contextlib.suppress(Exception), Image.open(src) as im:   # load_source reports a bad file
+                cost = im.width * im.height * decode_memory.OPENED
+        with memory.reserve(cost):
+            with perf.stage("load"):          # NAS read + embedded preview (or full open)
+                im = pc.load_source(src)
+            with perf.stage("resize"):
+                return pc.to_working(im, edge)
+
+    bp.small_picture = small_picture
 
     @bp.route("/api/hdr-map/<int:rowid>")
     def api_hdr_map(rowid):

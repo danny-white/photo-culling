@@ -31,6 +31,17 @@ name clients use to reach the server.
 - Thumbnails are generated from the embedded RAW previews and cached in `review/cache/`.
 - `--folders` enables **Resume / Redrive** on the monitor.
 
+## Memory
+
+A full decode briefly needs 0.5 to 1 GB, far more than the picture it produces, and a merged DNG has no
+embedded preview, so even its thumbnail needs one. `review/decode_memory.py` keeps the decodes in progress,
+the frames kept for the next 1:1 check and the Auto renders within one budget: a decode drops the least
+recently used frames to make room, then waits for another decode to finish.
+
+- `CULLING_DECODE_MB` defaults to 2300, which suits a 4 GB container: the server itself uses about 1.1 GB.
+  Raise it with the container limit. At 2300, zooming about a dozen of the largest merges at once is about
+  half as fast as with 4300 in a 6 GB container; ordinary paging is not affected.
+
 ## Mobile Auto export
 
 The image server can use optional PyTorch for RAW Auto JPEGs. It uses GPU RAW decode for supported
