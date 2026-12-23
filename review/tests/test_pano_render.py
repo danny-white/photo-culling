@@ -1,4 +1,6 @@
+import json
 import unittest
+from unittest.mock import Mock, patch
 
 import numpy as np
 try:
@@ -19,6 +21,14 @@ class PanoRender(unittest.TestCase):
         exif = {"ExposureTime": 1 / 60, "ISO": 100, "FNumber": 2}
         self.assertAlmostEqual(pr.exposure({**exif, "SonyExposureTime2": 1 / 64}), 100 / 64 / 4)
         self.assertAlmostEqual(pr.exposure({**exif, "SonyExposureTime2": 1 / 8}), 100 / 60 / 4)
+
+    def test_field_of_view_comes_from_the_35mm_equivalent(self):
+        """A Canon without one says 50 mm, but its smaller sensor sees what 80 mm would."""
+        shots = [{"ExposureTime": 1, "FocalLength": 50, "FocalLength35efl": 80.4},
+                 {"ExposureTime": 1, "FocalLength": 50, "FocalLength35efl": 80.4, "FocalLengthIn35mmFormat": 75},
+                 {"ExposureTime": 1, "FocalLength": 50}]
+        with patch.object(pr.subprocess, "run", return_value=Mock(stdout=json.dumps(shots))):
+            self.assertEqual([f.lens.focal_35mm for f in pr.read_frames(["a", "b", "c"])], [80.4, 75, 50])
 
     def test_most_frames_decide_the_orientation(self):
         self.assertEqual(pr.common_flip([pr.Frame("a", 1, flip=f) for f in (6, 0, 6)]), 6)

@@ -63,7 +63,7 @@ def _knots(value, count):
 
 
 def read_frames(paths) -> list[Frame]:
-    tags = ["ExposureTime", "FNumber", "ISO", "FocalLength", "FocalLengthIn35mmFormat", "LensModel",
+    tags = ["ExposureTime", "FNumber", "ISO", "FocalLength", "FocalLengthIn35mmFormat", "FocalLength35efl", "LensModel",
             "Make", "Model", "Sony:SonyExposureTime2", "Sony:SonyISO", "DistortionCorrParams", "VignettingCorrParams",
             "ChromaticAberrationCorrParams", "Orientation"]
     out = subprocess.run(["exiftool", "-j", "-n", *(f"-{t}" for t in tags), *map(str, paths)],
@@ -71,7 +71,8 @@ def read_frames(paths) -> list[Frame]:
     frames = []
     for path, m in zip(paths, json.loads(out), strict=True):
         ca = _knots(m.get("ChromaticAberrationCorrParams"), 32)
-        focal = float(m.get("FocalLengthIn35mmFormat") or m.get("FocalLength") or 35)
+        # Canon records no 35mm equivalent. exiftool works one out from the size of the sensor.
+        focal = float(m.get("FocalLengthIn35mmFormat") or m.get("FocalLength35efl") or m.get("FocalLength") or 35)
         lens = Lens(_knots(m.get("DistortionCorrParams"), 16), _knots(m.get("VignettingCorrParams"), 16),
                     None if ca is None else ca[:16], None if ca is None else ca[16:],
                     str(m.get("LensModel") or ""), focal)
