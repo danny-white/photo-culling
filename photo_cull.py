@@ -241,6 +241,16 @@ CREATE TABLE IF NOT EXISTS day_summaries (
     created_at      TEXT
 );
 
+-- What the ingest watcher has already queued for Lightroom (export --plugin-data-append): a hash of
+-- each photo's row. Visiting a shoot again then queues only the photos that are new or changed.
+CREATE TABLE IF NOT EXISTS plugin_exports (
+    folder          TEXT NOT NULL,             -- shoot folder and file name, the plug-in's key
+    filename        TEXT NOT NULL,
+    row_hash        TEXT NOT NULL,
+    exported_at     TEXT,
+    PRIMARY KEY (folder, filename)
+);
+
 -- Faces found in each photo (cmd_faces). id is stable once written: people/labels in
 -- annotations.db point at it, so never delete-and-reinsert a photo's faces on a re-run.
 CREATE TABLE IF NOT EXISTS faces (
@@ -2181,8 +2191,18 @@ def write_caption_repair(conn: sqlite3.Connection, out_path: Path,
     return len(captions)
 
 
+def plugin_line(key, caption: str, row) -> str:
+    """One photo's row for the plug-in. A tab or line break inside a keyword (text read off a sign can
+    have one) would break the row."""
+    flat, _ = build_keywords(dict(row))
+    kws = "|".join(re.sub(r"[\t\r\n]+", " ", k).replace("|", "/") for k in flat)
+    label = (row["color_label"] or "").replace("\t", " ") if EXPORT_COLOR_LABELS else ""
+    return f"{key[0]}\t{key[1]}\t{label}\t{kws}\t{caption}"
+
+
 def write_plugin_data(conn: sqlite3.Connection, out_path: Path,
-                      folders: "list[Path] | None" = None, append: bool = False) -> int:
+                      folders: "list[Path] | None" = None, append: bool = False,
+                      resend: bool = False) -> int:
     """Write a TSV for the Lightroom 'AI Cull Sync' plugin — one ok photo per line:
         <shootFolder>\\t<filename>\\t<colorLabel>\\t<kw1|kw2|...>\\t<caption>
     colorLabel stays empty unless EXPORT_COLOR_LABELS (off: you want no colour labels in
@@ -2196,35 +2216,43 @@ def write_plugin_data(conn: sqlite3.Connection, out_path: Path,
     append=True merges into an existing out_path instead of overwriting it -- keyed by
     (shootFolder, filename), so re-running the same shoot just refreshes its rows in place. Lets
     the ingest watcher accumulate many shoots into one pending TSV between Lightroom syncs,
-    instead of leaving one file per shoot for you to click through."""
-    rows: "dict[tuple, str]" = {}
-    order = []
+    instead of leaving one file per shoot for you to click through.
 
-    if append and Path(out_path).exists():
-        for line in Path(out_path).read_text(encoding="utf-8").splitlines():
-            if not line:
-                continue
-            parts = line.split("\t")
-            if len(parts) < 2:
-                continue
-            key = (parts[0], parts[1])
-            if not EXPORT_COLOR_LABELS and len(parts) > 2:
-                parts[2] = ""          # an older row's label never reaches Lightroom either
-            rows[key] = "\t".join(parts)
-            order.append(key)
-
+    Appending also skips photos whose row was queued before and hasn't changed since (plugin_exports):
+    one merged panorama landing in a shoot used to queue the whole shoot again. resend=True queues
+    them anyway. Returns how many rows are in the file."""
+    fresh: "dict[tuple, str]" = {}
     for key, caption, row in _plugin_photo_rows(conn, folders):
-        shoot_folder, filename = key
-        flat, _ = build_keywords(dict(row))
-        kws = "|".join(k.replace("|", "/").replace("\t", " ") for k in flat)
-        label = (row["color_label"] or "").replace("\t", " ") if EXPORT_COLOR_LABELS else ""
-        if key not in rows:
-            order.append(key)
-        rows[key] = f"{shoot_folder}\t{filename}\t{label}\t{kws}\t{caption}"
+        fresh[key] = plugin_line(key, caption, row)
+    out_path = Path(out_path)
+    if not append:
+        out_path.write_text("\n".join(fresh.values()) + "\n", encoding="utf-8")
+        return len(fresh)
 
-    lines = [rows[k] for k in order]
-    Path(out_path).write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return len(lines)
+    rows: "dict[tuple, str]" = {}
+    before = out_path.read_text(encoding="utf-8") if out_path.exists() else ""
+    for line in before.split("\n"):
+        parts = line.split("\t")
+        if len(parts) != 5:            # blank, or broken: one bad line makes the plug-in skip the file
+            continue
+        if not EXPORT_COLOR_LABELS:
+            parts[2] = ""              # an older row's label never reaches Lightroom either
+        rows[parts[0], parts[1]] = "\t".join(parts)
+
+    sent = {(r["folder"], r["filename"]): r["row_hash"] for r in conn.execute("SELECT * FROM plugin_exports")}
+    hashes = {key: hashlib.sha256(line.encode()).hexdigest() for key, line in fresh.items()}
+    for key, line in fresh.items():
+        if resend or key in rows or sent.get(key) != hashes[key]:
+            rows[key] = line
+    after = "\n".join(rows.values()) + "\n" if rows else ""
+    if after != before:                # an untouched file can't trip a sync that is reading it
+        out_path.write_text(after, encoding="utf-8")
+    # After the file, so a failed write is queued again next time.
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    conn.executemany("INSERT OR REPLACE INTO plugin_exports VALUES (?, ?, ?, ?)",
+                     [(*key, h, now) for key, h in hashes.items() if sent.get(key) != h])
+    conn.commit()
+    return len(rows)
 
 
 def cmd_export(args):
@@ -2246,7 +2274,8 @@ def cmd_export(args):
     n = export_csv(conn, csv_path)
     print(f"Wrote {n} rows to {csv_path}")
     if args.plugin_data:
-        m = write_plugin_data(conn, args.plugin_data, args.folder, append=args.plugin_data_append)
+        m = write_plugin_data(conn, args.plugin_data, args.folder, append=args.plugin_data_append,
+                              resend=args.plugin_data_resend)
         verb = "row(s) now in" if args.plugin_data_append else "row(s) to"
         print(f"{'Merged' if args.plugin_data_append else 'Wrote'} {m} {verb} {args.plugin_data}  (for the Lightroom AI-Cull plugin).")
     if args.xmp or args.xmp_dir:
@@ -3554,7 +3583,10 @@ def build_parser() -> argparse.ArgumentParser:
     e.add_argument("--plugin-data-append", action="store_true",
                    help="If --plugin-data's file already exists, merge new rows into it (keyed by "
                         "shoot folder + filename) instead of overwriting -- lets several runs pile "
-                        "up into one TSV for a single Lightroom sync.")
+                        "up into one TSV for a single Lightroom sync. Photos queued before and "
+                        "unchanged since are left out.")
+    e.add_argument("--plugin-data-resend", action="store_true",
+                   help="With --plugin-data-append, also queue photos that were queued before.")
     e.add_argument("--caption-repair", type=Path, metavar="TSV",
                    help="Write captions for the 29 Nov Lightroom repair. Respects --folder and "
                         "reads the database without updating it when used on its own.")

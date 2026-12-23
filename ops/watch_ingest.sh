@@ -9,6 +9,7 @@
 # by shoot-folder+filename, not overwritten) -- one Lightroom sync catches up everything instead
 # of clicking through one TSV per shoot. The plugin moves pending.tsv to applied/ once a full,
 # uncanceled sync finishes, so the next poll after that starts a fresh pending.tsv.
+# A shoot visited again only queues its new or changed photos (`plugin_exports` in the DB).
 #
 # $INBOX is mounted as its OWN narrow CIFS mount (//mycloud/Passport/AICullInbox), not the
 # share root -- Pictures/ is structurally unreachable through it, so a bug here can't touch the

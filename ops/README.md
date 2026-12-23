@@ -129,7 +129,7 @@ reads `ImportManifests/` directly and the container only needs its existing `Pic
   rewrites those in the new form *without* processing, when the number still matches the newest
   file (or the newest photo, with only non-photos newer since), the folder's photo count equals
   its rows in the DB and nothing in it is pending or retryable. Any other old marker is
-  processed, which appends that folder to `pending.tsv` again.
+  processed, which queues that folder's new or changed photos in `pending.tsv`.
 - **Failed photos.** `run` is called with `--retry-failed`. A photo that failed to tag is tried
   again on every poll, up to 4 tries in all (`MAX_ATTEMPTS` in `photo_cull.py`), and a folder
   with such photos stays unmarked, so the next poll comes back to it. A photo whose file changes
@@ -169,7 +169,11 @@ reads `ImportManifests/` directly and the container only needs its existing `Pic
 - `/mnt/Passport_AICullInbox/pending.tsv` accumulates every shoot processed since the last applied
   Lightroom sync (merged by shoot folder + filename, not overwritten) — one sync catches up
   everything. The plugin moves it to `applied/` once a full, uncanceled sync finishes, and the
-  next shoot starts a fresh `pending.tsv`. You can also regenerate a one-off combined TSV any time
+  next shoot starts a fresh `pending.tsv`. A shoot visited again, for instance because a merged
+  panorama landed in it, only queues photos that are new or whose caption or keywords changed since
+  they were last queued (`plugin_exports` in `trial.db`). To queue a whole folder again, run
+  `photo_cull.py export --plugin-data <pending.tsv> --plugin-data-append --plugin-data-resend
+  --folder <folder>`. You can also regenerate a one-off combined TSV any time
   with `photo_cull.py export --plugin-data ... --db trial_out/trial.db` (no `--folder`).
 
 ## Why polling instead of inotify
