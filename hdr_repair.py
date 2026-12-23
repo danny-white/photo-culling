@@ -26,7 +26,8 @@ import zlib
 import numpy as np
 import scipy.ndimage as ndi
 
-from hdr_merge import _encode_deflate_pred3_tile, fill_clipped_highlights
+from linear_dng import camera_profile
+from review.local_dng import built_locally
 
 _TYPE_SIZES = {1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 6: 1, 7: 1, 8: 2, 9: 4, 10: 8, 11: 4, 12: 8}
 
@@ -87,6 +88,230 @@ def _tag_vals(tags, endian: str, tag: int, default=None):
         v = struct.unpack(f"{endian}{2 * count}i", raw)
         return [v[2 * i] / (v[2 * i + 1] or 1) for i in range(count)]
     return raw
+
+
+def fill_clipped_highlights(
+    hdr_cam: np.ndarray,
+    unrecovered: np.ndarray,
+    neutral: list[float] | np.ndarray,
+    *,
+    floor_l: float = 1.0,
+    feather: float = 8.0,
+) -> int:
+    """Replace pixels clipped in every frame with neutral white matched to their surroundings.
+
+    Modifies hdr_cam in-place only where unrecovered is True, leaving all pixels with real
+    donor data untouched. Returns the number of pixels updated.
+    """
+    if not unrecovered.any():
+        return 0
+    n = np.maximum(np.asarray(neutral, dtype=np.float32), 0.05)
+    H, W = unrecovered.shape
+    min_l = float(max(1.0 / n.min(), 1.0))
+
+    if unrecovered.all():
+        hdr_cam[:] = float(max(floor_l, min_l)) * n
+        return int(H * W)
+
+    labels, _ = ndi.label(unrecovered)
+    slices = ndi.find_objects(labels)
+    pad = max(12, int(np.ceil(feather)) + 4)
+    updated = 0
+
+    for comp_id, sl in enumerate(slices, start=1):
+        if sl is None:
+            continue
+        sy, sx = sl
+        y0, y1 = max(0, sy.start - pad), min(H, sy.stop + pad)
+        x0, x1 = max(0, sx.start - pad), min(W, sx.stop + pad)
+
+        comp = labels[y0:y1, x0:x1] == comp_id
+        unrec_sub = unrecovered[y0:y1, x0:x1]
+        patch = hdr_cam[y0:y1, x0:x1]
+
+        ring = ndi.binary_dilation(comp, iterations=3) & ~unrec_sub
+        if ring.any():
+            ring_wb = patch[ring] / n
+            level = max(float(np.percentile(ring_wb.max(axis=-1), 99)), min_l)
+        else:
+            level = float(max(floor_l, min_l))
+
+        neutral_fill = (level * n).astype(np.float32)
+        if feather > 0 and (~unrec_sub).any():
+            dist, inds = ndi.distance_transform_edt(unrec_sub, return_indices=True)
+            nearest = patch[inds[0], inds[1]]
+            nearest_wb_max = (nearest / n).max(axis=-1)
+            # Feather inward only from bright highlight neighbors; keep a crisp white edge
+            # next to dark silhouettes (roofs, branches, horizons) or tiny specular glints.
+            sky_frac = np.clip((nearest_wb_max / max(level, 1e-6) - 0.35) / 0.35, 0.0, 1.0)
+            eff_feather = min(float(feather), max(1.0, float(dist[comp].max()) * 0.5))
+            t = np.clip(dist / eff_feather, 0.0, 1.0)
+            t = t * t * (3.0 - 2.0 * t)
+            eff_t = (1.0 - (1.0 - t) * sky_frac).astype(np.float32)
+            blended = nearest * (1.0 - eff_t[..., None]) + neutral_fill * eff_t[..., None]
+            patch[comp] = blended[comp]
+        else:
+            patch[comp] = neutral_fill
+        updated += int(comp.sum())
+
+    return updated
+
+
+def _encode_deflate_pred3_tile(tile_f16_be: np.ndarray) -> bytes:
+    """Encode a tile [th, tw, 3] big-endian float16 with Adobe Tech Note 3 Predictor=3 (stride=3) + Deflate."""
+    th, tw, c = tile_f16_be.shape
+    b_u8 = tile_f16_be.view(np.uint8).reshape(th, tw * c, 2)
+    shuf = np.concatenate([b_u8[:, :, 0], b_u8[:, :, 1]], axis=1)  # MSB plane then LSB plane per row
+    diff = shuf.copy()
+    diff[:, c:] = (shuf[:, c:].astype(np.int16) - shuf[:, :-c].astype(np.int16)) & 0xFF
+    return zlib.compress(diff.tobytes(), level=5)
+
+
+def write_compressed_float16_dng(
+    out_path: Path,
+    hdr_f32: np.ndarray,
+    ref: FrameInfo,
+    tile_size: int = 512,
+):
+    """Write a DNG 1.4 tiled 16-bit IEEE float Linear Raw DNG (Deflate + Predictor=3, lossless)."""
+    H, W, C = hdr_f32.shape
+    assert C == 3
+
+    prof = camera_profile(ref.make, ref.model, ref.rgb_xyz_matrix)
+    unique_model = prof["unique_model"]
+    cm1, cm2, cal = prof["cm1"], prof["cm2"], prof["cal"]
+
+    # Convert to big-endian float16 (required by TIFF Tech Note 3 Predictor=3) and pad to tile grid
+    tw = th = tile_size
+    nx = (W + tw - 1) // tw
+    ny = (H + th - 1) // th
+    pad_w = nx * tw - W
+    pad_h = ny * th - H
+    f16_be = np.clip(hdr_f32, -1.0, 65000.0).astype(">f2")
+    if pad_h or pad_w:
+        f16_be = np.pad(f16_be, ((0, pad_h), (0, pad_w), (0, 0)), mode="edge")
+
+    tiles_in = [
+        f16_be[ty * th:(ty + 1) * th, tx * tw:(tx + 1) * tw]
+        for ty in range(ny)
+        for tx in range(nx)
+    ]
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        tiles_cmp = list(ex.map(_encode_deflate_pred3_tile, tiles_in))
+    n_tiles = len(tiles_cmp)
+
+    entries = []
+    def add_short(tag, vals):
+        vals = [vals] if isinstance(vals, int) else list(vals)
+        entries.append((tag, 3, len(vals), struct.pack(f"<{len(vals)}H", *vals)))
+    def add_long(tag, vals):
+        vals = [vals] if isinstance(vals, int) else list(vals)
+        entries.append((tag, 4, len(vals), struct.pack(f"<{len(vals)}I", *vals)))
+    def add_byte(tag, vals):
+        entries.append((tag, 1, len(vals), bytes(vals)))
+    def add_ascii(tag, s: str):
+        b = s.encode("ascii", errors="replace") + b"\x00"
+        entries.append((tag, 2, len(b), b))
+    def add_rational(tag, vals):
+        b = b"".join(struct.pack("<II", int(round(v * 1000000)), 1000000) for v in vals)
+        entries.append((tag, 5, len(vals), b))
+    def add_srational(tag, vals):
+        b = b"".join(struct.pack("<ii", int(round(v * 10000)), 10000) for v in vals)
+        entries.append((tag, 10, len(vals), b))
+
+    add_long(254, 0)                            # NewSubfileType = full-res
+    add_long(256, W)                            # ImageWidth
+    add_long(257, H)                            # ImageLength
+    add_short(258, [16, 16, 16])                # BitsPerSample
+    add_short(259, 8)                           # Compression = Adobe Deflate
+    add_short(262, 34892)                       # PhotometricInterpretation = Linear Raw
+    add_ascii(271, ref.make)                    # Make
+    add_ascii(272, ref.model)                   # Model
+    add_short(274, 1)                           # Orientation = Horizontal (normal)
+    add_short(277, 3)                           # SamplesPerPixel = 3
+    add_short(284, 1)                           # PlanarConfiguration = Chunky
+    add_short(317, 3)                           # Predictor = Floating Point Horizontal Differencing
+    add_long(322, tw)                           # TileWidth
+    add_long(323, th)                           # TileLength
+    add_long(324, [0] * n_tiles)                # TileOffsets (patched below)
+    add_long(325, [len(t) for t in tiles_cmp])  # TileByteCounts
+    add_short(339, [3, 3, 3])                   # SampleFormat = IEEE Floating Point
+    add_byte(50706, [1, 4, 0, 0])               # DNGVersion = 1.4.0.0
+    add_byte(50707, [1, 4, 0, 0])               # DNGBackwardVersion = 1.4.0.0
+    add_ascii(50708, unique_model)              # UniqueCameraModel
+    add_rational(50714, [0.0, 0.0, 0.0])        # BlackLevel = 0 0 0
+    add_long(50717, [1, 1, 1])                  # WhiteLevel = 1 1 1 (float nominal white)
+    add_srational(50721, cm1)                   # ColorMatrix1 (StdA)
+    add_srational(50722, cm2)                   # ColorMatrix2 (D65)
+    add_srational(50723, cal)                   # CameraCalibration1
+    add_srational(50724, cal)                   # CameraCalibration2
+    add_rational(50728, ref.as_shot_neutral)    # AsShotNeutral
+    add_srational(50730, [prof["exposure"]])    # BaselineExposure: what the camera's RAWs get
+    add_rational(50734, [1.0])                  # LinearResponseLimit
+    add_short(50778, 17)                        # CalibrationIlluminant1 = StdA
+    add_short(50779, 21)                        # CalibrationIlluminant2 = D65
+
+    entries.sort(key=lambda x: x[0])
+
+    ifd_offset = 8
+    ifd_size = 2 + 12 * len(entries) + 4
+    data_cursor = ifd_offset + ifd_size
+    if data_cursor % 2:
+        data_cursor += 1
+
+    ext_offsets = {}
+    for tag, ttype, count, payload in entries:
+        if len(payload) > 4:
+            ext_offsets[tag] = data_cursor
+            data_cursor += len(payload)
+            if data_cursor % 2:
+                data_cursor += 1
+
+    if data_cursor % 4:
+        data_cursor += 4 - (data_cursor % 4)
+    tile_offsets = []
+    cur = data_cursor
+    for t in tiles_cmp:
+        tile_offsets.append(cur)
+        cur += len(t)
+
+    entries = [
+        (tag, ttype, count, struct.pack(f"<{n_tiles}I", *tile_offsets) if tag == 324 else payload)
+        for (tag, ttype, count, payload) in entries
+    ]
+
+    with built_locally(out_path) as local:
+        with open(local, "wb") as f:
+            f.write(struct.pack("<2sHI", b"II", 42, ifd_offset))
+            f.write(struct.pack("<H", len(entries)))
+            for tag, ttype, count, payload in entries:
+                if len(payload) <= 4:
+                    f.write(struct.pack("<HHI", tag, ttype, count) + payload + b"\x00" * (4 - len(payload)))
+                else:
+                    f.write(struct.pack("<HHII", tag, ttype, count, ext_offsets[tag]))
+            f.write(struct.pack("<I", 0))
+            if f.tell() % 2:
+                f.write(b"\x00")
+            for tag, ttype, count, payload in entries:
+                if len(payload) > 4:
+                    assert f.tell() == ext_offsets[tag]
+                    f.write(payload)
+                    if f.tell() % 2:
+                        f.write(b"\x00")
+            while f.tell() < data_cursor:
+                f.write(b"\x00")
+            for t in tiles_cmp:
+                f.write(t)
+
+        # Copy camera/lens/exposure/GPS EXIF from reference RAW, preserving Orientation=1
+        subprocess.run([
+            "exiftool", "-overwrite_original",
+            "-TagsFromFile", str(ref.path),
+            "-EXIF:all", "-GPS:all",
+            "-Orientation#=1",
+            "-Software=CullingBay GPU HDR v2",
+            str(local),
+        ], check=True, stdout=subprocess.DEVNULL)
 
 
 def read_dng_meta(data: bytes) -> DngMeta:

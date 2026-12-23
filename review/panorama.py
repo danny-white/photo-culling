@@ -141,7 +141,7 @@ def enqueue(directory, rowid, revision, included, full):
 
 
 def render(db, inbox, job, stitch, cache_dir):
-    from merge_pipeline import publish_staged
+    from merge_pipeline import VERSIONS, publish_staged
     record = lookup(db, job["id"])
     ids = validate(record, job, inbox)
     folder = Path(record["folder"])
@@ -166,8 +166,8 @@ def render(db, inbox, job, stitch, cache_dir):
             info = tmp.stat()
             db.execute("UPDATE images SET size=?, mtime=? WHERE rowid=?",
                        (info.st_size, info.st_mtime, job["id"]))
-            db.execute("""UPDATE merges SET stats_json=?,created_at=?,version='pano-v4'
-                          WHERE id=?""", (json.dumps(stats), new_revision(), record["id"]))
+            db.execute("UPDATE merges SET stats_json=?,created_at=?,version=? WHERE id=?",
+                       (json.dumps(stats), new_revision(), VERSIONS["pano"], record["id"]))
             retire_duplicates(db, staged, record["id"])
         publish_staged(db, tmp, staged, update)
         for edge in previews.SIZES.values():

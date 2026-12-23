@@ -1,16 +1,13 @@
-"""Panorama stitching with Hugin: control points, alignment and enblend seams -> 16-bit linear DNG.
+"""Panorama stitching: Hugin aligns the frames and picks the seams, pano_render makes the pixels.
 
-Replaces pano_merge's OpenCV stitcher (DAN-474), which hitched at seams, left horizons tilted and
-dropped heavily overlapping frames. pano_merge still provides the RAW decoder, the EXIF readers and
-the DNG writer, and is the fallback in merge_pipeline if this fails.
-
-  1. Decode the ARWs camera-native linear (locked white balance, EXIF exposure), then apply Sony's
-     distortion profile at the strength the camera records (knots / 2^14 over the half-diagonal).
-  2. Hugin aligns on 16-bit gamma previews: cpfind -> cpclean -> yaw/pitch/roll plus one shared
-     field of view (weakly connected frames placed from their neighbours) -> photometric fit ->
-     level the sweep -> pick the projection.
-  3. The same project renders the linear frames with a linear response. Every frame is kept.
-     enblend picks the seams on the previews and reuses them for the linear blend.
+  1. Decode the RAWs camera-native linear, with the exposure and lens corrections the camera recorded.
+  2. Hugin aligns half-size previews: cpfind -> cpclean -> yaw/pitch/roll plus one shared field of
+     view (weakly connected frames placed from their neighbours) -> level -> pick the projection.
+  3. enblend picks the seams on the previews. What still doesn't meet along them is measured and
+     taken out with small local shifts.
+  4. Every full-size frame is resampled once and blended along those seams. Nothing is clipped.
+  5. Lossless 16-bit linear DNG (linear_dng). A panorama that doesn't line up is an error: its frames
+     are kept as they are.
 
 Needs Hugin's command-line tools and enblend on PATH (Debian: hugin-tools, enblend). Set HUGIN_ENV
 to a shell file to source first, e.g. a user-local Hugin build's env.sh.
@@ -24,9 +21,7 @@ import shlex
 import shutil
 import subprocess
 import tempfile
-import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -34,10 +29,16 @@ import numpy as np
 TOOLS = ("pto_gen", "cpfind", "cpclean", "pto_var", "autooptimiser", "pano_modify", "nona", "enblend")
 DIST_DIV = 16384.0  # Sony DistortionCorrParams are in units of 2^-14
 WEAK_CPS = 8        # a frame with fewer control points than this only gets its yaw fitted
+LOCAL_REACH = 160   # local alignment fades out over about this many preview pixels from a seam
 FOV_TOL = 0.06      # the fitted field of view may differ this much from the lens value
-MAX_ROLL = 25.0     # handheld single-row sweeps stay within a few degrees of roll
+FOV_LIMIT = 0.3     # further off than this, the matches follow something that moved: 0.16 in real sweeps
+MAX_ROLL = 12       # degrees between the most and least rolled frame: 5 in real sweeps
+MIN_VIEW = 1.4      # a sweep shows at least this many frames' worth: bursts reach 1.33, real sweeps start at 1.46
+MAX_ERROR = 0.012   # median control-point error, as a fraction of the frame width
+MAX_MISMATCH = 0.12 # share of the seams along which two frames may show different things: 0.04 in real sweeps
+MAX_JOIN = 6        # median register error along the seams after local alignment, in output pixels
 TOOL_TIMEOUT = 1200
-DECODE_WORKERS = 3  # each decode holds a half-size float frame and its remap maps
+ENCODE_WORKERS = 4
 
 
 def _env_prefix() -> str:
@@ -87,28 +88,88 @@ def cps_per_image(text: str) -> list[int]:
     return cnt
 
 
+def control_points(text: str) -> np.ndarray:
+    """Rows of image n, image N, x, y, X, Y for the normal control points of a Hugin project."""
+    rows = []
+    for line in text.splitlines():
+        if line.startswith("c ") and re.search(r" t0\b", line):
+            rows.append([float(re.search(rf" {k}([-\d.e+]+)", line).group(1)) for k in "nNxyXY"])
+    return np.array(rows).reshape(-1, 6)
+
+
+def alignment_error(text: str) -> tuple[float, float]:
+    """Median and 90th percentile distance between matched points, as fractions of the frame width."""
+    from pano_render import rotation
+    im, cp = pto_images(text), control_points(text)
+    line = next(line for line in text.splitlines() if line.startswith("i "))
+    w, h = (int(re.search(rf" {k}(\d+)", line).group(1)) for k in "wh")
+    f = w / 2 / math.tan(math.radians(im[0]["v"]) / 2)
+    turn = np.array([rotation(d["y"], d["p"], d["r"]) for d in im])
+
+    def rays(k, xy):
+        v = np.c_[(xy - [(w - 1) / 2, (h - 1) / 2]) / f, np.ones(len(xy))]
+        return np.einsum("nij,nj->ni", turn[k.astype(int)], v / np.linalg.norm(v, axis=1, keepdims=True))
+
+    if not len(cp):
+        return math.inf, math.inf
+    d = np.linalg.norm(rays(cp[:, 0], cp[:, 2:4]) - rays(cp[:, 1], cp[:, 4:6]), axis=1) * f / w
+    return float(np.median(d)), float(np.percentile(d, 90))
+
+
+def level(turns: np.ndarray) -> np.ndarray:
+    """The rotation that makes a sweep level and centred, from its camera-to-panorama rotations (n, 3, 3).
+
+    A level sweep keeps every camera's sideways axis in the horizontal plane. That says it all for a
+    wide sweep, however far up it looks. The sideways axes of a narrow or vertical one all point the
+    same way, and Hugin's own levelling then turned the view to the zenith. So this also expects the
+    cameras to look roughly ahead, which counts for more the less the sideways axes agree."""
+    side, up, ahead = turns[:, :, 0], -turns[:, :, 1], turns[:, :, 2]
+    mean = best = up.mean(0)
+    for _ in range(20):
+        wobble = max(float(((side @ best) ** 2).mean()), math.radians(.5) ** 2)
+        _, axes = np.linalg.eigh(side.T @ side / wobble + ahead.T @ ahead / len(turns) / .25 ** 2)
+        best = axes[:, 0] * (1 if axes[:, 0] @ mean > 0 else -1)
+    front = ahead.mean(0) - best * (ahead.mean(0) @ best)
+    if np.linalg.norm(front) < .2:      # all the way round
+        front = ahead[len(turns) // 2] - best * (ahead[len(turns) // 2] @ best)
+    front /= np.linalg.norm(front)
+    return np.array([np.cross(-best, front), -best, front])
+
+
+def levelled(im: list[dict]) -> list[tuple[float, float, float]]:
+    """Each frame's (yaw, pitch, roll) in degrees after levelling, with the sweep's middle at yaw 0."""
+    from pano_render import rotation
+    turns = np.array([rotation(d["y"], d["p"], d["r"]) for d in im])
+    return [tuple(math.degrees(v) for v in (math.atan2(t[0, 2], t[2, 2]), -math.asin(min(max(t[1, 2], -1), 1)),
+                                            math.atan2(t[1, 0], t[1, 1]))) for t in level(turns) @ turns]
+
+
+def view_growth(turned, hfov: float, w: int, h: int) -> float:
+    """How much a panorama shows, in frames: 1 for the same view over and over."""
+    from pano_render import rotation
+    f = .5 / math.tan(math.radians(hfov) / 2)
+    reach = math.degrees(math.atan(math.hypot(.5, h / w / 2) / f))
+    yaws, pitches, _ = zip(*turned)
+    y, p = np.meshgrid(np.radians(np.linspace(min(yaws) - 1.5 * reach, max(yaws) + 1.5 * reach, 500)),
+                       np.radians(np.linspace(max(min(pitches) - reach, -90), min(max(pitches) + reach, 90), 300)))
+    rays = np.stack([np.sin(y) * np.cos(p), -np.sin(p), np.cos(y) * np.cos(p)]).reshape(3, -1)
+    area = np.cos(p).ravel()
+    seen, single = np.zeros(area.shape, bool), []
+    for angles in turned:
+        x, down, z = rotation(*angles).T @ rays
+        inside = (z > 0) & (np.abs(x * f) <= .5 * z) & (np.abs(down * f) <= h / w / 2 * z)
+        seen |= inside
+        single.append(area[inside].sum())
+    return float(area[seen].sum() / np.mean(single))
+
+
 def choose_projection(text: str) -> int:
-    """0 = rectilinear (narrow panoramas, or tilted-up architecture up to 110 deg), else 1 = cylindrical."""
+    """0 = rectilinear (narrow panoramas, or tilted-up architecture up to 110 deg), else 2 = spherical,
+    which stretches the top and bottom of tall sweeps less than a cylinder does."""
     im = pto_images(text)
     yaw, pitch = [d["y"] for d in im], [d["p"] for d in im]
     hfov = (max(yaw) - min(yaw)) + im[0]["v"]
-    return 0 if hfov <= 75 or (hfov <= 110 and abs(float(np.mean(pitch))) >= 10) else 1
-
-
-def sweep_tilt_deg(text: str) -> float | None:
-    """Roll (deg) that makes pitch constant along the sweep, or None for multi-row or short sets.
-    Hugin's straighten levels by the cameras' mean up vector, so handheld roll leaves the sweep
-    plane tilted and the horizon slopes. People pan about a vertical axis, so a single-row sweep
-    should have constant pitch (the same idea as OpenCV's wave correction)."""
-    im = pto_images(text)
-    if len(im) < 3:
-        return None
-    y = np.radians([d["y"] for d in im])
-    p = np.radians([d["p"] for d in im])
-    k, c = np.polyfit(y, p, 1)
-    if np.degrees(np.std(p - (k * y + c))) > 2.0:  # multi-row: leave it to Hugin
-        return None
-    return float(np.degrees(k))
+    return 0 if hfov <= 75 or (hfov <= 110 and abs(float(np.mean(pitch))) >= 10) else 2
 
 
 def weak_frame_positions(im: list[dict], weak: list[int]) -> dict[int, tuple[float, float, float]]:
@@ -164,6 +225,10 @@ def robust_align(run: _Run, hfov0: float) -> dict:
     cps = cps_per_image(run.text("c.pto"))
     n = len(cps)
     weak = [k for k in range(1, n) if cps[k] < WEAK_CPS]  # image 0 is the anchor
+    lost = [k + 1 for k in range(n) if not cps[k]]
+    if lost:
+        # Its place would be a guess, and a guess is no reason to give up the original.
+        raise RuntimeError(f"nothing links frame {', '.join(map(str, lost))} of {n} to the others")
     excl = "".join(f",!y{k},!p{k},!r{k}" for k in weak)
 
     def fit(src: str, opt: str):
@@ -178,6 +243,8 @@ def robust_align(run: _Run, hfov0: float) -> dict:
 
     fit("c.pto", "y,p,r,v")
     v_fit = pto_images(run.text("c5.pto"))[0]["v"]
+    if abs(v_fit / hfov0 - 1) > FOV_LIMIT:
+        raise RuntimeError(f"not one scene: the matches would need a lens {hfov0 / v_fit:.2f} times as long")
     fov_reset = abs(v_fit / hfov0 - 1) > FOV_TOL
     if fov_reset:
         run(f"pto_var --set v={hfov0:.4f} -o c_fov.pto c.pto")
@@ -186,33 +253,18 @@ def robust_align(run: _Run, hfov0: float) -> dict:
         pos = weak_frame_positions(pto_images(run.text("c5.pto")), weak)
         sets = ",".join(f"y{k}={y:.4f},p{k}={p:.4f},r{k}={r:.4f}" for k, (y, p, r) in pos.items())
         run(f"pto_var --set {sets} -o c6.pto c5.pto")
-        yaw_only = ",".join(f"y{k}" for k in weak if cps[k] > 0)
-        if yaw_only:
-            run(f"pto_var --opt {yaw_only} -o c7.pto c6.pto")
-            run("autooptimiser -n -o c5.pto c7.pto")
-        else:
-            shutil.copy(run.work / "c6.pto", run.work / "c5.pto")
-    max_roll = max(abs(d["r"]) for d in pto_images(run.text("c5.pto")))
-    if max_roll > MAX_ROLL:
-        raise RuntimeError(f"alignment diverged: frame roll up to {max_roll:.0f} deg")
+        run(f"pto_var --opt {','.join(f'y{k}' for k in weak)} -o c7.pto c6.pto")
+        run("autooptimiser -n -o c5.pto c7.pto")
+    # Roll says nothing before levelling: it is relative to the first frame, so a sound two-row sweep
+    # that starts pitched up "rolls" 35 degrees. What the control points disagree by does.
+    error = alignment_error(run.text("c5.pto"))
+    if error[0] > MAX_ERROR:
+        raise RuntimeError(f"alignment failed: control points are {error[0]:.4f} of the frame width apart")
     return {"cps_per_frame": cps, "weak_frames": weak, "fov_fit_ratio": round(v_fit / hfov0, 4),
-            "fov_reset_to_lens": fov_reset}
+            "fov_reset_to_lens": fov_reset, "align_error": [round(e, 6) for e in error]}
 
 
-def level_sweep(run: _Run, src: str, dst: str) -> float:
-    """Apply sweep_tilt_deg as a global roll (two passes, since the roll also nudges the yaws)."""
-    shutil.copy(run.work / src, run.work / dst)
-    total = 0.0
-    for _ in range(2):
-        r = sweep_tilt_deg(run.text(dst))
-        if r is None or abs(r) < 0.02:
-            break
-        run(f"pano_modify --rotate=0,0,{r:.4f} -o {dst} {dst}")
-        total += r
-    return total
-
-
-def stitch_panorama_dng(arw_paths: list[Path], out_dng: Path, half_size: bool = True) -> dict:
+def stitch_panorama_dng(arw_paths: list[Path], out_dng: Path, half_size: bool = False) -> dict:
     """Stitch frames in shot order into a 16-bit linear DNG and return JSON-serializable stats."""
     if len(arw_paths) < 2:
         raise ValueError("Need at least two frames for a panorama")
@@ -233,118 +285,220 @@ def _stitch(arw_paths: list[Path], out_dng: Path, work: Path, half_size: bool) -
     import cv2
     import rawpy
 
-    import pano_merge as pm
+    import linear_dng
+    import pano_render as pr
+    from review.panorama import safe_crop
 
     t0 = time.perf_counter()
     run = _Run(work)
-    lens = pm.read_sony_lens_and_exif(arw_paths[0])
-    ev = pm.read_exif_exposure_multipliers(arw_paths)
-    with rawpy.imread(str(arw_paths[len(arw_paths) // 2])) as r0:
-        wb = list(r0.camera_whitebalance)
+    frames = pr.read_frames(arw_paths)
+    make, model = frames[0].make, frames[0].model
+    base = len(frames) // 2
+    with rawpy.imread(str(arw_paths[base])) as raw:
+        wb = raw.camera_whitebalance
+        xyz_to_cam = np.array(raw.rgb_xyz_matrix[:3, :3], float)
+    neutral = np.array([wb[1] / wb[0], 1.0, wb[1] / wb[2]])
+    reference = float(np.median([f.exposure for f in frames]))
 
-    maps: dict = {}
-    maps_lock = threading.Lock()
-
-    def decode(i: int):
-        """Write lin_<i>.tif (linear RGB + valid-pixel alpha); return its 99.9th percentile and colour info."""
-        lin, _, info = pm.decode_arw_camera_native(arw_paths[i], None, None, locked_wb=wb, ev_mult=ev[i],
-                                                   half_size=half_size, preview=False)
-        h, w = lin.shape[:2]
-        with maps_lock:
-            if (w, h) not in maps:
-                mx, my = undistort_maps(w, h, lens["dist_knots"])
-                # The correction pulls the corners in from past the sensor edge: mask those pixels.
-                valid = ((mx >= 0) & (mx <= w - 1) & (my >= 0) & (my <= h - 1)).astype(np.float32)
-                maps[(w, h)] = (mx, my, valid)
-            mx, my, valid = maps[(w, h)]
-        lin = cv2.remap(lin, mx, my, cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
-        cv2.imwrite(str(work / f"lin_{i:03d}.tif"), np.dstack([lin[..., ::-1], valid]).astype(np.float32))
-        return float(np.percentile(lin.max(axis=-1), 99.9)), info, (w, h)
-
-    with ThreadPoolExecutor(min(DECODE_WORKERS, len(arw_paths)) if half_size else 1) as ex:
-        decoded = list(ex.map(decode, range(len(arw_paths))))
-    maps.clear()
-    w, h = decoded[0][2]
-    color_info = decoded[len(decoded) // 2][1]
-    # Alignment previews share one gain, set by the brightest frame so none clips: clipping skews
-    # the photometric fit, which is then applied to the linear render.
-    gain = 0.97 / max(max(d[0] for d in decoded), 1e-4)
+    # Decode once. The full frames wait on disk; alignment and seams use half-size copies.
+    flip = pr.common_flip(frames)
+    greens, recovered = [], []
+    size = None
+    for i, frame in enumerate(frames):
+        rgb, touched = pr.decode(frame.path, frame.lens, neutral, flip)
+        recovered.append(touched)
+        rgb *= reference / frame.exposure
+        h, w = rgb.shape[0] // 2 * 2, rgb.shape[1] // 2 * 2
+        half = cv2.resize(rgb[:h, :w], (w // 2, h // 2), interpolation=cv2.INTER_AREA)
+        size = size or half.shape[1::-1]
+        if half.shape[1::-1] != size:
+            raise RuntimeError("the frames differ in size")
+        np.save(work / f"cam_{i:03d}.npy", (half if half_size else rgb[:h, :w]).astype(np.float16))
+        np.save(work / f"half_{i:03d}.npy", half)
+        greens.append(float(np.percentile(half[::8, ::8, 1], 90)))
+        del rgb, half
+    w, h = size
+    # One tone curve for every preview, without a hard clip: exposure is already level between
+    # frames, so whatever differs at a seam is really different.
+    knee = max(float(np.median(greens)), 1e-4)
     names = []
-    for i in range(len(arw_paths)):
-        bgra = cv2.imread(str(work / f"lin_{i:03d}.tif"), cv2.IMREAD_UNCHANGED)
-        bgra[..., :3] = np.clip(bgra[..., :3] * gain, 0, 1) ** (1 / 2.2)
-        # OpenCV compresses 16-bit TIFFs by default, which took four times as long to write.
-        cv2.imwrite(str(work / f"prev_{i:03d}.tif"), (bgra * 65535).astype(np.uint16),
-                    [cv2.IMWRITE_TIFF_COMPRESSION, 1])
+    for i, frame in enumerate(frames):
+        mx, my = undistort_maps(w, h, frame.lens.dist)
+        valid = ((mx >= 0) & (mx <= w - 1) & (my >= 0) & (my <= h - 1)).astype(np.float32)
+        half = np.load(work / f"half_{i:03d}.npy")
+        (work / f"half_{i:03d}.npy").unlink()
+        half = np.maximum(cv2.remap(half, mx, my, cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE), 0)
+        half = (half / (half + knee)) ** (1 / 2.2)
         names.append(f"prev_{i:03d}.tif")
-        del bgra
+        # OpenCV compresses 16-bit TIFFs by default, which took four times as long to write.
+        cv2.imwrite(str(work / names[-1]), (np.dstack([half[..., ::-1], valid]) * 65535).astype(np.uint16),
+                    [cv2.IMWRITE_TIFF_COMPRESSION, 1])
     decode_s = time.perf_counter() - t0
 
-    f_px = lens["focal_35mm"] / 36.0 * max(w, h)
+    f_px = frames[0].lens.focal_35mm / 36.0 * max(w, h)
     hfov = math.degrees(2 * math.atan(w / 2 / f_px))
     run(f"pto_gen -p 0 -f {hfov:.4f} -o a.pto {' '.join(names)}")
     run("cpfind --multirow --sieve2size=10 -o b.pto a.pto")
     run("cpclean -o c.pto b.pto")
     align_info = robust_align(run, hfov)
-    run("autooptimiser -m -l -s -o d.pto c5.pto")
-    level_roll = level_sweep(run, "d.pto", "d1.pto")
-    run(f"pano_modify --projection={choose_projection(run.text('d1.pto'))} --fov=AUTO --canvas=AUTO "
-        "--crop=AUTOOUTSIDE -o e.pto d1.pto")
+    # No photometric fit (-m): exposure, vignetting and white balance are known. Fitting them gave
+    # single frames a colour cast.
+    turned = levelled(pto_images(run.text("c5.pto")))
+    rolls = [r for _, _, r in turned]
+    if max(rolls) - min(rolls) > MAX_ROLL:
+        raise RuntimeError(f"not one scene: the frames would be rolled {max(rolls) - min(rolls):.0f} degrees apart")
+    view = view_growth(turned, pto_images(run.text("c5.pto"))[0]["v"], w, h)
+    if view < MIN_VIEW:
+        # Someone moving through a burst turned up twice, and the other moments would be lost.
+        raise RuntimeError(f"not a sweep: together the frames show only {view:.2f} times what one does")
+    # Wide sweeps come out as level as Lightroom's, within 0.05 degrees. An extra correction for
+    # sweeps whose pitch drifts tilted level scenes.
+    run("pto_var --set " + ",".join(f"y{i}={y:.6f},p{i}={p:.6f},r{i}={r:.6f}" for i, (y, p, r) in enumerate(turned))
+        + " -o l.pto c5.pto")
+    run("autooptimiser -s -o d.pto l.pto")
+    run(f"pano_modify --projection={choose_projection(run.text('d.pto'))} --fov=AUTO --canvas=AUTO "
+        "--crop=AUTOOUTSIDE -o e.pto d.pto")
     align_s = time.perf_counter() - t0 - decode_s
 
-    # Same geometry and photometrics for the linear frames. Rt1 = linear response, and the EMoR
-    # coefficients the photometric fit set are zeroed, or nona applies that curve to the output.
-    out_line = lambda t: re.sub(r'(?m)^(p .*?) n"[^"]*"', r'\1 n"TIFF_m c:NONE r:CROP"', t)
-    e = run.text("e.pto")
-    lin, n = re.subn(r'n"[^"]*prev_(\d+)\.tif"', lambda m: f'Rt1 n"{work}/lin_{m.group(1)}.tif"', e)
-    if n != len(names):
-        raise RuntimeError("frame name swap failed")
-    lin = re.sub(r" Ra[-0-9.e]+ Rb[-0-9.e]+ Rc[-0-9.e]+ Rd[-0-9.e]+ Re[-0-9.e]+", " Ra0 Rb0 Rc0 Rd0 Re0", lin)
-    (work / "lin.pto").write_text(out_line(lin))
-    (work / "prev.pto").write_text(out_line(e))
-    # Seams are chosen on the gamma previews (same geometry, so identical layer crops) and reused
-    # for the linear blend. Chosen on linear data, enblend's seam cost ignores the shadows and
-    # over-weights highlights, which ghosted a skier and stepped a surf line in testing.
+    project = run.text("e.pto")
+    (work / "prev.pto").write_text(re.sub(r'(?m)^(p .*?) n"[^"]*"', r'\1 n"TIFF_m c:NONE r:CROP"', project))
     run("nona -m TIFF_m -o P_ prev.pto")
     run("enblend --save-masks=mask-%n.tif P_*.tif")  # no --output: masks only
-    for f in work.glob("P_*.tif"):
-        f.unlink()
-    for f in work.glob("prev_*.tif"):
-        f.unlink()
-    run("nona -m TIFF_m -o L_ lin.pto")
-    for f in work.glob("lin_*.tif"):
-        f.unlink()
-    run("enblend --load-masks=mask-%n.tif -o pano_lin.tif L_*.tif")
-    for f in work.glob("L_*.tif"):
-        f.unlink()
-    blend_s = time.perf_counter() - t0 - decode_s - align_s
+    for name in names:
+        (work / name).unlink()
+    seam_canvas = pr.read_canvas(project)
+    k = 1 if half_size else 2
+    canvas = seam_canvas.scaled(k)
+    W, H = canvas.right - canvas.left, canvas.bottom - canvas.top
+    owners, layers = owner_map(work, seam_canvas, len(frames))
+    mismatch = pr.seam_mismatch(layers, owners)
+    if mismatch > MAX_MISMATCH:
+        raise RuntimeError(f"not one scene: the frames show different things along {mismatch:.0%} of the seams")
+    # Small local shifts take out what one global fit cannot: parallax and lens residue.
+    shifts = pr.LocalShifts(pr.seam_errors(layers, pr.seam_points(owners, 1, 40), linear=False), reach=LOCAL_REACH)
+    del layers
+    seam_s = time.perf_counter() - t0 - decode_s - align_s
 
-    pano = cv2.imread(str(work / "pano_lin.tif"), cv2.IMREAD_UNCHANGED)
-    alpha = pano[..., 3] > 0 if pano.shape[-1] == 4 else None
-    pano = pano[..., 2::-1]  # BGR(A) view. The DNG writer clips one strip at a time.
-    if alpha is not None:
-        pano[~alpha] = 0
-    pm.write_linear_dng_16bit(out_dng, pano, arw_paths[len(arw_paths) // 2], color_info)
-    m = re.search(r"(?m)^p f(\d+) w(\d+) h(\d+) v([\d.]+)", lin)
-    proj = {"0": "rectilinear", "1": "cylindrical", "2": "equirectangular"}.get(m.group(1), m.group(1))
-    from PIL import Image
-    from review.panorama import safe_crop
-    h, w = pano.shape[:2]
-    crop = safe_crop(alpha) if alpha is not None else None
+    images = pto_images(project)
+    warped, top, coverage = [], 0.0, np.zeros((H, W), np.uint8)
+    for i, (frame, im) in enumerate(zip(frames, images, strict=True)):
+        cam = np.load(work / f"cam_{i:03d}.npy").astype(np.float32)
+        (work / f"cam_{i:03d}.npy").unlink()
+        rot = pr.rotation(im["y"], im["p"], im["r"])
+        box = pr.frame_box(canvas, rot, images[0]["v"], cam.shape[1], cam.shape[0])
+        rgb, valid = pr.warp(cam, frame.lens, canvas, rot, images[0]["v"], box,
+                             lambda x, y, i=i: [k * v for v in shifts.at(i, (x + 0.5) / k - 0.5, (y + 0.5) / k - 0.5)])
+        top = max(top, float(rgb.max()))
+        coverage[box[1]:box[3], box[0]:box[2]] |= valid
+        np.save(work / f"warp_{i:03d}.npy", rgb.astype(np.float16))
+        warped.append((box, np.load(work / f"warp_{i:03d}.npy", mmap_mode="r"), valid))
+        del cam, rgb
+
+    # Everything the frames hold fits under the white level. BaselineExposure puts the brightness back.
+    scale = 1 / max(1.0, top)
+    pano = np.lib.format.open_memmap(work / "pano.npy", "w+", np.uint16, (H, W, 3))
+
+    def owner(x0, y0, x1, y1):
+        ys = np.minimum(np.arange(y0, y1) // k, owners.shape[0] - 1)
+        xs = np.minimum(np.arange(x0, x1) // k, owners.shape[1] - 1)
+        return owners[np.ix_(ys, xs)]
+
+    def emit(x, y, block):
+        bh, bw = block.shape[:2]
+        top, black = 65535 - linear_dng.PEDESTAL, linear_dng.PEDESTAL
+        block = np.clip(block * (scale * top) + (black + 0.5), 0, 65535).astype(np.uint16)
+        block[coverage[y:y + bh, x:x + bw] == 0] = black
+        pano[y:y + bh, x:x + bw] = block
+
+    joins = join_stats(pr.seam_errors(warped, pr.seam_points(owners, k, 160 * k)))
+    if joins["measured"] >= 5 and joins["median"] > MAX_JOIN:
+        raise RuntimeError(f"the frames don't line up: {joins['median']} pixels apart along the seams")
+    pr.compose(warped, owner, W, H, emit)
+    for i in range(len(frames)):
+        (work / f"warp_{i:03d}.npy").unlink()
+    blend_s = time.perf_counter() - t0 - decode_s - align_s - seam_s
+
+    crop = safe_crop(coverage)
+    profile = linear_dng.camera_profile(make, model, xyz_to_cam)
+    electrons, dark = linear_dng.noise_model(frames[base].iso)
+    linear_dng.write_dng(out_dng, pano, noise=(scale / electrons, scale ** 2 * dark), neutral=neutral, profile=profile, source=arw_paths[base],
+                         exposure=linear_dng.baseline_exposure(scale), crop=crop,
+                         software="Culling Bay panorama v5", workers=ENCODE_WORKERS)
     try:
-        seams = seam_lines(work, w, h, alpha)
-    except (OSError, ValueError, Image.DecompressionBombError, cv2.error) as exc:
-        # A diagnostic failure must never discard the finished Hugin DNG.
+        seams = seam_lines(work, W // k, H // k, coverage[::k, ::k][:H // k, :W // k])
+    except (OSError, ValueError, cv2.error) as exc:
+        # A diagnostic failure must never discard the finished DNG.
         import logging
         logging.getLogger(__name__).warning("Seam display unavailable: %s", exc)
         seams = []
     return {"crop": crop, "seams": seams, "full": not half_size,
-            "ok": True, "pipeline": "hugin", "dng_path": str(out_dng), "proj": proj,
-            "fov_deg": float(m.group(4)), "frames_used": len(arw_paths), "frames_total": len(arw_paths),
-            "width": int(pano.shape[1]), "height": int(pano.shape[0]), "decode_s": round(decode_s, 1),
-            "align_s": round(align_s, 1), "render_s": round(blend_s, 1),
-            "total_s": round(time.perf_counter() - t0, 1), "lens_model": lens["lens_model"],
-            "level_roll_deg": round(level_roll, 3), **align_info}
+            "ok": True, "pipeline": "hugin", "dng_path": str(out_dng),
+            "proj": {0: "rectilinear", 1: "cylindrical", 2: "spherical"}[canvas.proj],
+            "fov_deg": round(canvas.hfov, 2), "frames_used": len(frames), "frames_total": len(frames),
+            "width": W, "height": H, "decode_s": round(decode_s, 1), "align_s": round(align_s, 1),
+            "render_s": round(seam_s + blend_s, 1), "total_s": round(time.perf_counter() - t0, 1),
+            "lens_model": frames[0].lens.model, "scale": round(scale, 5),
+            "recovered": [round(r, 5) for r in recovered], "mismatch": round(mismatch, 3),
+            "joins": joins, "joins_before": join_stats(shifts.joins, k), **align_info}
+
+
+def join_stats(joins, k: int = 1) -> dict:
+    """Register error along the seams in output pixels, where there is texture to measure it."""
+    if not len(joins):
+        return {"measured": 0}
+    d = np.hypot(joins[:, 4], joins[:, 5]) * k
+    return {"measured": len(d), "median": round(float(np.median(d)), 2), "p90": round(float(np.percentile(d, 90)), 2),
+            "over_4px": round(float((d > 4).mean()), 3)}
+
+
+def owner_map(work: Path, canvas, count: int):
+    """Which frame each preview pixel comes from, from enblend's masks, and the green plane of every
+    warped preview as (box, plane, valid). Pixels no frame covers take the nearest owner, so the map
+    has no holes."""
+    import cv2
+    from PIL import Image
+    Image.MAX_IMAGE_PIXELS = None
+    w, h = canvas.right - canvas.left, canvas.bottom - canvas.top
+
+    def placed(path):
+        with Image.open(path) as im:
+            tags = im.tag_v2
+            x, y = (round(float(tags.get(t, 0)) * float(tags.get(t - 4, 1))) for t in (286, 287))
+            return x, y, np.asarray(im)
+
+    owners = np.full((h, w), -1, np.int16)
+    layers = sorted(work.glob("P_*.tif"))
+    masks = {int(p.stem.split("-")[1]): p for p in work.glob("mask-*.tif")}
+    if len(layers) != count or len(masks) != count - 1:
+        raise RuntimeError(f"enblend made {len(masks)} masks from {len(layers)} of {count} frames")
+    first = min(masks) if masks else 0
+    planes = []
+    for i, layer in enumerate(layers):
+        x, y, px = placed(layer)
+        # nona counts from the corner of the whole canvas, enblend from that of the rendered part.
+        x, y = x - canvas.left, y - canvas.top
+        alpha = px[..., 3] > 0
+        view = owners[y:y + alpha.shape[0], x:x + alpha.shape[1]]
+        alpha = alpha[:view.shape[0], :view.shape[1]]
+        if i:
+            mx, my, mask = placed(masks[first + i - 1])
+            chosen = np.zeros((h, w), bool)
+            part = chosen[my:my + mask.shape[0], mx:mx + mask.shape[1]]
+            part[:] = mask[:part.shape[0], :part.shape[1]] > 127
+            take = alpha & (chosen[y:y + view.shape[0], x:x + view.shape[1]] | (view < 0))
+        else:
+            take = alpha
+        view[take] = i
+        planes.append(((x, y, x + px.shape[1], y + px.shape[0]), (px[..., 1] / np.float32(np.iinfo(px.dtype).max)).astype(np.float16),
+                       px[..., 3] > 0))
+        layer.unlink()
+    if (owners < 0).any():
+        _, labels = cv2.distanceTransformWithLabels((owners < 0).astype(np.uint8), cv2.DIST_L2, 5,
+                                                    labelType=cv2.DIST_LABEL_PIXEL)
+        table = np.zeros(labels.max() + 1, np.int16)
+        table[labels[owners >= 0]] = owners[owners >= 0]
+        owners = np.where(owners < 0, table[labels], owners)
+    return owners, planes
 
 
 def seam_lines(work, width, height, alpha=None):

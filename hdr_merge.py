@@ -1,45 +1,38 @@
 #!/usr/bin/env python3
-"""GPU-accelerated N-frame RAW HDR merge -> compressed 16-bit float Linear Raw DNG.
+"""GPU-accelerated N-frame RAW HDR merge -> losslessly compressed 16-bit float Linear Raw DNG.
 
 Hardened pipeline:
   1. Parallel camera-native linear RAW decode via LibRaw (rawpy)
-  2. Coarse-to-fine 8-DOF Homography alignment on GPU (handles handheld translation, rotation & perspective tilt)
+  2. Coarse-to-fine 8-DOF Homography alignment on GPU (handles handheld translation, rotation & perspective tilt),
+     then smooth local offsets from optical flow for the parallax it leaves
   3. Multi-cue v1_region deghosting (log-luma + chroma + Sobel gradient) with GPU morphology + hole-filling
-  4. Reject clipped, occluded and out-of-bounds donors before noise-weighted fusion
+  4. Reject clipped, occluded and out-of-bounds donors before noise-weighted fusion. Donors are
+     resampled once, with Lanczos: bilinear sampling cost a fifth of the finest detail
   5. Strip-tiled low-VRAM (< 350 MB) linear float32 irradiance merge on GPU
-  6. DNG 1.4 tiled 16-bit IEEE float Linear Raw writer with Adobe Deflate (Compression=8) +
-     Floating-Point Predictor (Predictor=3, stride=3) + EXIF/lens metadata copy.
+  6. DNG 1.7 with 16-bit float Linear Raw in lossless JPEG XL tiles, a JPEG preview and the camera's
+     EXIF (linear_dng).
 """
 from __future__ import annotations
 
 import argparse
 import json
-import struct
-import subprocess
+import math
+import tempfile
 import time
-import zlib
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
+import cv2
 import numpy as np
 import rawpy
 import scipy.ndimage as ndi
 import torch
 import torch.nn.functional as F
 
-from review.local_dng import built_locally
-
-# Adobe DNG dual-illuminant matrices for known bodies; other cameras fall back to LibRaw's rgb_xyz_matrix.
-KNOWN_CAMERA_PROFILES: dict[str, dict] = {
-    "SONY ILCE-7RM3": {
-        "unique_model": "Sony ILCE-7RM3",
-        "cm1": [0.7683, -0.3276, 0.0299, -0.3630, 1.0892, 0.3161, -0.0162, 0.0671, 0.7133],
-        "cm2": [0.6640, -0.1847, -0.0503, -0.5238, 1.3010, 0.2474, -0.0993, 0.1673, 0.6527],
-        "cal": [0.9778, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0326],
-    },
-}
-
+import linear_dng
+import pano_render
+from linear_dng import camera_profile, camera_rgb, noise_model
 
 @dataclass
 class FrameInfo:
@@ -53,36 +46,15 @@ class FrameInfo:
     img: np.ndarray | None = None
 
 
-def read_exif_meta(path: Path) -> tuple[float, str, str, float]:
-    out = subprocess.check_output(
-        ["exiftool", "-j", "-n", "-ExposureTime", "-FNumber", "-ISO", "-Make", "-Model", str(path)],
-        text=True,
-    )
-    d = json.loads(out)[0]
-    t = float(d.get("ExposureTime", 1.0))
-    f = float(d.get("FNumber", 1.0))
-    iso = float(d.get("ISO", 100.0))
-    ev_log2 = float(np.log2(max(t * iso / max(f * f, 1e-6), 1e-12)))
-    return ev_log2, str(d.get("Make", "UNKNOWN")).strip(), str(d.get("Model", "UNKNOWN")).strip(), iso
-
-
-def decode_camera_linear(path: Path) -> tuple[np.ndarray, list[float], np.ndarray | None]:
-    """Decode RAW to un-white-balanced linear camera-native RGB float32 in [0, 1]."""
+def decode_camera_linear(path: Path, flip: int | None = None) -> tuple[np.ndarray, list[float], np.ndarray | None]:
+    """Decode RAW to un-white-balanced linear camera-native RGB float32, 0 = black (noise goes below), 1 = clip."""
     with rawpy.imread(str(path)) as raw:
         wb = list(raw.camera_whitebalance)
         xyz_mat = np.array(raw.rgb_xyz_matrix[:3, :3], dtype=np.float32) if raw.rgb_xyz_matrix is not None else None
-        rgb16 = raw.postprocess(
-            gamma=(1, 1),
-            no_auto_bright=True,
-            output_bps=16,
-            user_wb=[1.0, 1.0, 1.0, 1.0],
-            output_color=rawpy.ColorSpace.raw,
-            highlight_mode=rawpy.HighlightMode.Clip,
-            demosaic_algorithm=rawpy.DemosaicAlgorithm.AHD,
-        )
-    r_wb, g_wb, b_wb = float(wb[0]), float(wb[1]), float(wb[2])
-    as_shot_neutral = [g_wb / max(r_wb, 1e-6), 1.0, g_wb / max(b_wb, 1e-6)]
-    return rgb16.astype(np.float32) / 65535.0, as_shot_neutral, xyz_mat
+        g_wb = float(wb[1]) or 1.0
+        as_shot_neutral = [g_wb / max(float(wb[0]), 1e-6), 1.0, g_wb / max(float(wb[2]), 1e-6)]
+        rgb = camera_rgb(raw, as_shot_neutral, flip=flip)
+    return rgb, as_shot_neutral, xyz_mat
 
 
 def luma(t: torch.Tensor) -> torch.Tensor:
@@ -121,25 +93,57 @@ def homography_grid(H_mat: torch.Tensor, h: int, w: int, y_start: float = -1.0, 
     return torch.stack([sx, sy], dim=-1).unsqueeze(0)
 
 
+def noise_variance(signal, iso):
+    """Expected noise variance of a linear signal, where 1 is the clip point."""
+    electrons, black = noise_model(iso)
+    return signal.clip(0) / electrons + black
+
+
+@dataclass
+class Toned:
+    """The green planes of two frames at 1/bin size, on a square-root scale where noise is even."""
+    ref: np.ndarray
+    mov: np.ndarray
+    ref_ok: np.ndarray      # float masks: not clipped
+    mov_ok: np.ndarray
+    noise: float            # standard deviation of the noisier one
+
+
+def toned_pair(ref_np, mov_np, gain, iso_ref, iso_mov, bin_) -> Toned:
+    size = (ref_np.shape[1] // bin_, ref_np.shape[0] // bin_)
+    if min(size) < 1:
+        raise ValueError("The frames are too small to align")
+    a, b = (cv2.resize(v[..., 1], size, interpolation=cv2.INTER_AREA) for v in (ref_np, mov_np))
+    (ea, va), (eb, vb) = noise_model(iso_ref), noise_model(iso_mov)
+    floor = max(va * ea, gain * vb * eb)
+    top = .9 * min(1.0, gain)
+    tone = lambda v: np.sqrt(np.clip(v, 0, top) + floor)
+    # Demosaicing spreads noise over neighbours, so averaging bin x bin pixels gains less than bin.
+    noise = math.sqrt(max(1 / ea, gain / eb) / 4) * 1.5 / bin_
+    return Toned(tone(a), tone(b * gain), (a < top).astype(np.float32), (b * gain < top).astype(np.float32), noise)
+
+
 def solve_homography_gpu(
     ref_np: np.ndarray,
     mov_np: np.ndarray,
     dev: torch.device,
     gain_init: float = 1.0,
+    iso_ref: float = 100.0,
+    iso_mov: float = 100.0,
 ) -> tuple[np.ndarray, dict]:
-    """Coarse-to-fine 8-DOF homography alignment on GPU at <=1/4 res (< 70 MB VRAM)."""
+    """Coarse-to-fine 8-DOF homography alignment at <=1/4 res (< 70 MB VRAM).
+
+    Compares local contrast, so frames stops apart look alike, and noise in black shadows counts for
+    nothing."""
     H, W = ref_np.shape[:2]
-    ds = 4 if min(H, W) >= 2000 else 1
-    ref_4 = torch.from_numpy(np.ascontiguousarray(ref_np[::ds, ::ds])).permute(2, 0, 1).unsqueeze(0).to(dev)
-    mov_4 = torch.from_numpy(np.ascontiguousarray(mov_np[::ds, ::ds])).permute(2, 0, 1).unsqueeze(0).to(dev)
+    pair = toned_pair(ref_np, mov_np, gain_init, iso_ref, iso_mov, 4 if min(H, W) >= 2000 else 1)
+    ref_y, mov_y, ref_ok, mov_ok = (torch.from_numpy(v)[None, None].to(dev)
+                                    for v in (pair.ref, pair.mov, pair.ref_ok, pair.mov_ok))
 
     # 8-DOF delta from identity: [h00, h01, h02, h10, h11, h12, h20, h21]
     # Stage 1 optimizes translation+rotation+affine; Stage 2 unlocks perspective (h20, h21).
     p_aff = torch.zeros(6, device=dev, requires_grad=True)
     p_persp = torch.zeros(2, device=dev, requires_grad=True)
-
-    ref_y = torch.log1p(torch.clamp(luma(ref_4), 0.0, 2.0) * 16.0)
-    mov_y = torch.log1p(torch.clamp(luma(mov_4) * gain_init, 0.0, 2.0) * 16.0)
 
     def build_H():
         H_mat = torch.eye(3, device=dev)
@@ -150,39 +154,47 @@ def solve_homography_gpu(
         ])
         return H_mat
 
+    def contrast(v, ok, noise):
+        weight = blur2d(ok, 6.0).clamp_min(1e-3)
+        mean = blur2d(v * ok, 6.0) / weight
+        spread = blur2d((v - mean).square() * ok, 6.0) / weight
+        return (v - mean) * ok / (spread + (3 * noise) ** 2).sqrt()
+
     schedule = [
         (16, 65, 2.0e-3, False),
         (8, 50, 7.0e-4, True),
         (4, 35, 2.0e-4, True),
     ]
-    for scale, steps, lr, use_persp in schedule:
+    for level, (scale, steps, lr, use_persp) in enumerate(schedule):
         hs, ws = max(64, H // scale), max(64, W // scale)
-        r_s = F.interpolate(ref_y, size=(hs, ws), mode="area")
-        m_s = F.interpolate(mov_y, size=(hs, ws), mode="area")
-        r_raw = F.interpolate(luma(ref_4), size=(hs, ws), mode="area")
-        m_raw = F.interpolate(luma(mov_4), size=(hs, ws), mode="area")
-        mask = ((r_raw > 0.004) & (r_raw < 0.92) & (m_raw > 0.004) & (m_raw < 0.92)).float()
-        if mask.sum() < 100:
-            mask = torch.ones_like(r_s)
-        mask[:, :, :6, :] = 0
-        mask[:, :, -6:, :] = 0
-        mask[:, :, :, :6] = 0
-        mask[:, :, :, -6:] = 0
-        r_g = grad_mag(r_s)
+        r_s, m_s, r_ok, m_ok = (F.interpolate(t, size=(hs, ws), mode="area") for t in (ref_y, mov_y, ref_ok, mov_ok))
+        r_ok, m_ok = (r_ok > .99).float(), (m_ok > .99).float()
+        noise = pair.noise * 4 / scale
+        r_s, m_s = contrast(r_s, r_ok, noise), contrast(m_s, m_ok, noise)
+        if level == 0:
+            # A start within reach: the shift that lines most of the picture up.
+            window = cv2.createHanningWindow((ws, hs), cv2.CV_32F)
+            (dx, dy), peak = cv2.phaseCorrelate(r_s[0, 0].cpu().numpy(), m_s[0, 0].cpu().numpy(), window)
+            if peak > .05 and abs(dx) < .1 * ws and abs(dy) < .1 * hs:
+                with torch.no_grad():
+                    p_aff[2], p_aff[5] = 2 * dx / ws, 2 * dy / hs
+        edge = torch.zeros_like(r_ok)
+        edge[:, :, 6:-6, 6:-6] = 1
 
         params = [{"params": [p_aff], "lr": lr}]
         if use_persp:
             params.append({"params": [p_persp], "lr": lr * 0.25})
         opt = torch.optim.Adam(params)
+        both = torch.cat((m_s, m_ok), dim=1)
         for _ in range(steps):
             opt.zero_grad()
             H_mat = build_H()
             grid = homography_grid(H_mat, hs, ws, -1.0 + 1.0 / hs, 1.0 - 1.0 / hs)
-            warped = F.grid_sample(m_s, grid, mode="bilinear", padding_mode="border", align_corners=False)
-            w_g = grad_mag(warped)
+            warped = F.grid_sample(both, grid, mode="bilinear", padding_mode="zeros", align_corners=False)
+            mask = edge * r_ok * warped[:, 1:].detach()
             # Mild regularization on perspective terms to prevent runaway tilt on textureless skies
             reg = 0.02 * (p_persp ** 2).sum()
-            loss = (mask * (w_g - r_g).abs()).sum() / (mask.sum() + 1e-6) + reg
+            loss = (mask * (warped[:, :1] - r_s).abs()).sum() / (mask.sum() + 1e-6) + reg
             loss.backward()
             opt.step()
 
@@ -193,36 +205,118 @@ def solve_homography_gpu(
             "dy_px": round(float(H_np[1, 2] * H * 0.5), 2),
             "persp": [round(float(H_np[2, 0]), 5), round(float(H_np[2, 1]), 5)],
         }
-    del ref_4, mov_4, ref_y, mov_y
-    torch.cuda.empty_cache()
+    if dev.type == "cuda":
+        torch.cuda.empty_cache()
     return H_np, info
 
 
-def warp_strip_homography_gpu(mov_np: np.ndarray, H_np: np.ndarray, y0: int, y1: int, dev: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
-    """Warp rows [y0:y1] of mov_np using 8-DOF homography H_np, uploading only needed source rows."""
+MIN_AGREEMENT = .4     # wrong frames reach 0.35, a selfie before a lake that merges cleanly 0.42
+SOLVE_THREADS = 4
+LOCAL_LIMIT = 80        # pixels: an offset larger than this is a mismatch
+
+
+def pixel_homography(H_np: np.ndarray, w: int, h: int) -> np.ndarray:
+    """A homography in normalized (-1 to 1) coordinates as one in pixels."""
+    norm = np.array([[2 / w, 0, 1 / w - 1], [0, 2 / h, 1 / h - 1], [0, 0, 1]])
+    return np.linalg.inv(norm) @ np.asarray(H_np, np.float64) @ norm
+
+
+def source_points(H_np, flow, x, y, w, h):
+    """Where in a w x h frame the reference pixels (x, y) are found, and whether that is inside it."""
+    if flow is not None:
+        fh, fw = flow.shape[:2]
+        local = cv2.remap(flow, (x + .5) * (fw / w) - .5, (y + .5) * (fh / h) - .5, cv2.INTER_LINEAR,
+                          borderMode=cv2.BORDER_REPLICATE)
+        x, y = x + local[..., 0], y + local[..., 1]
+    M = pixel_homography(H_np, w, h).astype(np.float32)
+    z = M[2, 0] * x + M[2, 1] * y + M[2, 2]
+    z = np.where(np.abs(z) < 1e-4, np.float32(1e-4), z)
+    sx, sy = (M[0, 0] * x + M[0, 1] * y + M[0, 2]) / z, (M[1, 0] * x + M[1, 1] * y + M[1, 2]) / z
+    return sx, sy, (sx >= -.01) & (sx <= w - .99) & (sy >= -.01) & (sy <= h - .99)
+
+
+def warp_strip(mov_np: np.ndarray, H_np: np.ndarray, y0: int, y1: int, dev: torch.device,
+               flow: np.ndarray | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+    """Rows y0 to y1 of mov_np (H, W or H, W, 3) seen through a normalized homography, and where they are inside it.
+
+    flow: small local offsets (dx, dy) in pixels, added before the homography, at any lower resolution."""
     H, W = mov_np.shape[:2]
-    sh = y1 - y0
-    H_t = torch.from_numpy(H_np).to(dev)
-    y_start = -1.0 + (2.0 * y0 + 1.0) / H
-    y_end = -1.0 + (2.0 * y1 - 1.0) / H
-    grid = homography_grid(H_t, sh, W, y_start, y_end)  # [1, sh, W, 2]
+    x = np.arange(W, dtype=np.float32)[None].repeat(y1 - y0, 0)
+    y = np.arange(y0, y1, dtype=np.float32)[:, None].repeat(W, 1)
+    sx, sy, valid = source_points(H_np, flow, x, y, W, H)
+    valid = torch.from_numpy(valid)[None, None].to(dev)
+    r0, r1 = max(0, int(np.floor(sy.min())) - 6), min(H, int(np.ceil(sy.max())) + 7)
+    if r1 - r0 < 9:
+        channels = mov_np.shape[2] if mov_np.ndim == 3 else 1
+        return torch.zeros((1, channels, y1 - y0, W), device=dev), valid
+    warped = cv2.remap(mov_np[r0:r1], sx, sy - r0, cv2.INTER_LANCZOS4, borderMode=cv2.BORDER_REPLICATE)
+    warped = warped.reshape(y1 - y0, W, -1)
+    return torch.from_numpy(warped).permute(2, 0, 1).unsqueeze(0).to(dev), valid
 
-    sy = grid[0, :, :, 1]
-    r0 = max(0, int(np.floor((float(sy.min().item()) + 1.0) * 0.5 * H)) - 4)
-    r1 = min(H, int(np.ceil((float(sy.max().item()) + 1.0) * 0.5 * H)) + 4)
-    if r1 - r0 < 2:
-        return (torch.zeros((1, 3, sh, W), device=dev),
-                torch.zeros((1, 1, sh, W), device=dev, dtype=torch.bool))
-    src_h = r1 - r0
-    sy_pix = (sy + 1.0) * 0.5 * H - 0.5
-    sy_local = (sy_pix - r0 + 0.5) * (2.0 / src_h) - 1.0
-    local_grid = torch.stack([grid[0, :, :, 0], sy_local], dim=-1).unsqueeze(0)
 
-    sub = torch.from_numpy(np.ascontiguousarray(mov_np[r0:r1])).permute(2, 0, 1).unsqueeze(0).to(dev)
-    warped = F.grid_sample(sub, local_grid, mode="bilinear", padding_mode="border", align_corners=False)
-    del sub, local_grid, sy, sy_pix, sy_local
-    valid = (grid.abs() <= grid.new_tensor([1 - 1 / W, 1 - 1 / H]) + 1e-6).all(dim=-1)
-    return warped, valid.unsqueeze(1)
+def local_offsets(ref_np, mov_np, H_np, gain, iso_ref=100.0, iso_mov=100.0) -> tuple[np.ndarray, float]:
+    """The offsets of offsets_at, at the finest scale where noise lets the textures agree."""
+    best = None
+    for bin_ in (2, 4, 8):
+        found = offsets_at(ref_np, mov_np, H_np, gain, iso_ref, iso_mov, bin_)
+        if best is None or math.isnan(best[1]) or found[1] > best[1] + .1:
+            best = found
+        if best[1] > .8:
+            break
+    return best
+
+
+def offsets_at(ref_np, mov_np, H_np, gain, iso_ref, iso_mov, bin_) -> tuple[np.ndarray, float]:
+    """What a global homography leaves behind: smooth offsets (H/bin, W/bin, 2) in full-size pixels, and
+    how well the textures then agree, from -1 to 1.
+
+    A bracket shot by hand has parallax, a few pixels to a few dozen between near and far. Offsets
+    are measured with optical flow where both frames have texture and neither clips, and carried
+    smoothly into the places where nothing can be measured.
+
+    Aligned frames agree above 0.8 and wrong ones around 0. Brightness says less: a frame three stops
+    darker is noisy enough to differ by a third in the shadows while lining up perfectly."""
+    H, W = ref_np.shape[:2]
+    pair = toned_pair(ref_np, mov_np, gain, iso_ref, iso_mov, bin_)
+    size = pair.ref.shape[1::-1]
+    up = np.array([[bin_, 0, (bin_ - 1) / 2], [0, bin_, (bin_ - 1) / 2], [0, 0, 1.0]])
+    M = np.linalg.inv(up) @ pixel_homography(H_np, W, H) @ up
+    b, ok = (cv2.warpPerspective(v, M, size, flags=how | cv2.WARP_INVERSE_MAP, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+             for v, how in ((pair.mov, cv2.INTER_CUBIC), (pair.mov_ok, cv2.INTER_LINEAR)))
+    known = cv2.erode(((pair.ref_ok * ok) > .99).astype(np.float32), np.ones((5, 5), np.uint8))
+
+    def local_contrast(x):
+        weight = np.maximum(cv2.GaussianBlur(known, (0, 0), 8), 1e-3)
+        mean = cv2.GaussianBlur(x * known, (0, 0), 8) / weight
+        spread = cv2.GaussianBlur((x - mean) ** 2 * known, (0, 0), 8) / weight
+        # The floor keeps noise from passing for texture.
+        return (x - mean) * known / np.sqrt(spread + (3 * pair.noise) ** 2), np.sqrt(spread)
+
+    (ta, sa), (tb, sb) = local_contrast(pair.ref), local_contrast(b)
+    as8 = lambda t: np.clip(t * 40 + 128, 0, 255).astype(np.uint8)
+    dis = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
+    dis.setFinestScale(0)
+    flow = dis.calc(as8(ta), as8(tb), None)
+    xx, yy = np.meshgrid(np.arange(size[0], dtype=np.float32), np.arange(size[1], dtype=np.float32))
+    seen = cv2.remap(np.dstack([tb, known]), xx + flow[..., 0], yy + flow[..., 1], cv2.INTER_LINEAR)
+    miss = cv2.GaussianBlur((seen[..., 0] - ta) ** 2, (0, 0), 4)
+    texture = np.maximum(np.minimum(sa, sb) - pair.noise, 0)
+    trust = known * seen[..., 1] * np.exp(-miss / .5) * (texture / (texture + 2 * pair.noise + .005)) ** 2
+    trust *= np.hypot(flow[..., 0], flow[..., 1]) < LOCAL_LIMIT / bin_
+    weighted = flow * trust[..., None]
+    out = np.zeros_like(flow)
+    for sigma in (384 // bin_, 96 // bin_, 24 // bin_, max(8 // bin_, 2)):      # coarse to fine: each scale takes over where it has support
+        k = max(1, sigma // 4)
+        small = (max(1, size[0] // k), max(1, size[1] // k))
+        n, d = (cv2.GaussianBlur(cv2.resize(v, small, interpolation=cv2.INTER_AREA), (0, 0), sigma / k) for v in (weighted, trust))
+        out = cv2.resize(out, small, interpolation=cv2.INTER_LINEAR)
+        out = (n + .03 * out) / (d[..., None] + .03)
+    # Agreement of the smoothed result, on blurred texture so that pixel noise doesn't decide it.
+    seen = cv2.remap(np.dstack([tb, known]), xx + out[..., 0], yy + out[..., 1], cv2.INTER_LINEAR)
+    x, y = (cv2.GaussianBlur(v, (0, 0), 2) for v in (ta, seen[..., 0]))
+    where = (known > 0) & (seen[..., 1] > .99) & (np.minimum(sa, sb) > 1.5 * pair.noise)
+    agree = float((x[where] * y[where]).sum() / max(np.sqrt((x[where] ** 2).sum() * (y[where] ** 2).sum()), 1e-9)) if where.sum() > 8000 / bin_ ** 2 else math.nan
+    return out * bin_, agree
 
 
 def gpu_disk_dilate(mask: torch.Tensor, radius: int) -> torch.Tensor:
@@ -246,8 +340,15 @@ def compute_v1_region_mask_gpu(
     mov_4_lin: torch.Tensor,
     mov_4_max: torch.Tensor,
     is_brighter: bool,
+    variance: torch.Tensor | None = None,
+    floor: float = .7,
 ) -> np.ndarray:
-    """Hardened v1_region deghosting mask using GPU morphology + fast 1/4-res hole-filling."""
+    """Hardened v1_region deghosting mask using GPU morphology + fast 1/4-res hole-filling.
+
+    variance: what noise alone makes the two frames differ by, per sample. Without that, black sky
+    in a night bracket passed for movement.
+    floor: near clipping the reference is only a lower limit. A frame that shows less than this share
+    of it shows something else, like a head that moved in front of a bright sky."""
     with torch.no_grad():
         by = blur2d(luma(ref_4), 1.2)
         my = blur2d(luma(mov_4_lin), 1.2)
@@ -261,7 +362,7 @@ def compute_v1_region_mask_gpu(
             eps = 0.015
 
         # Cue 1: Log-luminance ratio
-        diff_lum = torch.abs(torch.log((my + eps) / (by + eps)))
+        diff_lum = torch.abs(torch.log((my.clamp_min(0) + eps) / (by.clamp_min(0) + eps)))
         # Cue 2: Normalized chroma difference
         b_ch = blur2d(ref_4, 1.5) / (by + 0.015)
         m_ch = blur2d(mov_4_lin, 1.5) / (my + 0.015)
@@ -277,11 +378,17 @@ def compute_v1_region_mask_gpu(
         g_norm = torch.sqrt(bgx ** 2 + bgy ** 2 + mgx ** 2 + mgy ** 2 + 0.015)
         rel_grad = diff_grad / g_norm
 
+        # The blurs average about 18 samples.
+        sigma = 0 if variance is None else (luma(variance) / 18).sqrt()
+        real = (my - by).abs() > 4 * sigma
         raw_m = (valid & (
-            (diff_lum > 0.24)
-            | ((diff_ch > 0.22) & (by > 0.012))
-            | ((rel_grad > 0.55) & (diff_grad > 0.045))
+            ((diff_lum > 0.24) & real)
+            | ((diff_ch > 0.22) & (by > 0.012) & (diff_ch * (by + .015) > 6 * sigma))
+            | ((rel_grad > 0.55) & (diff_grad > 0.045) & (diff_grad * (1 + 32 * by) > 32 * 6 * sigma))
         )).float()
+
+        short = ((ref_4 > .86) & (mov_4_lin < floor * ref_4)).any(dim=1, keepdim=True) & (mov_4_max < .95)
+        raw_m = torch.maximum(raw_m, short.float())
 
         if is_brighter:
             # A narrow moving edge may be only a couple of samples wide, or
@@ -289,7 +396,7 @@ def compute_v1_region_mask_gpu(
             # erases those edges. Keep coherent discrepancies on the usable
             # side, including where the reference is in deep shadow.
             visible = (b_max < .88) & (mov_4_max < .98) & (torch.maximum(by, my) > .004)
-            different = (visible & (diff_lum > .20)).float()
+            different = (visible & (diff_lum > .20) & real).float()
             support = F.avg_pool2d(different, 3, stride=1, padding=1)
             thin = different * (support >= 4/9)
             raw_m = torch.maximum(raw_m, thin)
@@ -321,26 +428,118 @@ def compute_v1_region_mask_gpu(
         return mask.squeeze().cpu().numpy()
 
 
-def alignment_check(H, ref, aligned, original, valid, gain):
-    """Reject unsupported warps and large photometric disagreements on static detail."""
+def through(first, second, w, h):
+    """One alignment (homography, offsets) equal to first (reference to frame A), then second (A to B)."""
+    (H1, f1), (H2, f2) = first, second
+    both = np.asarray(H2, np.float64) @ np.asarray(H1, np.float64)
+    fh, fw = f1.shape[:2]
+    x, y = np.meshgrid((np.arange(fw, dtype=np.float32) + .5) * (w / fw) - .5, (np.arange(fh, dtype=np.float32) + .5) * (h / fh) - .5)
+    ax, ay, _ = source_points(H1, f1, x, y, w, h)
+    more = cv2.remap(f2, (ax + .5) * (f2.shape[1] / w) - .5, (ay + .5) * (f2.shape[0] / h) - .5, cv2.INTER_LINEAR,
+                     borderMode=cv2.BORDER_REPLICATE)
+    back = np.linalg.inv(pixel_homography(H1, w, h)) @ np.stack([ax + more[..., 0], ay + more[..., 1], np.ones_like(ax)]).reshape(3, -1)
+    back = (back[:2] / back[2]).reshape(2, fh, fw)
+    return (both / both[2, 2]).astype(np.float32), np.dstack([back[0] - x, back[1] - y]).astype(np.float32)
+
+
+def alignment_check(H, agree):
+    """Why a donor's alignment can't be trusted, or None."""
     corners = np.array([[-1,-1,1],[-1,1,1],[1,-1,1],[1,1,1]]) @ H.T
     if not np.isfinite(corners).all() or np.min(corners[:,2]) < .75 or np.linalg.det(H) <= 0:
         return "invalid transform"
     if np.max(np.abs(corners[:,:2] / corners[:,2:] - np.array([[-1,-1],[-1,1],[1,-1],[1,1]]))) > .22:
         return "insufficient overlap"
-    if valid.sum() < max(64, .001 * ref.numel()):
+    if math.isnan(agree):
         return "insufficient common tones"
-    r = torch.log1p(ref * 32)
-    residual = (r - torch.log1p(aligned * gain * 32)).abs()
-    baseline = (r - torch.log1p(original * gain * 32)).abs()
-    detail = valid & (grad_mag(r) > .035)
-    if detail.sum() < 64:
-        return "insufficient texture"
-    after = residual[detail].median().item()
-    before = baseline[detail].median().item()
-    if after > .23 or after > before * 1.2 + .035:
-        return "poor registration"
-    return None
+    return "poor registration" if agree < MIN_AGREEMENT else None
+
+
+def agreement(base, donor, gain, base_iso, donor_iso, floor=.7):
+    """1 where a donor differs from the reference by no more than noise, 0 where it clearly does not.
+
+    A donor that is a pixel out of register, or shows a leaf that moved, would blur what the
+    reference already shows well. The deeper the shadow, the more noise and so the more slack.
+    Where the reference clips it is only a lower limit: 0 for a donor clearly below floor times it."""
+    low = base.amax(dim=1, keepdim=True)
+    known = ((low < .9) & (donor.amax(dim=1, keepdim=True) < .97)).float()
+    miss = (donor * gain - base).square().mean(dim=1, keepdim=True)
+    expected = (noise_variance(base, base_iso) + gain ** 2 * noise_variance(donor, donor_iso)).mean(dim=1, keepdim=True)
+    box = lambda t: F.avg_pool2d(t, 7, stride=1, padding=3, count_include_pad=False)
+    # A small share of the signal is allowed on top: the two gains never match exactly.
+    expected = expected + (.02 * low).square()
+    # Capped, or one hot pixel would reject the donor that could hide it.
+    ratio = box(torch.minimum(miss, 12 * expected) * known) / box(expected * known).clamp_min(1e-12)
+    keep = ((3.5 - ratio) / 1.5).clamp(0, 1)
+    support = box(known)
+    keep = 1 - (1 - keep) * (support / .5).clamp(0, 1) * ((.92 - low) / .06).clamp(0, 1)
+    near = ((base > .8) & (donor.amax(dim=1, keepdim=True) < .97)).float()
+    level = box(donor * gain * near) / box(base * near).clamp_min(1e-6)
+    level = torch.where(box(near) > 0, level, 1.).amin(dim=1, keepdim=True)
+    return keep * (1 - (1 - ((level - floor + .1) / .2).clamp(0, 1)) * ((low - .8) / .06).clamp(0, 1))
+
+
+def exposure_match(ref_4, mov_4, nominal: float, ref_iso, mov_iso) -> tuple[np.ndarray, int]:
+    """How much brighter than its exposure says a donor must be made: stops as (constant, per frame
+    width, per frame height) from the centre, and how many samples say so.
+
+    At 1/8000 s the shutter let through 0.8 stops less than nominal, and not evenly across the
+    frame. ISO 12800 was a quarter stop off."""
+    pool = lambda t: F.avg_pool2d(t, 4)
+    a, b = pool(luma(ref_4)), pool(luma(mov_4)) * nominal
+    clear = (F.max_pool2d(ref_4.amax(1, keepdim=True), 4) < .85) & (F.max_pool2d(mov_4.amax(1, keepdim=True), 4) < .85)
+    noise = lambda v, gain, iso: (gain ** 2 * noise_variance(v / gain, iso) / 8).sqrt()
+    clear &= (a > 8 * noise(a, 1.0, ref_iso)) & (b > 8 * noise(b, nominal, mov_iso))
+    # Even patches only: on an edge the smallest misfit changes the ratio.
+    flat = lambda t: F.max_pool2d(t, 3, 1, 1) < 1.5 * -F.max_pool2d(-t, 3, 1, 1)
+    clear &= flat(a) & flat(b)
+    y, x = torch.nonzero(clear[0, 0], as_tuple=True)
+    count, none = len(y), np.zeros(3)
+    if count < 400:
+        return none, count
+    h, w = a.shape[2:]
+    r = torch.log2(a[0, 0, y, x] / b[0, 0, y, x]).cpu().numpy().astype(np.float64)
+    M = np.stack([np.ones(count), (x.cpu().numpy() + .5) / w - .5, (y.cpu().numpy() + .5) / h - .5], axis=1)
+    ridge = np.diag([0, 1, 1]) * count * .02     # no slope from a corner of the frame
+    fit = np.array([np.median(r), 0, 0])
+    for _ in range(12):
+        miss = np.abs(r - M @ fit)
+        weight = 1 / np.maximum(miss, .03)
+        fit = np.linalg.solve((M * weight[:, None]).T @ M + ridge * weight.mean(), (M * weight[:, None]).T @ r)
+    if abs(fit[0]) > 1.5 or np.abs(fit[1:]).max() > 1.5 or np.median(np.abs(r - M @ fit)) > .3:
+        return none, count
+    return fit, count
+
+
+def gain_field(nominal, match, y, x, h, w, dev) -> torch.Tensor:
+    """The donor's gain at rows y and columns x of an h x w frame, as (1, 1, rows, columns)."""
+    v = (torch.as_tensor(y, dtype=torch.float32, device=dev) + .5) / h - .5
+    u = (torch.as_tensor(x, dtype=torch.float32, device=dev) + .5) / w - .5
+    return (nominal * 2 ** (match[0] + match[1] * u[None, :] + match[2] * v[:, None]))[None, None].float()
+
+
+def level_highlights(estimate, base, measured_4, sure) -> None:
+    """Raise estimated highlights to the brightness measured around them, in place.
+
+    An estimate knows that a sky is brighter than the clip point, but not by how much. Where a moving
+    head hides that sky in the darkest frame, it would leave a dim patch in the shape of the head."""
+    H, W = base.shape[:2]
+    clipped = base[::4, ::4].max(axis=-1) >= pano_render.CLIP
+    use = (clipped & sure).astype(np.float32)
+    if use.sum() < 50:
+        return
+    guess = estimate[::4, ::4]
+    ratio = np.log2(np.clip(measured_4 / np.maximum(guess, 1e-3), 1, 64)) * use[..., None]
+    fill = np.full_like(ratio, 0)
+    h, w = use.shape
+    for sigma in (256, 64, 16, 4):      # coarse to fine: each scale takes over where it has support
+        k = max(1, sigma // 4)
+        small = (max(1, w // k), max(1, h // k))
+        n, d = (cv2.GaussianBlur(cv2.resize(v, small, interpolation=cv2.INTER_AREA), (0, 0), sigma / k) for v in (ratio, use))
+        fill = (n + .01 * cv2.resize(fill, small, interpolation=cv2.INTER_LINEAR)) / (d[..., None] + .01)
+    ys, xs = np.nonzero(base.max(axis=-1) >= .9)
+    raise_by = cv2.resize(fill, (W, H), interpolation=cv2.INTER_LINEAR)[ys, xs]
+    fade = np.clip((base[ys, xs].max(axis=-1) - .9) / (pano_render.CLIP - .9), 0, 1)[:, None]
+    estimate[ys, xs] *= 2 ** (raise_by * fade)
 
 
 def light_ratio(frame, ref):
@@ -348,78 +547,23 @@ def light_ratio(frame, ref):
     return 2 ** (frame.ev_log2 - ref.ev_log2) * ref.iso / max(frame.iso, 1)
 
 
-def fill_clipped_highlights(
-    hdr_cam: np.ndarray,
-    unrecovered: np.ndarray,
-    neutral: list[float] | np.ndarray,
-    *,
-    floor_l: float = 1.0,
-    feather: float = 8.0,
-) -> int:
-    """Replace pixels clipped in every frame with neutral white matched to their surroundings.
-
-    Modifies hdr_cam in-place only where unrecovered is True, leaving all pixels with real
-    donor data untouched. Returns the number of pixels updated.
-    """
-    if not unrecovered.any():
-        return 0
-    n = np.maximum(np.asarray(neutral, dtype=np.float32), 0.05)
-    H, W = unrecovered.shape
-    min_l = float(max(1.0 / n.min(), 1.0))
-
-    if unrecovered.all():
-        hdr_cam[:] = float(max(floor_l, min_l)) * n
-        return int(H * W)
-
-    labels, _ = ndi.label(unrecovered)
-    slices = ndi.find_objects(labels)
-    pad = max(12, int(np.ceil(feather)) + 4)
-    updated = 0
-
-    for comp_id, sl in enumerate(slices, start=1):
-        if sl is None:
-            continue
-        sy, sx = sl
-        y0, y1 = max(0, sy.start - pad), min(H, sy.stop + pad)
-        x0, x1 = max(0, sx.start - pad), min(W, sx.stop + pad)
-
-        comp = labels[y0:y1, x0:x1] == comp_id
-        unrec_sub = unrecovered[y0:y1, x0:x1]
-        patch = hdr_cam[y0:y1, x0:x1]
-
-        ring = ndi.binary_dilation(comp, iterations=3) & ~unrec_sub
-        if ring.any():
-            ring_wb = patch[ring] / n
-            level = max(float(np.percentile(ring_wb.max(axis=-1), 99)), min_l)
-        else:
-            level = float(max(floor_l, min_l))
-
-        neutral_fill = (level * n).astype(np.float32)
-        if feather > 0 and (~unrec_sub).any():
-            dist, inds = ndi.distance_transform_edt(unrec_sub, return_indices=True)
-            nearest = patch[inds[0], inds[1]]
-            nearest_wb_max = (nearest / n).max(axis=-1)
-            # Feather inward only from bright highlight neighbors; keep a crisp white edge
-            # next to dark silhouettes (roofs, branches, horizons) or tiny specular glints.
-            sky_frac = np.clip((nearest_wb_max / max(level, 1e-6) - 0.35) / 0.35, 0.0, 1.0)
-            eff_feather = min(float(feather), max(1.0, float(dist[comp].max()) * 0.5))
-            t = np.clip(dist / eff_feather, 0.0, 1.0)
-            t = t * t * (3.0 - 2.0 * t)
-            eff_t = (1.0 - (1.0 - t) * sky_frac).astype(np.float32)
-            blended = nearest * (1.0 - eff_t[..., None]) + neutral_fill * eff_t[..., None]
-            patch[comp] = blended[comp]
-        else:
-            patch[comp] = neutral_fill
-        updated += int(comp.sum())
-
-    return updated
+def pick_reference(frames: list[FrameInfo]) -> int:
+    """The frame the others are fitted to, from darkest to brightest: the middle one, unless it is mostly
+    clipped or lost in noise and another shows much more of the scene."""
+    def readable(f):
+        h, w = f.img.shape[:2]
+        small = cv2.resize(f.img, (max(1, w // 8), max(1, h // 8)), interpolation=cv2.INTER_AREA)
+        green = small[..., 1]
+        return float(((small.max(axis=-1) < .95) & (green > np.sqrt(noise_variance(green, f.iso)))).mean())
+    scores = [readable(f) for f in frames]
+    middle, best = len(frames) // 2, int(np.argmax(scores))
+    return best if scores[middle] < .5 and scores[best] > scores[middle] + .2 else middle
 
 
 def merge_n_frames_gpu(frames: list[FrameInfo], dev: torch.device, *, evidence=None) -> tuple[np.ndarray, dict]:
     """Align, deghost, and merge N exposure-bracketed frames into a linear float32 HDR image."""
-    # Sort darkest -> brightest; choose middle frame as motion reference
     frames = sorted(frames, key=lambda f: f.ev_log2)
-    ref_idx = len(frames) // 2
+    ref_idx = pick_reference(frames)
     ref = frames[ref_idx]
     base_np = ref.img
     H, W, _ = base_np.shape
@@ -429,40 +573,68 @@ def merge_n_frames_gpu(frames: list[FrameInfo], dev: torch.device, *, evidence=N
     ref_4 = torch.from_numpy(np.ascontiguousarray(base_np[::ds, ::ds])).permute(2, 0, 1).unsqueeze(0).to(dev)
 
     skipped = {}
-    aligned_meta = []  # per non-ref frame: (frame_idx, H_np, gain, ev_rel, mask_q, shift_info)
-    for idx, fr in enumerate(frames):
-        if idx == ref_idx:
-            continue
+    aligned_meta = []  # per non-ref frame: (index, (H_np, offsets), (nominal gain, exposure match, floor), ev_rel, mask_q, shift_info)
+
+    def fit(target, fr):
+        """fr fitted to another frame: (homography, offsets), measurements, problem or None."""
+        nom_gain = float(2.0 ** (target.ev_log2 - fr.ev_log2))
+        # The number of threads decides how sums round. Where a person and the view behind them moved
+        # apart, that alone tipped the fit from one to the other, so it is the same on every machine.
+        threads = torch.get_num_threads()
+        torch.set_num_threads(SOLVE_THREADS)
+        try:
+            H_np, info = solve_homography_gpu(target.img, fr.img, dev, gain_init=nom_gain, iso_ref=target.iso, iso_mov=fr.iso)
+        finally:
+            torch.set_num_threads(threads)
+        offsets, agree = local_offsets(target.img, fr.img, H_np, nom_gain, target.iso, fr.iso)
+        info["agree"] = None if math.isnan(agree) else round(agree, 3)
+        return (H_np, offsets), info, alignment_check(H_np, agree)
+
+    # Outward from the reference, so that a frame too dark or bright to compare with it can go
+    # through the last one that lined up.
+    placed = {}
+    highlights = None       # the darkest aligned frame at 1/4 of the size, and where it can be trusted
+    for idx in sorted((i for i in range(len(frames)) if i != ref_idx), key=lambda i: abs(i - ref_idx)):
+        fr = frames[idx]
         ev_rel = fr.ev_log2 - ref.ev_log2  # negative = darker, positive = brighter
         nom_gain = float(2.0 ** (-ev_rel))
-        H_np, shift_info = solve_homography_gpu(base_np, fr.img, dev, gain_init=nom_gain)
-
-        # Warp 1/4-res frame via homography for gain calibration + v1_region deghosting
-        m4 = torch.from_numpy(np.ascontiguousarray(fr.img[::ds, ::ds])).permute(2, 0, 1).unsqueeze(0).to(dev)
-        h4, w4 = ref_4.shape[2:]
-        grid4 = homography_grid(torch.from_numpy(H_np).to(dev), h4, w4, -1.0 + 1.0 / h4, 1.0 - 1.0 / h4)
-        m4_al = F.grid_sample(m4, grid4, mode="bilinear", padding_mode="border", align_corners=False)
-
-        # Calibrate exposure gain on well-exposed midtones
-        r_y, m_y = luma(ref_4), luma(m4_al)
-        valid_g = (r_y > 0.03) & (r_y < 0.75) & (m_y > 0.03) & (m_y < 0.75)
-        if valid_g.sum() >= 500:
-            med = float(torch.median(r_y[valid_g] / m_y[valid_g]).item())
-            gain = med if (0.65 * nom_gain < med < 1.5 * nom_gain) else nom_gain
-        else:
-            gain = nom_gain
-
-        overlap = (grid4.abs() < .999).all(dim=-1).unsqueeze(1)
-        usable = overlap & (r_y > .006) & (r_y < .85) & (m_y > .002) & (m_y < .85)
-        issue = alignment_check(H_np, r_y, m_y, luma(m4), usable, gain)
+        place, shift_info, issue = fit(ref, fr)
+        between = [i for i in placed if (i - ref_idx) * (idx - ref_idx) > 0]
+        if issue and between:
+            step = max(between, key=lambda i: abs(i - ref_idx))
+            onward, shift_info, issue = fit(frames[step], fr)
+            place = through(placed[step], onward, W, H)
+            shift_info["through"] = frames[step].path.name
         if issue:
             skipped[fr.path.name] = issue
             continue
-        m4_max = m4_al.max(dim=1, keepdim=True).values
-        mask_q = compute_v1_region_mask_gpu(ref_4, m4_al * gain, m4_max, is_brighter=(ev_rel > 0))
-        del m4, m4_al, grid4
-        aligned_meta.append((idx, H_np, gain, ev_rel, mask_q, shift_info))
+        placed[idx] = place
+        H_np, offsets = place
+        shift_info["local_px"] = [round(float(v), 1) for v in np.percentile(np.hypot(*offsets[::4, ::4].reshape(-1, 2).T), (50, 95))]
 
+        # The aligned frame at 1/4 of the size, for gain calibration and v1_region deghosting
+        x4, y4 = np.meshgrid(np.arange(0, W, ds, dtype=np.float32), np.arange(0, H, ds, dtype=np.float32))
+        sx, sy, inside4 = source_points(H_np, offsets, x4, y4, W, H)
+        m4_al = cv2.remap(fr.img, sx, sy, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+        m4_al = torch.from_numpy(m4_al).permute(2, 0, 1).unsqueeze(0).to(dev)
+
+        match, samples = exposure_match(ref_4, m4_al, nom_gain, ref.iso, fr.iso)
+        shift_info["exposure"] = [round(float(v), 2) for v in match]
+        gain = gain_field(nom_gain, match, np.arange(0, H, ds), np.arange(0, W, ds), H, W, dev)
+
+        m4_max = m4_al.max(dim=1, keepdim=True).values
+        variance = noise_variance(ref_4, ref.iso) + gain ** 2 * noise_variance(m4_al, fr.iso)
+        # Without a measured exposure, allow for a shutter that is 0.8 stops off.
+        floor = .7 if samples >= 400 else .5
+        mask_q = compute_v1_region_mask_gpu(ref_4, m4_al * gain, m4_max, ev_rel > 0, variance, floor)
+        if ev_rel < 0 and all(fr.ev_log2 <= frames[i].ev_log2 for i in placed):
+            sure = inside4 & (m4_max[0, 0].cpu().numpy() < .95) & (mask_q < .01)
+            highlights = (m4_al * gain)[0].permute(1, 2, 0).cpu().numpy(), sure
+        del m4_al
+        aligned_meta.append((idx, place, (nom_gain, match, floor), ev_rel, mask_q, shift_info))
+
+    if not aligned_meta:
+        raise ValueError("The frames don't line up: " + ", ".join(f"{k} {v}" for k, v in skipped.items()))
     del ref_4
     torch.cuda.empty_cache()
     if dev.type == "cuda": torch.cuda.synchronize()
@@ -470,10 +642,20 @@ def merge_n_frames_gpu(frames: list[FrameInfo], dev: torch.device, *, evidence=N
 
     # Strip-tiled full-res GPU merge (< 350 MB VRAM)
     t1 = time.perf_counter()
+    # Highlights come from the darkest frame that lines up. What clips there too, or where that frame
+    # doesn't reach, is estimated from the channels that survived, down to a neutral white.
+    darkest = min([ref_idx] + [m[0] for m in aligned_meta], key=lambda i: frames[i].ev_log2)
+    burnt = (frames[darkest].img.max(axis=-1) >= .995).astype(np.float32)
+    fallback = base_np.copy()
+    pano_render.recover_highlights(fallback, ref.as_shot_neutral)
+    if highlights is not None:
+        level_highlights(fallback, base_np, *highlights)
+    if darkest != ref_idx:
+        pano_render.recover_highlights(frames[darkest].img, ref.as_shot_neutral)
     hdr_np = np.empty_like(base_np)
-    unrecovered = np.zeros((H, W), dtype=bool)
+    unrecovered = 0
     strip_h = 384
-    pad = 8
+    pad = 12
     mask_tensors = {idx: torch.from_numpy(mq).unsqueeze(0).unsqueeze(0).to(dev) for idx, _, _, _, mq, _ in aligned_meta}
 
     with torch.no_grad():
@@ -489,38 +671,52 @@ def merge_n_frames_gpu(frames: list[FrameInfo], dev: torch.device, *, evidence=N
             w_base = ((.995 - base_max) / .18).clamp(0, 1)
             num = base * w_base
             den = w_base.clone()
+            measured = w_base.clone()      # the part of den that no estimate went into
             variance = w_base.square()
             dark = torch.zeros_like(den)
             bright = torch.zeros_like(den)
             protected = torch.zeros_like(den)
-            for idx, H_np, gain, ev_rel, _, _ in aligned_meta:
-                donor, inside = warp_strip_homography_gpu(frames[idx].img, H_np, py0, py1, dev)
+            for idx, (H_np, offsets), (nom_gain, match, floor), ev_rel, _, _ in aligned_meta:
+                donor, inside = warp_strip(frames[idx].img, H_np, py0, py1, dev, offsets)
+                # Resampling rings around lamps. Real values don't go below black by more than noise.
+                donor.clamp_(min=-6 * math.sqrt(noise_model(frames[idx].iso)[1]))
                 peak = donor.amax(dim=1, keepdim=True)
+                gain = gain_field(nom_gain, match, np.arange(py0, py1), np.arange(W), H, W, dev)
                 # Use a fixed upsampling scale so feathering is continuous across strips.
                 mask = F.interpolate(mask_tensors[idx][:, :, py0//ds:(py1+ds-1)//ds],
                                      scale_factor=ds, mode="bilinear", align_corners=False)[:, :, :sh, :W]
                 light = max(.001, light_ratio(frames[idx], ref))
-                eligible = inside * ((.995 - peak) / .12).clamp(0, 1)
+                if idx == darkest:
+                    eligible = inside.float()
+                elif ev_rel > 0:
+                    # Keep clear of the ringing and false colour around clipped spots.
+                    near = F.max_pool2d(peak, 5, stride=1, padding=2)
+                    eligible = inside * ((.995 - near) / .12).clamp(0, 1)
+                else:
+                    eligible = inside * ((.995 - peak) / .12).clamp(0, 1)
                 if ev_rel <= 0:
                     eligible *= ((base_max - .60) / .25).clamp(0, 1)
                 protected = torch.maximum(protected, eligible * mask)
                 # Inverse shot variance approximation, with a dark read-noise floor.
                 reliability = peak / (peak + .002)
                 w = eligible * (1 - mask) * reliability * min(16., light)
+                w = w * agreement(base, donor, gain, ref.iso, frames[idx].iso, floor)
                 donor.mul_(gain)
                 num.addcmul_(donor, w)
                 den.add_(w)
+                measured.add_(w * (1 - warp_strip(burnt, H_np, py0, py1, dev, offsets)[0].clamp(0, 1)) if idx == darkest else w)
                 variance.add_(w.square() / light)
                 (bright if ev_rel > 0 else dark).add_(w)
                 del donor, peak, mask, w, eligible, inside
 
-            out = torch.where(den > 1e-6, num / den.clamp_min(1e-6), base)
+            rest = torch.from_numpy(fallback[py0:py1]).permute(2, 0, 1).unsqueeze(0).to(dev)
+            out = torch.where(den > 1e-6, num / den.clamp_min(1e-6), rest)
             iy0, iy1 = y0 - py0, y1 - py0
-            unrecovered[y0:y1] = (den[:, 0, iy0:iy1, :] <= 1e-6).squeeze(0).cpu().numpy()
+            unrecovered += int((measured[:, 0, iy0:iy1, :] <= 1e-6).sum())
             if evidence is not None:
                 shadow = luma(base) < .03
                 clipped = base_max >= .995
-                valid = den > 1e-6
+                valid = measured > 1e-6
                 effective = den.square() / variance.clamp_min(1e-10)
                 stops = torch.log2(effective.clamp_min(1)) * shadow * valid
                 maps = torch.cat((clipped & valid, shadow * bright / den.clamp_min(1e-6),
@@ -528,15 +724,11 @@ def merge_n_frames_gpu(frames: list[FrameInfo], dev: torch.device, *, evidence=N
                                   stops, dark / den.clamp_min(1e-6)), dim=1)
                 evidence.append(F.avg_pool2d(maps[:, :, iy0:iy1], ds, ceil_mode=True)[0].cpu().numpy())
             hdr_np[y0:y1] = out[:, :, iy0:iy1, :].squeeze(0).permute(1, 2, 0).cpu().numpy()
-            del base, base_max, num, den, out
+            del base, base_max, num, den, measured, rest, out
         if dev.type == "cuda": torch.cuda.synchronize()
 
     del mask_tensors
     torch.cuda.empty_cache()
-    if unrecovered.any():
-        max_gain = max([1.0] + [float(g) for _, _, g, _, _, _ in aligned_meta])
-        n_min = max(float(min(ref.as_shot_neutral)), 0.05)
-        fill_clipped_highlights(hdr_np, unrecovered, ref.as_shot_neutral, floor_l=max_gain / n_min)
     t_merge = time.perf_counter() - t1
 
     stats = {
@@ -547,205 +739,72 @@ def merge_n_frames_gpu(frames: list[FrameInfo], dev: torch.device, *, evidence=N
         "merge_s": round(t_merge, 2),
         "motion_pct": {frames[idx].path.name: round(float(mq.mean() * 100.0), 1) for idx, _, _, _, mq, _ in aligned_meta},
         "shifts": {frames[idx].path.name: info for idx, _, _, _, _, info in aligned_meta},
+        "estimated_pct": round(unrecovered / (H * W) * 100, 3),
         "hdr_max": round(float(hdr_np.max()), 3),
     }
     return hdr_np, stats
 
 
-def _encode_deflate_pred3_tile(tile_f16_be: np.ndarray) -> bytes:
-    """Encode a tile [th, tw, 3] big-endian float16 with Adobe Tech Note 3 Predictor=3 (stride=3) + Deflate."""
-    th, tw, c = tile_f16_be.shape
-    b_u8 = tile_f16_be.view(np.uint8).reshape(th, tw * c, 2)
-    shuf = np.concatenate([b_u8[:, :, 0], b_u8[:, :, 1]], axis=1)  # MSB plane then LSB plane per row
-    diff = shuf.copy()
-    diff[:, c:] = (shuf[:, c:].astype(np.int16) - shuf[:, :-c].astype(np.int16)) & 0xFF
-    return zlib.compress(diff.tobytes(), level=5)
-
-
-def write_compressed_float16_dng(
-    out_path: Path,
-    hdr_f32: np.ndarray,
-    ref: FrameInfo,
-    tile_size: int = 512,
-):
-    """Write a DNG 1.4 tiled 16-bit IEEE float Linear Raw DNG (Deflate + Predictor=3, lossless)."""
-    H, W, C = hdr_f32.shape
-    assert C == 3
-
-    cam_key = f"{ref.make.upper()} {ref.model.upper()}"
-    prof = KNOWN_CAMERA_PROFILES.get(cam_key)
-    if prof:
-        unique_model = prof["unique_model"]
-        cm1, cm2, cal = prof["cm1"], prof["cm2"], prof["cal"]
-    else:
-        unique_model = f"{ref.make} {ref.model}".strip()
-        if ref.rgb_xyz_matrix is not None and np.isfinite(ref.rgb_xyz_matrix).all():
-            cm = ref.rgb_xyz_matrix.reshape(-1).tolist()
-        else:
-            cm = [0.7, -0.2, 0.0, -0.4, 1.2, 0.2, -0.05, 0.15, 0.7]
-        cm1, cm2 = cm, cm
-        cal = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
-
-    # Convert to big-endian float16 (required by TIFF Tech Note 3 Predictor=3) and pad to tile grid
-    tw = th = tile_size
-    nx = (W + tw - 1) // tw
-    ny = (H + th - 1) // th
-    pad_w = nx * tw - W
-    pad_h = ny * th - H
-    f16_be = np.clip(hdr_f32, 0.0, 65000.0).astype(">f2")
-    if pad_h or pad_w:
-        f16_be = np.pad(f16_be, ((0, pad_h), (0, pad_w), (0, 0)), mode="edge")
-
-    tiles_in = [
-        f16_be[ty * th:(ty + 1) * th, tx * tw:(tx + 1) * tw]
-        for ty in range(ny)
-        for tx in range(nx)
-    ]
-    with ThreadPoolExecutor(max_workers=8) as ex:
-        tiles_cmp = list(ex.map(_encode_deflate_pred3_tile, tiles_in))
-    n_tiles = len(tiles_cmp)
-
-    entries = []
-    def add_short(tag, vals):
-        vals = [vals] if isinstance(vals, int) else list(vals)
-        entries.append((tag, 3, len(vals), struct.pack(f"<{len(vals)}H", *vals)))
-    def add_long(tag, vals):
-        vals = [vals] if isinstance(vals, int) else list(vals)
-        entries.append((tag, 4, len(vals), struct.pack(f"<{len(vals)}I", *vals)))
-    def add_byte(tag, vals):
-        entries.append((tag, 1, len(vals), bytes(vals)))
-    def add_ascii(tag, s: str):
-        b = s.encode("ascii", errors="replace") + b"\x00"
-        entries.append((tag, 2, len(b), b))
-    def add_rational(tag, vals):
-        b = b"".join(struct.pack("<II", int(round(v * 1000000)), 1000000) for v in vals)
-        entries.append((tag, 5, len(vals), b))
-    def add_srational(tag, vals):
-        b = b"".join(struct.pack("<ii", int(round(v * 10000)), 10000) for v in vals)
-        entries.append((tag, 10, len(vals), b))
-
-    add_long(254, 0)                            # NewSubfileType = full-res
-    add_long(256, W)                            # ImageWidth
-    add_long(257, H)                            # ImageLength
-    add_short(258, [16, 16, 16])                # BitsPerSample
-    add_short(259, 8)                           # Compression = Adobe Deflate
-    add_short(262, 34892)                       # PhotometricInterpretation = Linear Raw
-    add_ascii(271, ref.make)                    # Make
-    add_ascii(272, ref.model)                   # Model
-    add_short(274, 1)                           # Orientation = Horizontal (normal)
-    add_short(277, 3)                           # SamplesPerPixel = 3
-    add_short(284, 1)                           # PlanarConfiguration = Chunky
-    add_short(317, 3)                           # Predictor = Floating Point Horizontal Differencing
-    add_long(322, tw)                           # TileWidth
-    add_long(323, th)                           # TileLength
-    add_long(324, [0] * n_tiles)                # TileOffsets (patched below)
-    add_long(325, [len(t) for t in tiles_cmp])  # TileByteCounts
-    add_short(339, [3, 3, 3])                   # SampleFormat = IEEE Floating Point
-    add_byte(50706, [1, 4, 0, 0])               # DNGVersion = 1.4.0.0
-    add_byte(50707, [1, 4, 0, 0])               # DNGBackwardVersion = 1.4.0.0
-    add_ascii(50708, unique_model)              # UniqueCameraModel
-    add_rational(50714, [0.0, 0.0, 0.0])        # BlackLevel = 0 0 0
-    add_long(50717, [1, 1, 1])                  # WhiteLevel = 1 1 1 (float nominal white)
-    add_srational(50721, cm1)                   # ColorMatrix1 (StdA)
-    add_srational(50722, cm2)                   # ColorMatrix2 (D65)
-    add_srational(50723, cal)                   # CameraCalibration1
-    add_srational(50724, cal)                   # CameraCalibration2
-    add_rational(50728, ref.as_shot_neutral)    # AsShotNeutral
-    add_srational(50730, [0.0])                 # BaselineExposure = 0.0
-    add_rational(50734, [1.0])                  # LinearResponseLimit
-    add_short(50778, 17)                        # CalibrationIlluminant1 = StdA
-    add_short(50779, 21)                        # CalibrationIlluminant2 = D65
-
-    entries.sort(key=lambda x: x[0])
-
-    ifd_offset = 8
-    ifd_size = 2 + 12 * len(entries) + 4
-    data_cursor = ifd_offset + ifd_size
-    if data_cursor % 2:
-        data_cursor += 1
-
-    ext_offsets = {}
-    for tag, ttype, count, payload in entries:
-        if len(payload) > 4:
-            ext_offsets[tag] = data_cursor
-            data_cursor += len(payload)
-            if data_cursor % 2:
-                data_cursor += 1
-
-    if data_cursor % 4:
-        data_cursor += 4 - (data_cursor % 4)
-    tile_offsets = []
-    cur = data_cursor
-    for t in tiles_cmp:
-        tile_offsets.append(cur)
-        cur += len(t)
-
-    entries = [
-        (tag, ttype, count, struct.pack(f"<{n_tiles}I", *tile_offsets) if tag == 324 else payload)
-        for (tag, ttype, count, payload) in entries
-    ]
-
-    with built_locally(out_path) as local:
-        with open(local, "wb") as f:
-            f.write(struct.pack("<2sHI", b"II", 42, ifd_offset))
-            f.write(struct.pack("<H", len(entries)))
-            for tag, ttype, count, payload in entries:
-                if len(payload) <= 4:
-                    f.write(struct.pack("<HHI", tag, ttype, count) + payload + b"\x00" * (4 - len(payload)))
-                else:
-                    f.write(struct.pack("<HHII", tag, ttype, count, ext_offsets[tag]))
-            f.write(struct.pack("<I", 0))
-            if f.tell() % 2:
-                f.write(b"\x00")
-            for tag, ttype, count, payload in entries:
-                if len(payload) > 4:
-                    assert f.tell() == ext_offsets[tag]
-                    f.write(payload)
-                    if f.tell() % 2:
-                        f.write(b"\x00")
-            while f.tell() < data_cursor:
-                f.write(b"\x00")
-            for t in tiles_cmp:
-                f.write(t)
-
-        # Copy camera/lens/exposure/GPS EXIF from reference RAW, preserving Orientation=1
-        subprocess.run([
-            "exiftool", "-overwrite_original",
-            "-TagsFromFile", str(ref.path),
-            "-EXIF:all", "-GPS:all",
-            "-Orientation#=1",
-            "-Software=CullingBay GPU HDR v2",
-            str(local),
-        ], check=True, stdout=subprocess.DEVNULL)
+def write_hdr_dng(out_path: Path, hdr_f32: np.ndarray, ref: FrameInfo, frames: list[FrameInfo]) -> None:
+    """Store the merge as 16-bit floats, bit-exact, in the layout of Lightroom's own HDR merges:
+    everything fits under the white level, and BaselineExposure puts the brightness back."""
+    stops = min(max(math.ceil(math.log2(max(float(hdr_f32.max()), 1e-6))), 0), 10)
+    pixels = np.clip(hdr_f32 * np.float32(linear_dng.FLOAT_WHITE / 2 ** stops), -65504, 65504).astype(np.float16)
+    # Noise near white comes from the darkest frame, near black from the brightest.
+    dark, bright = min(frames, key=lambda f: f.ev_log2), max(frames, key=lambda f: f.ev_log2)
+    noise = (2 ** (ref.ev_log2 - dark.ev_log2 - stops) / noise_model(dark.iso)[0],
+             4 ** (ref.ev_log2 - bright.ev_log2 - stops) * noise_model(bright.iso)[1])
+    linear_dng.write_dng(out_path, pixels, neutral=ref.as_shot_neutral, exposure=stops, noise=noise, source=ref.path,
+                         profile=camera_profile(ref.make, ref.model, ref.rgb_xyz_matrix),
+                         software="CullingBay HDR v3", workers=8)
 
 
 def merge_bracket_to_dng(raw_paths: list[Path], out_path: Path, device: str = "cuda") -> dict:
     if len(raw_paths) < 2:
         raise ValueError("Need at least 2 bracket frames to merge")
+    # The decoded frames wait on disk, half a gigabyte each. In memory, five of them and the alignment
+    # passed the ingest job's 6 GB.
+    with tempfile.TemporaryDirectory(prefix="hdr-") as tmp:
+        return _merge_bracket(raw_paths, out_path, device, Path(tmp))
+
+
+def _merge_bracket(raw_paths: list[Path], out_path: Path, device: str, work: Path) -> dict:
     dev = torch.device(device if torch.cuda.is_available() else "cpu")
 
     t_total = time.perf_counter()
     t0 = time.perf_counter()
-    metas = [read_exif_meta(p) for p in raw_paths]
-    with ThreadPoolExecutor(max_workers=min(4, len(raw_paths))) as ex:
-        decoded = list(ex.map(decode_camera_linear, raw_paths))
+    metas = pano_render.read_frames(raw_paths)
+    flip = pano_render.common_flip(metas)
+
+    def decode(job):
+        i, path = job
+        img, neutral, matrix = decode_camera_linear(path, flip)
+        np.save(work / f"{i}.npy", img)
+        del img
+        # "c": changes stay in memory, and only the parts that change take any.
+        return np.asarray(np.load(work / f"{i}.npy", mmap_mode="c")), neutral, matrix
+
+    with ThreadPoolExecutor(max_workers=2) as ex:       # each takes over 1 GB while it runs
+        decoded = list(ex.map(decode, enumerate(raw_paths)))
     t_decode = time.perf_counter() - t0
 
     frames = []
-    for p, (ev_log2, make, model, iso), (img, asn, xyz) in zip(raw_paths, metas, decoded):
-        frames.append(FrameInfo(path=p, ev_log2=ev_log2, make=make, model=model,
-                                as_shot_neutral=asn, rgb_xyz_matrix=xyz, iso=iso, img=img))
+    for p, meta, (img, asn, xyz) in zip(raw_paths, metas, decoded, strict=True):
+        frames.append(FrameInfo(path=p, ev_log2=float(np.log2(meta.exposure)), make=meta.make, model=meta.model,
+                                as_shot_neutral=asn, rgb_xyz_matrix=xyz, iso=meta.iso, img=img))
+    if len({f.img.shape for f in frames}) > 1:
+        raise ValueError("The bracket's frames differ in size")
 
     evidence = []
     hdr_cam, stats = merge_n_frames_gpu(frames, dev, evidence=evidence)
-    ref = sorted(frames, key=lambda f: f.ev_log2)[len(frames) // 2]
+    ref = next(f for f in frames if f.path.name == stats["ref_frame"])
     stats["base_iso"] = int(round(ref.iso))
     if ref.img is not None:
         ref_luma = ref.img[::4, ::4].mean(axis=-1)
         stats["base_dark_pct"] = round(float((ref_luma < 0.03).mean() * 100.0), 1)
 
     t_w = time.perf_counter()
-    write_compressed_float16_dng(out_path, hdr_cam, ref)
+    write_hdr_dng(out_path, hdr_cam, ref, [f for f in frames if f.path.name not in stats["excluded"]])
     t_write = time.perf_counter() - t_w
 
     from review.hdr_render import drop_assets, save_pair

@@ -1,0 +1,345 @@
+"""Camera-linear pixels in and out: demosaic RAWs, and write merges as Lightroom-ready linear DNGs.
+
+The merge may outlive its RAWs, so its pixels are stored bit-exact. JPEG XL (DNG 1.7, what
+Lightroom uses for its own merges) takes about 40 % of the uncompressed size. LibRaw can't read it,
+only the embedded JPEG preview, so read_picture and read_headroom do that for the review app.
+"""
+from __future__ import annotations
+
+import math
+import subprocess
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import numpy as np
+
+from review.local_dng import built_locally
+
+TILE = 512
+JXL_DNG = 52546
+LINEAR_RAW = 34892
+PREVIEW_EDGE = 3072
+FLOAT_WHITE = 32768     # what Lightroom uses in its HDR merges
+PEDESTAL = 1024         # where black sits in 16-bit integers, so that noise can go below it
+
+# Adobe's matrices for known bodies, so Lightroom treats a merge like a RAW from the same camera.
+# exposure, noise, sharpness: the baselines Lightroom gives this camera's files. Other bodies use LibRaw's matrix.
+CAMERA_PROFILES: dict[str, dict] = {
+    "SONY ILCE-7RM3": {
+        "unique_model": "Sony ILCE-7RM3",
+        "cm1": [0.7683, -0.3276, 0.0299, -0.3630, 1.0892, 0.3161, -0.0162, 0.0671, 0.7133],
+        "cm2": [0.6640, -0.1847, -0.0503, -0.5238, 1.3010, 0.2474, -0.0993, 0.1673, 0.6527],
+        "cal": [0.9778, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0326],
+        "exposure": 0.15, "noise": 0.6, "sharpness": 1.33,
+    },
+}
+XYZ_FROM_SRGB = np.array([[0.4124564, 0.3575761, 0.1804375], [0.2126729, 0.7151522, 0.0721750],
+                          [0.0193339, 0.1191920, 0.9503041]])
+
+
+def noise_model(iso) -> tuple[float, float]:
+    """(electrons at the clip point, variance at black) for a linear signal where 1 is the clip point.
+
+    Measured on an A7R III, whose bracketed frames hold 12 bits. Other full-frame bodies are close
+    enough: the thresholds below leave a margin of four."""
+    electrons = 72000 * 100 / max(iso, 50)
+    read = 8.0 if iso < 640 else 1.7
+    return electrons, (read / electrons) ** 2 + 1.8e-4 ** 2
+
+
+def camera_rgb(raw, neutral, half_size: bool = False, flip: int | None = None) -> np.ndarray:
+    """Demosaic an open rawpy RAW to float32 camera RGB. 0 = black level, 1.0 = sensor clip in every channel.
+
+    Demosaicing compares the colours with each other, so it needs white-balanced data. On unbalanced
+    data it left teal and pink speckles in foliage that nothing can remove later. The balance is
+    taken out again afterwards. DHT kept the most detail and the least false colour of LibRaw's
+    methods.
+
+    Noise around black goes below zero and stays there. LibRaw cuts it off, which lifts red and blue
+    in deep shadows: they turned purple when brightened, and averaging frames could not undo it.
+
+    flip: LibRaw's code for how to turn the picture, instead of what the file says."""
+    import rawpy
+    gain = 1 / np.maximum(np.asarray(neutral, np.float64), 0.05)
+    share = gain / gain.max()       # the largest is 1, so balancing pushes nothing past the top
+    mosaic, colours = raw.raw_image_visible, raw.color_desc.decode()
+    black, white = raw.black_level_per_channel, raw.white_level
+    if mosaic is None or mosaic.ndim != 2 or raw.raw_pattern.shape != (2, 2) or not set(colours) <= set("RGB"):
+        raise ValueError("Only RAWs with a Bayer sensor can be merged")
+    for y in range(2):
+        for x in range(2):
+            k = int(raw.raw_pattern[y, x])
+            site = mosaic[y::2, x::2]
+            step = share["RGB".index(colours[k])] * (65535 - PEDESTAL) / (white - black[k])
+            site[:] = np.clip((site.astype(np.float32) - black[k]) * np.float32(step) + (PEDESTAL + .5), 0, 65535)
+    # adjust_maximum_thr: LibRaw otherwise rescales a frame to its own brightest pixel.
+    rgb = raw.postprocess(use_camera_wb=False, user_wb=[1, 1, 1, 1], user_black=0, user_sat=65535,
+                          half_size=half_size, no_auto_bright=True, output_bps=16, gamma=(1, 1),
+                          output_color=rawpy.ColorSpace.raw, adjust_maximum_thr=0.0,
+                          highlight_mode=rawpy.HighlightMode.Ignore, user_flip=flip,
+                          demosaic_algorithm=rawpy.DemosaicAlgorithm.DHT).astype(np.float32)
+    rgb -= PEDESTAL
+    rgb *= (1 / share / (65535 - PEDESTAL)).astype(np.float32)
+    return np.minimum(rgb, 1.0, out=rgb)
+
+
+def camera_profile(make: str, model: str, xyz_to_cam=None) -> dict:
+    known = CAMERA_PROFILES.get(f"{make} {model}".strip().upper())
+    if known:
+        return known
+    cm = None if xyz_to_cam is None else np.asarray(xyz_to_cam, float).reshape(-1)[:9]
+    if cm is None or not np.isfinite(cm).all() or not cm.any():
+        cm = np.array([0.7, -0.2, 0.0, -0.4, 1.2, 0.2, -0.05, 0.15, 0.7])
+    return {"unique_model": f"{make} {model}".strip(), "cm1": cm.tolist(), "cm2": cm.tolist(),
+            "cal": np.eye(3).reshape(-1).tolist(), "exposure": 0.0}
+
+
+def colour_matrix(neutral, cm) -> np.ndarray:
+    """From camera RGB to linear sRGB, as rows for pixels @ matrix. Neutral grey stays grey."""
+    to_cam = np.asarray(cm, float).reshape(3, 3) @ XYZ_FROM_SRGB
+    balance = np.diag(1 / np.asarray(neutral, float))
+    return (balance @ np.linalg.inv(to_cam / to_cam.sum(1, keepdims=True)).T).astype(np.float32)
+
+
+def auto_gain(rgb) -> float:
+    """Place the median at a mid grey, but don't lift night scenes to daylight or blow a bright one."""
+    y = rgb.reshape(-1, 3) @ np.array([0.2126, 0.7152, 0.0722], np.float32)
+    lit = y[y > 0]
+    if not lit.size:
+        return 1.0
+    return min(0.16 / max(float(np.median(lit)), 1e-6), 1.6 / max(float(np.percentile(lit, 98)), 1e-6))
+
+
+def shoulder(x, start: float = 0.6):
+    """Highlights above start approach 1 instead of clipping."""
+    return np.where(x < start, x, 1 - (1 - start) * np.exp(-(x - start) / (1 - start)))
+
+
+def to_srgb8(rgb) -> np.ndarray:
+    x = np.maximum(shoulder(rgb), 0)
+    x = np.where(x <= 0.0031308, 12.92 * x, 1.055 * np.maximum(x, 1e-6) ** (1 / 2.4) - 0.055)
+    return (np.clip(x, 0, 1) * 255 + 0.5).astype(np.uint8)
+
+
+def render_preview(linear, neutral, cm, edge: int = PREVIEW_EDGE, black: float = 0) -> np.ndarray:
+    """An sRGB picture of camera-linear data: white balance, automatic brightness, soft highlights."""
+    import cv2
+    step = max(1, max(linear.shape[:2]) // (2 * edge))
+    small = np.asarray(linear[::step, ::step]).astype(np.float32)
+    k = min(1.0, edge / max(small.shape[:2]))
+    if k < 1:
+        small = cv2.resize(small, None, fx=k, fy=k, interpolation=cv2.INTER_AREA)
+    rgb = (small - black) @ colour_matrix(neutral, cm)
+    return to_srgb8(rgb * auto_gain(rgb))
+
+
+def levels(dtype) -> tuple[int, int]:
+    """(black, white) as write_dng stores them."""
+    return (PEDESTAL, 65535) if np.dtype(dtype).kind == "u" else (0, FLOAT_WHITE)
+
+
+def _tiles(pixels, workers):
+    import imagecodecs
+    h, w = pixels.shape[:2]
+    spots = [(y, x) for y in range(0, h, TILE) for x in range(0, w, TILE)]
+
+    def encode(spot):
+        y, x = spot
+        tile = np.ascontiguousarray(pixels[y:y + TILE, x:x + TILE])
+        if tile.shape[:2] != (TILE, TILE):
+            tile = np.pad(tile, ((0, TILE - tile.shape[0]), (0, TILE - tile.shape[1]), (0, 0)), mode="edge")
+        return imagecodecs.jpegxl_encode(tile, lossless=True, effort=3, numthreads=1)
+
+    with ThreadPoolExecutor(workers) as pool:
+        for start in range(0, len(spots), 64):      # a few at a time: the result can pass 1 GB
+            yield from pool.map(encode, spots[start:start + 64])
+
+
+def write_dng(out_path: Path, pixels, *, neutral, profile: dict, exposure: float, source: Path,
+              software: str, noise=None, preview=None, crop=None, workers: int = 4) -> None:
+    """pixels: camera-linear RGB (a memory map is fine), either uint16 with PEDESTAL = black and 65535 =
+    white level, or float16 with 0 and FLOAT_WHITE. Both may go below black.
+    exposure: stops to add so that it renders as bright as the source frame.
+    noise: (a, b) with a variance of a * x + b at the level x, where 1 is white. Lightroom's noise
+    reduction starts from it.
+    crop: normalized x, y, width, height that Lightroom opens with. The rest stays available."""
+    import tifffile
+    h, w = pixels.shape[:2]
+    black, white = levels(pixels.dtype)
+
+    def ratio(values, scale=1000000):
+        return tuple(n for v in values for n in (int(round(v * scale)), scale))
+
+    B, ASCII, SHORT, LONG, RATIONAL, SRATIONAL, FLOAT, DOUBLE = 1, 2, 3, 4, 5, 10, 11, 12
+    brighter = profile["exposure"] + exposure
+    main = [
+        (50706, B, 4, (1, 7, 0, 0), True),                          # DNGVersion
+        (50707, B, 4, (1, 7, 0, 0), True),                          # DNGBackwardVersion
+        (50708, ASCII, 0, profile["unique_model"], True),
+        (50721, SRATIONAL, 9, ratio(profile["cm1"], 10000), True),  # standard light A
+        (50722, SRATIONAL, 9, ratio(profile["cm2"], 10000), True),  # D65
+        (50723, SRATIONAL, 9, ratio(profile["cal"], 10000), True),
+        (50724, SRATIONAL, 9, ratio(profile["cal"], 10000), True),
+        (50728, RATIONAL, 3, ratio(neutral), True),                 # AsShotNeutral
+        (50730, SRATIONAL, 1, ratio([brighter]), True),   # BaselineExposure
+        (50731, RATIONAL, 1, ratio([profile.get("noise", 1.0)]), True),         # BaselineNoise
+        (50732, RATIONAL, 1, ratio([profile.get("sharpness", 1.0)]), True),     # BaselineSharpness
+        (50734, RATIONAL, 1, ratio([1.0]), True),                   # LinearResponseLimit
+        # Adobe subtracts a fixed amount from the shadows. Without this it would grow with exposure
+        # and turn the shadows of a merge black.
+        (50739, RATIONAL, 1, ratio([min(1.0, 2 ** -(brighter - profile["exposure"]))]), True),  # ShadowScale
+        (50778, SHORT, 1, 17, True),
+        (50779, SHORT, 1, 21, True),
+    ]
+    raw = [
+        (50714, RATIONAL, 3, ratio([black] * 3, 1), True),        # BlackLevel
+        (50717, LONG, 3, (white,) * 3, True),                       # WhiteLevel
+        (50719, RATIONAL, 2, ratio([0, 0], 1), True),               # DefaultCropOrigin
+        (50720, RATIONAL, 2, ratio([w, h], 1), True),               # DefaultCropSize
+        (52553, FLOAT, 1, 0.0, True),                               # JXLDistance: lossless
+        (52554, LONG, 1, 3, True),                                  # JXLEffort
+        (52555, LONG, 1, 4, True),                                  # JXLDecodeSpeed
+    ]
+    if noise:
+        raw.append((51041, DOUBLE, 6, tuple(noise) * 3, True))      # NoiseProfile
+    if crop:
+        x, y, cw, ch = crop
+        raw.append((51125, RATIONAL, 4, ratio([y, x, y + ch, x + cw]), True))   # DefaultUserCrop
+    if preview is None:
+        preview = render_preview(pixels, neutral, profile["cm2"], black=black)
+    import cv2
+    k = 256 / max(preview.shape[:2])
+    thumb = cv2.resize(preview, None, fx=k, fy=k, interpolation=cv2.INTER_AREA) if k < 1 else preview
+
+    def jpeg(tif, image, quality, **kw):
+        ok, data = cv2.imencode(".jpg", image[..., ::-1], [cv2.IMWRITE_JPEG_QUALITY, quality,
+                                                           cv2.IMWRITE_JPEG_SAMPLING_FACTOR,
+                                                           cv2.IMWRITE_JPEG_SAMPLING_FACTOR_444])
+        if not ok:
+            raise RuntimeError("preview encoding failed")
+        tif.write(iter([data.tobytes()]), shape=image.shape, dtype=np.uint8, photometric="ycbcr",
+                  compression="jpeg", subsampling=(1, 1), rowsperstrip=image.shape[0], subfiletype=1,
+                  metadata=None, **kw)
+
+    with built_locally(out_path) as local:
+        # Readers of small TIFFs stop at 4 GB. The largest sweep so far compresses to a fifth of that.
+        with tifffile.TiffWriter(local, bigtiff=False) as tif:
+            jpeg(tif, thumb, 85, subifds=2, extratags=main, software=software)
+            tif.write(_tiles(pixels, workers), shape=(h, w, 3), dtype=pixels.dtype, photometric="rgb",
+                      planarconfig="contig", tile=(TILE, TILE), compression=JXL_DNG, subfiletype=0,
+                      metadata=None, software=False, extratags=raw)
+            jpeg(tif, preview, 90, software=False)
+        # Written as RGB, because for LinearRaw tifffile declares two of the colours "extra samples".
+        with tifffile.TiffFile(local, mode="r+b") as tif:
+            tif.pages[0].pages[0].tags["PhotometricInterpretation"].overwrite(LINEAR_RAW)
+        subprocess.run(["exiftool", "-overwrite_original", "-q", "-q", "-TagsFromFile", str(source),
+                        "-Make", "-Model", "-ModifyDate", "-Artist", "-Copyright", "-ExifIFD:all", "-GPS:all",
+                        "--ExifImageWidth", "--ExifImageHeight", "-IFD0:Orientation#=1", str(local)], check=True)
+
+
+def baseline_exposure(scale: float) -> float:
+    return math.log2(1 / scale)
+
+
+# ---------------------------------------------------------------- reading merges back
+
+TILES_IN_PROGRESS = 400 * 1024 ** 2
+
+
+class _Merge:
+    """A JPEG XL LinearRaw DNG, tile by tile. Raises ValueError for anything else."""
+
+    def __init__(self, path):
+        import tifffile
+        self.file = tifffile.TiffFile(path)
+        try:
+            top = self.file.pages[0]
+            self.page = next((q for q in [top, *(top.pages or [])] if q.photometric == LINEAR_RAW
+                              and q.compression in (JXL_DNG, 50002) and int(q.tags["NewSubfileType"].value) == 0), None)
+            if self.page is None or self.page.samplesperpixel != 3 or "OpcodeList2" in self.page.tags:
+                raise ValueError("Not a JPEG XL linear DNG")
+            numbers = lambda tags, name: np.array(tags[name].value, float).reshape(-1, 2) @ [1, 0] / np.array(
+                tags[name].value, float).reshape(-1, 2)[:, 1]
+            self.neutral = numbers(top.tags, "AsShotNeutral")
+            self.cm = numbers(top.tags, "ColorMatrix2")
+            self.black = float(numbers(self.page.tags, "BlackLevel").flat[0]) if "BlackLevel" in self.page.tags else 0.0
+            self.white = float(np.ravel(self.page.tags["WhiteLevel"].value)[0])
+            self.exposure = 2 ** float(numbers(top.tags, "BaselineExposure")[0])
+        except BaseException:
+            self.file.close()
+            raise
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.file.close()
+
+    def tiles(self, step: int = 1, every: int = 1, workers: int = 4):
+        """Yield (y, x, linear sRGB float32) with every step x step pixels averaged into one.
+        every: take only one tile in so many."""
+        import cv2
+        import imagecodecs
+        page, handle = self.page, self.file.filehandle
+        th, tw, (h, w) = page.tilelength, page.tilewidth, page.shape[:2]
+        across = (w + tw - 1) // tw
+        colour = colour_matrix(self.neutral, self.cm) * np.float32(self.exposure / (self.white - self.black))
+
+        def decode(job):
+            k, data = job
+            y, x = k // across * th, k % across * tw
+            tile = imagecodecs.jpegxl_decode(data).astype(np.float32)[:h - y, :w - x] - np.float32(self.black)
+            if step > 1:
+                tile = tile[:tile.shape[0] // step * step, :tile.shape[1] // step * step]
+                if not tile.size:
+                    return None
+                tile = cv2.resize(tile, (tile.shape[1] // step, tile.shape[0] // step), interpolation=cv2.INTER_AREA)
+            return y // step, x // step, tile @ colour
+
+        spots = list(zip(page.dataoffsets, page.databytecounts))
+        with ThreadPoolExecutor(workers) as pool:
+            for start in range(0, len(spots), 32 * every):
+                jobs = []
+                for k in range(start, min(start + 32 * every, len(spots)), every):
+                    handle.seek(spots[k][0])
+                    jobs.append((k, handle.read(spots[k][1])))
+                yield from filter(None, pool.map(decode, jobs))
+
+    def step_for(self, max_pixels):
+        h, w = self.page.shape[:2]
+        step = 1
+        while (h // step) * (w // step) > max_pixels and step < 8:
+            step *= 2
+        return step, (h // step, w // step)
+
+
+def read_cost(path, max_pixels: float = 50e6) -> int:
+    """What read_picture takes at its peak, in bytes: the picture and the tiles in progress."""
+    with _Merge(path) as merge:
+        _, (h, w) = merge.step_for(max_pixels)
+    return h * w * 3 + TILES_IN_PROGRESS
+
+
+def read_picture(path, ev: float = 0.0, max_pixels: float = 50e6) -> np.ndarray:
+    """A merge as an sRGB picture (uint8), toned like its embedded preview and ev stops brighter. Merges
+    beyond max_pixels come back at a half or a quarter of the size."""
+    with _Merge(path) as merge:
+        step, (h, w) = merge.step_for(max_pixels)
+        sample = np.concatenate([t.reshape(-1, 3) for _, _, t in merge.tiles(16, every=3)])
+        gain = np.float32(auto_gain(sample) * 2 ** ev)
+        out = np.zeros((h, w, 3), np.uint8)
+        for y, x, tile in merge.tiles(step):
+            tile = tile[:h - y, :w - x]
+            out[y:y + tile.shape[0], x:x + tile.shape[1]] = to_srgb8(tile * gain)
+    return out
+
+
+def read_headroom(path, max_pixels: float = 50e6) -> np.ndarray:
+    """A merge as linear sRGB (uint16) at its own exposure, with highlights beyond white compressed."""
+    with _Merge(path) as merge:
+        step, (h, w) = merge.step_for(max_pixels)
+        out = np.zeros((h, w, 3), np.uint16)
+        for y, x, tile in merge.tiles(step):
+            tile = tile[:h - y, :w - x]
+            out[y:y + tile.shape[0], x:x + tile.shape[1]] = np.clip(shoulder(tile, .8), 0, 1) * 65535 + .5
+    return out

@@ -19,7 +19,7 @@ from review import previews, stacks, panorama
 from review.hdr_render import drop_assets, inspection_key
 
 ROOT = Path(__file__).resolve().parent
-VERSIONS = {"hdr": "hdr-v2", "pano": "pano-v4"}
+VERSIONS = {"hdr": "hdr-v3", "pano": "pano-v5"}
 MERGED = re.compile(r"(.+)-(hdr|pano)(?:-\d+)?$", re.IGNORECASE)
 log = logging.getLogger(__name__)
 
@@ -182,19 +182,8 @@ def _hdr(paths, output, device="cuda"):
 
 
 def _pano(paths, output):
-    """Hugin first (DAN-474). If it fails, the OpenCV stitcher still stages a panorama, and the
-    stats say why."""
     from pano_hugin import stitch_panorama_dng
-    try:
-        return stitch_panorama_dng(paths, output, half_size=True)
-    except Exception as exc:
-        reason = (str(exc) or type(exc).__name__).splitlines()[0][:300]
-        log.warning("Hugin panorama failed for %s, using the OpenCV stitcher (%s)", output, reason)
-        Path(output).unlink(missing_ok=True)
-    from pano_merge import stitch_panorama_16bit_dng
-    # No GPU lease is held for a panorama, so the fallback stays off the card too.
-    stats = stitch_panorama_16bit_dng(paths, output, half_size=True, device="cpu") or {}
-    return dict(stats, pipeline="opencv-fallback", hugin_error=reason)
+    return stitch_panorama_dng(paths, output)
 
 
 def _preview(path):

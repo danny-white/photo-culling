@@ -211,6 +211,23 @@ class ServerDecodes(unittest.TestCase):
                               "/m/api/crop/1?x=.1&y=.1"])
         self.assertEqual((codes, len(self.decodes)), ([200] * 4, 1))
 
+    def test_a_jpeg_xl_merge_opens_without_libraw(self):
+        try:
+            import linear_dng
+            import tifffile  # noqa: F401
+        except ImportError:
+            self.skipTest("requires merge dependencies")
+        path = self.dir / "DSC00099-Pano.dng"
+        grey = np.full((400, 600, 1), .1) * [.4, 1, .65] * 64511 + 1024
+        with patch("linear_dng.subprocess.run"):        # exiftool copies the shot data from a RAW
+            linear_dng.write_dng(path, grey.astype(np.uint16), neutral=np.array([.4, 1, .65]), exposure=1.0,
+                                 profile=linear_dng.camera_profile("SONY", "ILCE-7RM3"), source=path, software="test")
+        with contextlib.closing(sqlite3.connect(self.db)) as con, con:
+            con.execute("INSERT INTO images VALUES(?,?,'ok',NULL,NULL,NULL)", (str(path), path.name))
+        self.assertEqual(self.get_all(["/m/api/crop/13?x=.5&y=.5", "/m/api/crop/13?x=.5&y=.5&ev=1.5",
+                                       "/m/api/img/13?s=thumb"]), [200] * 3)
+        self.assertEqual(self.decodes, [])
+
     def test_different_exposures_and_decode_ahead_stay_within_the_budget(self):
         urls = [f"/m/api/crop/{i}?x=.5&y=.5&ev={ev}" for i in range(1, 5) for ev in (0, 1.5, 2.5)]
         self.assertEqual(self.get_all([*urls, "/m/api/warm?ids=6,7,8,9"]), [200] * 12 + [204])

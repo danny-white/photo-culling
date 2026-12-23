@@ -163,7 +163,7 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(replace.call_count, 2)
         self.assertEqual(len(self.records()), 2)
         for record, fn, rows, version in zip(self.records(), [hdr, pano], [self.hdr, self.pano],
-                                             ["hdr-v2", "pano-v4"]):
+                                             ["hdr-v3", "pano-v5"]):
             staged = self.inbox / "merges/2026/2026-10-01" / record["output_file"]
             tmp = Path(str(staged) + ".tmp.dng")
             fn.assert_called_once_with([Path(r["path"]) for r in rows], tmp)
@@ -210,7 +210,7 @@ class PipelineTests(unittest.TestCase):
         after = {r["kind"]: dict(r) for r in self.records()}
         self.assertEqual(after["hdr"], before["hdr"])
         self.assertEqual(after["pano"]["id"], before["pano"]["id"])
-        self.assertEqual(after["pano"]["version"], "pano-v4")
+        self.assertEqual(after["pano"]["version"], "pano-v5")
         self.assertEqual(json.loads(after["pano"]["stats_json"])["pipeline"], "hugin")
         self.assertEqual(pano_staged.read_bytes(), b"new pano")
         self.assertEqual(self.image(pano_staged)["rowid"], image_id)
@@ -295,21 +295,6 @@ class PipelineTests(unittest.TestCase):
         self.assertTrue(metadata["full"])
         with self.assertRaises(ValueError):
             panorama.validate(updated, job, self.inbox)
-
-    def test_pano_falls_back_to_opencv_when_hugin_fails(self):
-        import types
-        out = self.inbox / "x.dng"
-        hugin = types.SimpleNamespace(stitch_panorama_dng=Mock(side_effect=RuntimeError("alignment diverged\nlog")))
-        legacy = types.SimpleNamespace(stitch_panorama_16bit_dng=Mock(return_value={"ok": True, "frames_used": 3}))
-        with patch.dict(sys.modules, pano_hugin=hugin, pano_merge=legacy):
-            stats = pipeline._pano(["a", "b", "c"], out)
-        legacy.stitch_panorama_16bit_dng.assert_called_once_with(["a", "b", "c"], out, half_size=True, device="cpu")
-        self.assertEqual(stats, {"ok": True, "frames_used": 3, "pipeline": "opencv-fallback",
-                                 "hugin_error": "alignment diverged"})
-        good = types.SimpleNamespace(stitch_panorama_dng=Mock(return_value={"ok": True, "pipeline": "hugin"}))
-        with patch.dict(sys.modules, pano_hugin=good, pano_merge=legacy):
-            self.assertEqual(pipeline._pano(["a", "b"], out)["pipeline"], "hugin")
-        self.assertEqual(legacy.stitch_panorama_16bit_dng.call_count, 1)
 
     def test_only_direct_children_and_existing_image_updated_in_place(self):
         nested = frames(self.folder / "subfolder", "hdr", 3)

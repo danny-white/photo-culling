@@ -1,5 +1,4 @@
 import importlib.util
-import math
 import os
 import tempfile
 import unittest
@@ -56,22 +55,59 @@ class Geometry(unittest.TestCase):
         self.assertGreater(end, .95)
         self.assertTrue(all(abs(x * 160 - (80 + y * 25)) < 2 for x, y in lines[0]))
 
+    @unittest.skipUnless(importlib.util.find_spec("cv2"), "requires the merge worker's OpenCV")
+    def test_level(self):
+        from pano_render import rotation
+        def sweep(yaws, pitches, rolls):
+            start = rotation(40, 25, -30).T     # Hugin counts from the first frame, however it was held
+            return start @ np.array([rotation(*v) for v in zip(yaws, pitches, rolls)])
+        def pitch_roll(turns):
+            out = ph.level(turns) @ turns
+            return np.degrees(-np.arcsin(out[:, 1, 2])), np.degrees(np.arctan2(out[:, 1, 0], out[:, 1, 1]))
+        # A wide sweep that looks up 20 degrees keeps that pitch.
+        pitch, roll = pitch_roll(sweep(np.linspace(-60, 60, 9), [20] * 9, [0] * 9))
+        np.testing.assert_allclose(pitch, 20, atol=.2)
+        np.testing.assert_allclose(roll, 0, atol=.2)
+        # All the way round.
+        pitch, _ = pitch_roll(sweep(np.arange(0, 360, 30), [10] * 12, [0] * 12))
+        np.testing.assert_allclose(pitch, 10, atol=.2)
+        # A vertical sweep, and a narrow one with uneven rolls, stay upright.
+        for turns in (sweep([0, .1, 0], [-6, 0, 6], [0, .2, .1]), sweep([0, .3, .8, 1.5], [0, .1, .1, .3], [0, -6, 3, 3])):
+            pitch, roll = pitch_roll(turns)
+            self.assertLess(np.abs(pitch).max(), 8)
+            self.assertLess(np.abs(roll).max(), 8)
+
+    def test_view_growth_tells_a_burst_from_a_sweep(self):
+        self.assertAlmostEqual(ph.view_growth([(0, 0, 0)] * 3, 40, 6000, 4000), 1, places=3)
+        self.assertLess(ph.view_growth([(-2, 0, 0), (0, 1, 0), (2, 0, 0)], 29, 6000, 4000), ph.MIN_VIEW)
+        self.assertAlmostEqual(ph.view_growth([(-10, 0, 0), (10, 0, 0)], 20, 6000, 4000), 2, delta=.05)
+        self.assertGreater(ph.view_growth([(0, -20, 0), (0, 0, 0), (0, 20, 0)], 38, 4000, 6000), ph.MIN_VIEW)
+
+    def test_owner_map_places_layers_and_masks_on_the_rendered_part(self):
+        from PIL import Image
+        from pano_render import Canvas
+
+        def save(name, pixels, x, y):
+            Image.fromarray(pixels).save(Path(tmp) / name, tiffinfo={282: 1.0, 283: 1.0, 286: float(x), 287: float(y)})
+
+        # A 160 x 90 canvas of which the part from (20, 30) is rendered: two frames 80 wide.
+        canvas = Canvas(2, 160, 90, 120, 20, 30, 140, 90)
+        with tempfile.TemporaryDirectory() as tmp:
+            for k, x in enumerate((20, 60)):
+                save(f"P_{k:04d}.tif", np.full((60, 80, 4), 255, np.uint8), x, 30)
+            mask = np.zeros((60, 90), np.uint8)
+            mask[:, 30:] = 255
+            save("mask-1.tif", mask, 30, 0)
+            owners, planes = ph.owner_map(Path(tmp), canvas, 2)
+        np.testing.assert_array_equal(owners, np.broadcast_to(np.arange(120) >= 60, (60, 120)))
+        self.assertEqual([p[0] for p in planes], [(0, 0, 80, 60), (40, 0, 120, 60)])
+
     def test_projection_rule(self):
         narrow = project([(-20, 0, 0, 50), (0, 0, 0, 50)])
         wide = project([(-60, 0, 0, 50), (0, 0, 0, 50), (60, 0, 0, 50)])
         tilted = project([(-25, 12, 0, 50), (25, 12, 0, 50)])       # 100 deg, looking up 12
         slight = project([(-25, 8.3, 0, 50), (25, 8.3, 0, 50)])     # 100 deg, looking up 8.3
-        self.assertEqual([ph.choose_projection(t) for t in (narrow, wide, tilted, slight)], [0, 1, 0, 1])
-
-    def test_sweep_tilt(self):
-        yaws = [-40, -20, 0, 20, 40]
-        level = project([(y, 1.0, 0, 50) for y in yaws])
-        self.assertAlmostEqual(ph.sweep_tilt_deg(level), 0.0, places=6)
-        tilted = project([(y, math.degrees(math.radians(y) * 0.05), 0, 50) for y in yaws])
-        self.assertAlmostEqual(ph.sweep_tilt_deg(tilted), math.degrees(0.05), places=4)
-        two_rows = project([(y, 20 * (k % 2), 0, 50) for k, y in enumerate(yaws)])
-        self.assertIsNone(ph.sweep_tilt_deg(two_rows))
-        self.assertIsNone(ph.sweep_tilt_deg(project([(0, 0, 0, 50), (20, 0, 0, 50)])))
+        self.assertEqual([ph.choose_projection(t) for t in (narrow, wide, tilted, slight)], [0, 2, 0, 2])
 
     def test_control_points_per_image(self):
         text = project([(0, 0, 0, 50)] * 3, cps=[(0, 1), (0, 1), (1, 2)])

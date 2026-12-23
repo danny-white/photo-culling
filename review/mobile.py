@@ -508,6 +508,11 @@ def make_blueprint(*, db_ro, anno, pc, cache_dir: Path, static_dir: Path, state_
             elif raw_decoder is not None:
                 with perf.stage("full_decode"):
                     frame = fake_raw(src, ev)
+            elif (cost := raw_render.merge_cost(src)) is not None:     # LibRaw can't read these
+                with perf.stage("decode_wait"):
+                    held.enter_context(memory.reserve(cost, background))
+                with perf.stage("full_decode"):
+                    frame = raw_render.develop_merge(src, ev)
             else:
                 import rawpy
                 raw = held.enter_context(rawpy.imread(str(src)))
@@ -2770,6 +2775,8 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
     def auto_cost(path):
         """An Auto render's peak. A file whose header can't be read is counted as a 42 MP one."""
         try:
+            if (cost := raw_render.merge_cost(path)) is not None:
+                return cost * 2                        # 16 bits a colour, then the Auto look's own copy
             import rawpy
             with rawpy.imread(str(path)) as raw:
                 size = raw_render.pixels(raw)

@@ -16,7 +16,7 @@ class FusionTests(unittest.TestCase):
         return h.FrameInfo(Path(f"{ev}.ARW"), ev, "SONY", "test",
                            list(neutral) if neutral is not None else [1]*3, None, iso, data.copy())
 
-    def test_all_clipped_sun_is_neutral_bright_and_rimless(self):
+    def test_clipped_sun_keeps_its_colour_without_a_rim(self):
         # Realistic camera neutral (Sony A7R III daylight: R/G/B ≈ [0.41, 1, 0.64]).
         neutral = np.array([0.41, 1.0, 0.64], np.float32)
         H, W = 128, 128
@@ -39,11 +39,9 @@ class FusionTests(unittest.TestCase):
         darkest_clipped = (frames[0].img.max(axis=-1) >= 0.995)
         self.assertGreater(darkest_clipped.sum(), 400, "test scene must have a real clipped disk")
 
-        # 1. Core of the clipped sun must be neutral white (R ≈ G ≈ B in WB space).
+        # 1. Red and green clip in the core of the sun. They are estimated from blue, which does not.
         core = r < 6
-        core_wb = wb[core]
-        spread = (core_wb.max(axis=-1) - core_wb.min(axis=-1)) / np.maximum(core_wb.mean(axis=-1), 1e-6)
-        self.assertLess(float(spread.max()), 0.02, f"clipped core is tinted: {core_wb[0]}")
+        np.testing.assert_allclose(output[core], scene[core], rtol=.2)
 
         # 2. Clipped pixels must not be dimmer than the recovered sky ring around them.
         import scipy.ndimage as ndi
@@ -59,7 +57,7 @@ class FusionTests(unittest.TestCase):
 
     def test_all_clipped_full_frame_fallback_is_neutral(self):
         neutral = np.array([0.41, 1.0, 0.64], np.float32)
-        white = np.ones((32, 32, 3), np.float32)
+        white = np.ones((128, 128, 3), np.float32)
         frames = [self.frame(ev, white, neutral=neutral) for ev in (-3, 0, 3)]
         with patch.object(h, "solve_homography_gpu", return_value=(np.eye(3, dtype=np.float32), {})), \
              patch.object(h, "alignment_check", return_value=None):
@@ -77,11 +75,14 @@ class FusionTests(unittest.TestCase):
         with patch.object(h, "solve_homography_gpu", return_value=(np.eye(3,dtype=np.float32), {})), \
              patch.object(h, "alignment_check", return_value=None):
             output, stats = h.merge_n_frames_gpu(frames, torch.device("cpu"), evidence=maps)
+        # The middle frame is mostly clipped, so the darkest is the reference and sets the scale.
+        self.assertEqual(stats["ref_frame"], "-6.ARW")
+        output = output * 2 ** 6
         np.testing.assert_allclose(output[:,32::64], scene[:,32::64], atol=.005)
         self.assertEqual(np.concatenate(maps, axis=1).shape, (8,101,96))
         shift = np.eye(3,dtype=np.float32)
         shift[0,2] = .25
-        _, ok = h.warp_strip_homography_gpu(scene, shift, 0, 128, torch.device("cpu"))
+        _, ok = h.warp_strip(scene, shift, 0, 128, torch.device("cpu"))
         self.assertFalse(ok[:,:,:,-1].any())
 
     def test_thin_moving_shadow_edge_excludes_bright_donor(self):
@@ -96,6 +97,37 @@ class FusionTests(unittest.TestCase):
         self.assertLess(mask[:, :35].max(), .01)
         self.assertLess(mask[:, -35:].max(), .01)
 
+    def test_dark_object_before_a_bright_sky_is_left_out(self):
+        # Near clipping the reference is only a lower limit. A head that had moved there in another
+        # frame, darker or brighter, ended up as a dark patch in the sky.
+        for level, sky in ((.9, .9), (1., 1.6)):
+            for light in (1 / 8, 8.):
+                ref = torch.full((1, 3, 200, 200), level)
+                scene = torch.full_like(ref, sky)
+                scene[:, :, 80:120, 80:120] = .04
+                donor = (scene * light).clamp(max=1)
+                with self.subTest(level=level, light=light):
+                    mask = h.compute_v1_region_mask_gpu(ref, donor / light, donor.amax(1, keepdim=True), light > 1)
+                    np.testing.assert_allclose(mask[82:118, 82:118], 1, atol=1e-6)
+                    self.assertLess(mask[:20].max(), .01)
+                    keep = h.agreement(ref, donor, 1 / light, 100, 100)[0, 0]
+                    self.assertEqual(float(keep[84:116, 84:116].max()), 0)
+                    self.assertEqual(float(keep[:70].min()), 1)
+
+    def test_hidden_highlights_match_the_sky_around_them(self):
+        base = np.ones((400, 400, 3), np.float32)
+        base[300:] = .2
+        estimate = base * 1.1
+        estimate[300:] = .2
+        measured = np.full((100, 100, 3), 3., np.float32)
+        measured[75:] = .2
+        sure = np.ones((100, 100), bool)
+        sure[30:50, 30:50] = False
+        measured[30:50, 30:50] = .04
+        h.level_highlights(estimate, base, measured, sure)
+        np.testing.assert_allclose(estimate[130:190, 130:190], 3, rtol=.05)
+        np.testing.assert_array_equal(estimate[300:], base[300:])
+
     def test_iso_does_not_buy_photons(self):
         scene = np.zeros((4,4,3))
         base = self.frame(0,scene)
@@ -105,7 +137,10 @@ class FusionTests(unittest.TestCase):
     def test_bad_warp(self):
         H = np.eye(3)
         H[0,2] = .5
-        self.assertEqual(h.alignment_check(H, None, None, None, None, 1), "insufficient overlap")
+        self.assertEqual(h.alignment_check(H, 1.0), "insufficient overlap")
+        self.assertEqual(h.alignment_check(np.eye(3), .1), "poor registration")
+        self.assertEqual(h.alignment_check(np.eye(3), float("nan")), "insufficient common tones")
+        self.assertIsNone(h.alignment_check(np.eye(3), .9))
 
 
 class InspectionTests(unittest.TestCase):
@@ -204,8 +239,8 @@ class RepairTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             src = Path(td) / "test-HDR.dng"
             repaired = Path(td) / "test-HDR-repaired.dng"
-            with patch("hdr_merge.subprocess.run"), patch("hdr_repair.subprocess.run"):
-                h.write_compressed_float16_dng(src, img, ref, tile_size=64)
+            with patch("hdr_repair.subprocess.run"):
+                hr.write_compressed_float16_dng(src, img, ref, tile_size=64)
                 orig_bytes = src.read_bytes()
 
                 # Dry-run report: detects the disk without modifying the file.

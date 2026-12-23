@@ -32,7 +32,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY --from=deps /opt/venv /opt/venv
 WORKDIR /app
-COPY photo_cull.py gpu_queue.py hdr_merge.py pano_merge.py pano_hugin.py merge_pipeline.py ./
+COPY photo_cull.py gpu_queue.py hdr_merge.py linear_dng.py pano_hugin.py pano_render.py merge_pipeline.py ./
 COPY eval/evalcommon.py ./eval/evalcommon.py
 COPY review/ ./review/
 COPY ops/ ./ops/
