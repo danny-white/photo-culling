@@ -26,7 +26,7 @@ def frames(folder, kind, count):
         name = f"DSC{number:05d}.ARW"
         rows.append(dict(
             rowid=(1 if bracket else 11) + i, filename=name, path=str(folder / name),
-            capture_ts=(100 if bracket else 200) + i * 0.5, camera="Sony", lens="35mm",
+            capture_ts=100 + i * 0.5 if bracket else 200 + i, camera="Sony", lens="35mm",
             drive="bracket" if bracket else "single", seq=i + 1 if bracket else 0,
             ev=(0, -2, 2)[i % 3] if bracket else 0, status="ok",
         ))
@@ -90,6 +90,12 @@ class CandidateTests(unittest.TestCase):
         found = pipeline.eligible_merge_candidates(rows, set(), lambda a, b: (0, 0.2, 0.2))
         self.assertEqual([(c["kind"], len(c["source_paths"]), c["output_file"]) for c in found],
                          [("pano", 6, "DSC00205-Pano.dng")])
+
+    def test_a_burst_over_in_under_two_seconds_is_not_a_sweep(self):
+        for step, expected in ((0.2, 0), (0.6, 0), (0.7, 1), (1, 1)):
+            with self.subTest(step=step):
+                rows = [dict(row, capture_ts=200 + i * step) for i, row in enumerate(self.pano)]
+                self.assertEqual(len(pipeline.eligible_merge_candidates(rows, set(), sweep)), expected)
 
     def test_lightroom_output_matches_any_source_stem(self):
         for rows, name in ((self.hdr, "DSC00000-HDR.dng"), (self.pano, "DSC00101-Pano.dng"),

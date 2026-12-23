@@ -21,6 +21,10 @@ from review.hdr_render import drop_assets, inspection_key
 ROOT = Path(__file__).resolve().parent
 VERSIONS = {"hdr": "hdr-v4", "pano": "pano-v5"}
 MERGED = re.compile(r"(.+)-(hdr|pano)(?:-\d+)?$", re.IGNORECASE)
+# A burst that follows a plane or a person also slides across the scene, but it is over sooner: all 9 that
+# passed every check of the stitcher took under 2 seconds, and the 57 real sweeps it accepts took 2 to 32
+# (Dec 2026). Counted in whole seconds, because Sony files record no fractions.
+PANO_MIN_SECONDS = 2
 log = logging.getLogger(__name__)
 
 
@@ -82,6 +86,8 @@ def eligible_merge_candidates(rows: list[dict], existing_merges: set[tuple[str, 
                 continue
             kind, suffix, naming_frame = "hdr", "HDR", frames[0]
         else:
+            if int(frames[-1]["capture_ts"]) - int(frames[0]["capture_ts"]) < PANO_MIN_SECONDS:
+                continue
             if len(frames) == 3:
                 if measure is None or not all(
                     (s := step(a, b)) is not None and s[2] >= 0.08
