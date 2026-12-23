@@ -325,7 +325,8 @@ def fill_outside(img, valid):
 
 
 def blend_tile(parts):
-    """parts: (image, owner mask) pairs of one size, whose masks add up to 1 everywhere."""
+    """parts: (image, owner mask) pairs of one size, whose masks add up to 1 everywhere. Any iterable:
+    each pair is let go before the next is asked for."""
     import cv2
     acc = None
     for img, mask in parts:
@@ -342,6 +343,7 @@ def blend_tile(parts):
         else:
             for a, b in zip(acc, pyr):
                 a += b
+        del img, mask, small, band, pyr
     out = acc.pop()
     while acc:
         band = acc.pop()
@@ -583,8 +585,8 @@ def compose(frames, owner, width, height, emit):
             ax, ay = max(0, tx - PAD), max(0, ty - PAD)
             bx, by = ax + up(min(width, ex + PAD) - ax), ay + up(min(height, ey + PAD) - ay)
             own = owner(ax, ay, bx, by)
-            parts = []
-            for i in np.unique(own):
+
+            def part(i):
                 (x0, y0, x1, y1), image, valid = frames[i]
                 img = np.zeros((by - ay, bx - ax, 3), np.float32)
                 ok = np.zeros((by - ay, bx - ax), np.uint8)
@@ -592,5 +594,7 @@ def compose(frames, owner, width, height, emit):
                 if l < r and t < b:
                     img[t - ay:b - ay, l - ax:r - ax] = image[t - y0:b - y0, l - x0:r - x0]
                     ok[t - ay:b - ay, l - ax:r - ax] = valid[t - y0:b - y0, l - x0:r - x0]
-                parts.append((fill_outside(img, ok), (own == i).astype(np.float32)))
-            emit(tx, ty, blend_tile(parts)[ty - ay:ey - ay, tx - ax:ex - ax])
+                return fill_outside(img, ok), (own == i).astype(np.float32)
+
+            # One frame at a time: a slow sweep has ten and more in one tile, a quarter of a GB each.
+            emit(tx, ty, blend_tile(map(part, np.unique(own)))[ty - ay:ey - ay, tx - ax:ex - ax])

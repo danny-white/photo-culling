@@ -1,5 +1,6 @@
 import json
 import unittest
+import weakref
 from unittest.mock import Mock, patch
 
 import numpy as np
@@ -74,6 +75,23 @@ class PanoRender(unittest.TestCase):
         np.testing.assert_allclose(out[:, :1500], .5, atol=1e-4)
         np.testing.assert_allclose(out[:, -1500:], .52, atol=1e-4)
         self.assertLess(np.abs(np.diff(out[H // 2, :, 1])).max(), .0005)
+
+    def test_frames_that_share_a_tile_are_held_one_at_a_time(self):
+        """A slow sweep of 22 frames was killed at the ingest's 6 GB with all of them in memory."""
+        H, W, n = 300, 1200, 8
+        frames = [((100 * i, 0, 100 * i + 500, H), np.full((H, 500, 3), .5, np.float32), np.ones((H, 500), np.uint8))
+                  for i in range(n)]
+        real, held, most = pr.fill_outside, [], []
+
+        def fill(img, valid):
+            most.append(sum(r() is not None for r in held))
+            filled = real(img, valid)
+            held.append(weakref.ref(filled))
+            return filled
+        with patch.object(pr, "fill_outside", fill):
+            pr.compose(frames, lambda x0, y0, x1, y1: np.broadcast_to(np.clip(np.arange(x0, x1) // 100, 0, n - 1),
+                       (y1 - y0, x1 - x0)), W, H, lambda x, y, block: None)
+        self.assertEqual((len(most), max(most)), (n, 0))
 
     def test_seam_shifts_are_measured_and_taken_out(self):
         scene = texture(700, 1200, 3)
