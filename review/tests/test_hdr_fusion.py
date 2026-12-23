@@ -128,6 +128,75 @@ class FusionTests(unittest.TestCase):
         np.testing.assert_allclose(estimate[130:190, 130:190], 3, rtol=.05)
         np.testing.assert_array_equal(estimate[300:], base[300:])
 
+    def test_uneven_shutter_is_matched_but_a_moved_object_is_not(self):
+        # At 1/8000 s one corner of the dark frame was 0.4 stops off after a straight fit, and the
+        # clouds filled in from it there were too bright, with a visible edge.
+        H, W = 1600, 2400
+        y, x = np.mgrid[:H:4, :W:4].astype(np.float32)
+        scene = .3 + .1 * np.sin(x / 90) * np.sin(y / 70)
+        corner = -.6 * np.exp(-((x / 500) ** 2 + (y / 400) ** 2))
+        moved = np.hypot(x - 1500, y - 900) < 150
+        tensor = lambda v: torch.from_numpy(np.repeat(v[None, None], 3, 1).astype(np.float32))
+        ref = tensor(scene)
+        error = {}
+        for name, change in (("corner", 0), ("moved", .5 * moved)):
+            donor = scene / 8 * 2 ** (change - corner - .6)
+            match, count = h.exposure_match(ref, tensor(donor), 8., 100, 100)
+            self.assertGreater(count, 400)
+            gain = h.gain_field(8., match, np.arange(0, H, 4), np.arange(0, W, 4), H, W, torch.device("cpu"))
+            error[name] = np.log2(gain[0, 0].numpy() * donor / scene)
+        self.assertLess(np.abs(error["corner"][:60, :60]).max(), .3)
+        self.assertLess(np.abs(error["corner"]).mean(), .03)
+        # What moved stays different, so that the movement masks still see it.
+        self.assertGreater(np.median(error["moved"][moved]), .35)
+
+    def test_noise_around_black_stays_noise(self):
+        # A night picture had 100,000 single pixels up to thousands of times too bright: where the noise
+        # of the ISO 12800 frame fell just below black, its weight divided by almost nothing.
+        rng = np.random.default_rng(4)
+        H, W = 480, 640
+        scene = np.full((H, W, 3), .0002, np.float32)
+        scene[100:380, 200:440] = .3
+        def shot(ev, iso):
+            signal = scene * 2 ** ev
+            return self.frame(ev, np.minimum(signal + rng.normal(size=signal.shape) * np.sqrt(h.noise_variance(signal, iso)), 1).astype(np.float32), iso)
+        frames = [shot(-3, 320), shot(0, 2500), shot(3, 12800)]
+        limit = max(np.abs(f.img[:, :180]).max() * 2 ** -f.ev_log2 for f in frames)
+        with patch.object(h, "solve_homography_gpu", return_value=(np.eye(3, dtype=np.float32), {})), \
+             patch.object(h, "local_offsets", return_value=(np.zeros((H // 16, W // 16, 2), np.float32), 1.)):
+            merged, _ = h.merge_n_frames_gpu(frames, torch.device("cpu"))
+        dark = merged[:, :180]
+        self.assertLess(np.abs(dark).max(), limit)
+        self.assertAlmostEqual(float(dark.mean()), .0002, delta=.0001)
+
+    def test_a_lamp_is_not_darker_than_its_glow(self):
+        # The motion mask closes the middle of what it finds. A street lamp with a slightly different
+        # glow in each frame was left out whole, and guessed at a fifth of its brightness.
+        H, W = 480, 640
+        y, x = np.mgrid[:H, :W].astype(np.float32)
+        far = np.hypot(x - 320, y - 240)
+        scene = np.repeat((.02 + 40 * np.exp(-(far / 38) ** 2))[..., None], 3, 2).astype(np.float32)
+        ring = (far > 78) & (far < 100)
+        def shot(ev, change=1.):
+            return self.frame(ev, np.minimum(np.where(ring[..., None], scene * change, scene) * 2. ** ev, 1).astype(np.float32))
+        frames = [shot(-3, 2.), shot(0), shot(3)]
+        with patch.object(h, "solve_homography_gpu", return_value=(np.eye(3, dtype=np.float32), {})), \
+             patch.object(h, "local_offsets", return_value=(np.zeros((H // 16, W // 16, 2), np.float32), 1.)):
+            merged, _ = h.merge_n_frames_gpu(frames, torch.device("cpu"))
+        self.assertGreater(merged[far < 40].min(), 7.9)
+        glow = (far > 52) & (far < 66)
+        np.testing.assert_allclose(merged[glow], scene[glow], rtol=.1)
+
+    def test_a_head_before_a_lit_sky_is_still_left_out(self):
+        clipped = torch.ones(1, 3, 100, 100)
+        donor = torch.full_like(clipped, .4)
+        donor[:, :, 10:30, 10:30] = 1       # the sun, in both frames
+        donor[:, :, 40:60, 10:30] = .02     # a head that hides the sky in the darker one
+        lit = h.steady_lamps(clipped, donor * 8, donor[:, :1], .7)
+        self.assertTrue(lit[10:36, 10:30].all())
+        self.assertFalse(lit[40:60, 10:30].any())
+        self.assertFalse(lit[70:].any())
+
     def test_iso_does_not_buy_photons(self):
         scene = np.zeros((4,4,3))
         base = self.frame(0,scene)

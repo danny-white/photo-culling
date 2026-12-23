@@ -19,7 +19,7 @@ from review import previews, stacks, panorama
 from review.hdr_render import drop_assets, inspection_key
 
 ROOT = Path(__file__).resolve().parent
-VERSIONS = {"hdr": "hdr-v3", "pano": "pano-v5"}
+VERSIONS = {"hdr": "hdr-v4", "pano": "pano-v5"}
 MERGED = re.compile(r"(.+)-(hdr|pano)(?:-\d+)?$", re.IGNORECASE)
 log = logging.getLogger(__name__)
 

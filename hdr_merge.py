@@ -213,6 +213,8 @@ def solve_homography_gpu(
 MIN_AGREEMENT = .4     # wrong frames reach 0.35, a selfie before a lake that merges cleanly 0.42
 SOLVE_THREADS = 4
 LOCAL_LIMIT = 80        # pixels: an offset larger than this is a mismatch
+UNEVEN_CELL = 8         # samples of exposure_match (128 pixels) per cell of the uneven part
+UNEVEN_LIMIT = .6       # stops
 
 
 def pixel_homography(H_np: np.ndarray, w: int, h: int) -> np.ndarray:
@@ -478,9 +480,30 @@ def agreement(base, donor, gain, base_iso, donor_iso, floor=.7):
     return keep * (1 - (1 - ((level - floor + .1) / .2).clamp(0, 1)) * ((low - .8) / .06).clamp(0, 1))
 
 
-def exposure_match(ref_4, mov_4, nominal: float, ref_iso, mov_iso) -> tuple[np.ndarray, int]:
-    """How much brighter than its exposure says a donor must be made: stops as (constant, per frame
-    width, per frame height) from the centre, and how many samples say so.
+def uneven_exposure(miss, y, x, h, w) -> np.ndarray:
+    """What a straight fit leaves of the exposure difference, in stops per cell of the frame.
+
+    At 1/8000 s one corner was still 0.4 stops off, and highlights filled in there came out too
+    bright, with a visible edge. Smoothed over an eighth and then a sixteenth of the frame: any finer
+    and it would explain away an object that moved."""
+    rows, cols = -(-h // UNEVEN_CELL), -(-w // UNEVEN_CELL)
+    cell = y // UNEVEN_CELL * cols + x // UNEVEN_CELL
+    total = lambda v: np.bincount(cell, v, rows * cols).reshape(rows, cols) / UNEVEN_CELL ** 2
+    uneven = np.zeros((rows, cols))
+    for _ in range(4):
+        # Samples further off show something else, or something that moved.
+        weight = (np.abs(miss) < .6) / np.maximum(np.abs(miss - uneven.ravel()[cell]), .05)
+        num, den, fill = total(weight * miss), total(weight), np.zeros((rows, cols))
+        for share in (8, 16):       # coarse to fine: the finer one takes over where it has support
+            n, d = (cv2.GaussianBlur(v, (0, 0), max(max(rows, cols) / share, .6)) for v in (num, den))
+            fill = (n + .5 * fill) / (d + .5)
+        uneven = np.clip(fill, -UNEVEN_LIMIT, UNEVEN_LIMIT)
+    return uneven
+
+
+def exposure_match(ref_4, mov_4, nominal: float, ref_iso, mov_iso) -> tuple[tuple[np.ndarray, np.ndarray], int]:
+    """How much brighter than its exposure says a donor must be made, and how many samples say so.
+    In stops: (constant, per frame width, per frame height) from the centre, and uneven_exposure on top.
 
     At 1/8000 s the shutter let through 0.8 stops less than nominal, and not evenly across the
     frame. ISO 12800 was a quarter stop off."""
@@ -493,7 +516,7 @@ def exposure_match(ref_4, mov_4, nominal: float, ref_iso, mov_iso) -> tuple[np.n
     flat = lambda t: F.max_pool2d(t, 3, 1, 1) < 1.5 * -F.max_pool2d(-t, 3, 1, 1)
     clear &= flat(a) & flat(b)
     y, x = torch.nonzero(clear[0, 0], as_tuple=True)
-    count, none = len(y), np.zeros(3)
+    count, none = len(y), (np.zeros(3), np.zeros((1, 1)))
     if count < 400:
         return none, count
     h, w = a.shape[2:]
@@ -507,14 +530,37 @@ def exposure_match(ref_4, mov_4, nominal: float, ref_iso, mov_iso) -> tuple[np.n
         fit = np.linalg.solve((M * weight[:, None]).T @ M + ridge * weight.mean(), (M * weight[:, None]).T @ r)
     if abs(fit[0]) > 1.5 or np.abs(fit[1:]).max() > 1.5 or np.median(np.abs(r - M @ fit)) > .3:
         return none, count
-    return fit, count
+    return (fit, uneven_exposure(r - M @ fit, y.cpu().numpy(), x.cpu().numpy(), h, w)), count
 
 
 def gain_field(nominal, match, y, x, h, w, dev) -> torch.Tensor:
     """The donor's gain at rows y and columns x of an h x w frame, as (1, 1, rows, columns)."""
+    fit, uneven = match
+    cell = 16 * UNEVEN_CELL     # pixels: exposure_match has one sample for every 16
+    across = np.stack([np.interp((np.asarray(x) + .5) / cell - .5, np.arange(uneven.shape[1]), row) for row in uneven])
+    at = np.clip((np.asarray(y) + .5) / cell - .5, 0, len(uneven) - 1)
+    top = np.minimum(at.astype(int), max(len(uneven) - 2, 0))
+    part = torch.as_tensor(at - top, dtype=torch.float32, device=dev)[:, None]
+    across = torch.as_tensor(across, dtype=torch.float32, device=dev)
+    rest = across[top] * (1 - part) + across[np.minimum(top + 1, len(uneven) - 1)] * part
     v = (torch.as_tensor(y, dtype=torch.float32, device=dev) + .5) / h - .5
     u = (torch.as_tensor(x, dtype=torch.float32, device=dev) + .5) / w - .5
-    return (nominal * 2 ** (match[0] + match[1] * u[None, :] + match[2] * v[:, None]))[None, None].float()
+    return (nominal * 2 ** (fit[0] + fit[1] * u[None, :] + fit[2] * v[:, None] + rest))[None, None].float()
+
+
+def steady_lamps(ref_4, mov_4_lin, mov_4_max, floor) -> np.ndarray:
+    """What clips in the reference and in a darker frame too, with the glow around it.
+
+    That bright in both frames, it is a lamp or the sun and hasn't moved. The glow is what clips in the
+    reference next to it, up to 130 pixels away, unless the darker frame shows something darker there."""
+    clipped = ref_4.amax(1) >= .98
+    lamp = (clipped & (mov_4_max[:, 0] >= .98))[0].cpu().numpy()
+    steady = (clipped & ~((ref_4 > .86) & (mov_4_lin < floor * ref_4)).any(1))[0].cpu().numpy()
+    lit = cv2.morphologyEx(lamp.astype(np.uint8), cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))    # no stuck pixels
+    disk = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+    for _ in range(8):
+        lit = cv2.dilate(lit, disk) * steady
+    return lamp | (lit > 0)
 
 
 def level_highlights(estimate, base, measured_4, sure) -> None:
@@ -619,7 +665,8 @@ def merge_n_frames_gpu(frames: list[FrameInfo], dev: torch.device, *, evidence=N
         m4_al = torch.from_numpy(m4_al).permute(2, 0, 1).unsqueeze(0).to(dev)
 
         match, samples = exposure_match(ref_4, m4_al, nom_gain, ref.iso, fr.iso)
-        shift_info["exposure"] = [round(float(v), 2) for v in match]
+        shift_info["exposure"] = [round(float(v), 2) for v in match[0]]
+        shift_info["uneven"] = round(float(np.abs(match[1]).max()), 2)
         gain = gain_field(nom_gain, match, np.arange(0, H, ds), np.arange(0, W, ds), H, W, dev)
 
         m4_max = m4_al.max(dim=1, keepdim=True).values
@@ -628,6 +675,9 @@ def merge_n_frames_gpu(frames: list[FrameInfo], dev: torch.device, *, evidence=N
         floor = .7 if samples >= 400 else .5
         mask_q = compute_v1_region_mask_gpu(ref_4, m4_al * gain, m4_max, ev_rel > 0, variance, floor)
         if ev_rel < 0 and all(fr.ev_log2 <= frames[i].ev_log2 for i in placed):
+            # Its edges can make a lamp pass for something that moved. It would then be guessed, and end
+            # up darker than its own glow.
+            mask_q[steady_lamps(ref_4, m4_al * gain, m4_max, floor) & inside4] = 0
             sure = inside4 & (m4_max[0, 0].cpu().numpy() < .95) & (mask_q < .01)
             highlights = (m4_al * gain)[0].permute(1, 2, 0).cpu().numpy(), sure
         del m4_al
@@ -697,8 +747,12 @@ def merge_n_frames_gpu(frames: list[FrameInfo], dev: torch.device, *, evidence=N
                 if ev_rel <= 0:
                     eligible *= ((base_max - .60) / .25).clamp(0, 1)
                 protected = torch.maximum(protected, eligible * mask)
-                # Inverse shot variance approximation, with a dark read-noise floor.
-                reliability = peak / (peak + .002)
+                # Inverse shot variance approximation, with a dark read-noise floor. From the brightness
+                # around the pixel: its own noise goes below black, where this divided by almost nothing
+                # and left single pixels hundreds of times too bright. It would also favour the
+                # brighter half of the noise.
+                level = F.avg_pool2d(peak, 7, stride=1, padding=3, count_include_pad=False).clamp_min(0)
+                reliability = level / (level + .002)
                 w = eligible * (1 - mask) * reliability * min(16., light)
                 w = w * agreement(base, donor, gain, ref.iso, frames[idx].iso, floor)
                 donor.mul_(gain)
@@ -707,7 +761,7 @@ def merge_n_frames_gpu(frames: list[FrameInfo], dev: torch.device, *, evidence=N
                 measured.add_(w * (1 - warp_strip(burnt, H_np, py0, py1, dev, offsets)[0].clamp(0, 1)) if idx == darkest else w)
                 variance.add_(w.square() / light)
                 (bright if ev_rel > 0 else dark).add_(w)
-                del donor, peak, mask, w, eligible, inside
+                del donor, peak, level, mask, w, eligible, inside
 
             rest = torch.from_numpy(fallback[py0:py1]).permute(2, 0, 1).unsqueeze(0).to(dev)
             out = torch.where(den > 1e-6, num / den.clamp_min(1e-6), rest)
@@ -756,7 +810,7 @@ def write_hdr_dng(out_path: Path, hdr_f32: np.ndarray, ref: FrameInfo, frames: l
              4 ** (ref.ev_log2 - bright.ev_log2 - stops) * noise_model(bright.iso)[1])
     linear_dng.write_dng(out_path, pixels, neutral=ref.as_shot_neutral, exposure=stops, noise=noise, source=ref.path,
                          profile=camera_profile(ref.make, ref.model, ref.rgb_xyz_matrix),
-                         software="CullingBay HDR v3", workers=8)
+                         software="CullingBay HDR v4", workers=8)
 
 
 def merge_bracket_to_dng(raw_paths: list[Path], out_path: Path, device: str = "cuda") -> dict:
