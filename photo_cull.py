@@ -2191,6 +2191,22 @@ def write_caption_repair(conn: sqlite3.Connection, out_path: Path,
     return len(captions)
 
 
+def _replace_text(path: Path, text: str) -> None:
+    """Write a file whole, under a temporary name, then rename it into place. The inbox is on the NAS,
+    and overwriting a file there with something shorter leaves zero bytes at its end; the plug-in then
+    skips the file as broken (seen 23 Dec 2026). A reader never meets half a file either."""
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        with tmp.open("w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
 def plugin_line(key, caption: str, row) -> str:
     """One photo's row for the plug-in. A tab or line break inside a keyword (text read off a sign can
     have one) would break the row."""
@@ -2226,7 +2242,7 @@ def write_plugin_data(conn: sqlite3.Connection, out_path: Path,
         fresh[key] = plugin_line(key, caption, row)
     out_path = Path(out_path)
     if not append:
-        out_path.write_text("\n".join(fresh.values()) + "\n", encoding="utf-8")
+        _replace_text(out_path, "\n".join(fresh.values()) + "\n")
         return len(fresh)
 
     rows: "dict[tuple, str]" = {}
@@ -2246,7 +2262,7 @@ def write_plugin_data(conn: sqlite3.Connection, out_path: Path,
             rows[key] = line
     after = "\n".join(rows.values()) + "\n" if rows else ""
     if after != before:                # an untouched file can't trip a sync that is reading it
-        out_path.write_text(after, encoding="utf-8")
+        _replace_text(out_path, after)
     # After the file, so a failed write is queued again next time.
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
     conn.executemany("INSERT OR REPLACE INTO plugin_exports VALUES (?, ?, ?, ?)",

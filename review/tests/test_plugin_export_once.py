@@ -84,6 +84,17 @@ class PluginExportOnce(unittest.TestCase):
         self.out = real
         self.assertEqual(self.export(self.shoot), 1)
 
+    def test_the_queue_is_replaced_not_overwritten(self):
+        self.add(self.shoot, "1.ARW", caption="A long sentence about a lake.")
+        self.export(self.shoot)
+        reader = self.out.open(encoding="utf-8")           # a sync that is part-way through the file
+        self.addCleanup(reader.close)
+        self.add(self.shoot, "1.ARW", caption="A lake.")
+        self.export(self.shoot)
+        self.assertIn("A long sentence about a lake.", reader.read())
+        self.assertTrue(self.out.read_text(encoding="utf-8").endswith("\tA lake.\n"))
+        self.assertEqual([p.name for p in self.dir.glob("pending*")], ["pending.tsv"])
+
     def test_line_breaks_in_keywords_cannot_break_a_row(self):
         self.add(self.shoot, "1.ARW", keywords='["島田\\n島長商店", "a\\tb", "x|y"]')
         self.out.write_text("島長商店\tA sign.\n" + "2020-01-01\told.ARW\t\tk\tc\n", encoding="utf-8")
