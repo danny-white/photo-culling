@@ -624,9 +624,12 @@ function stLine(s, st) {
 }
 
 /* ---------------------------------------------------------------- views */
-const top = (left, title, sub, right, subHtml) =>
-  '<div class="top">' + left + '<div class="t">' + esc(title) + (sub ? '<small>' + esc(sub) + '</small>' : subHtml ? '<small>' + subHtml + '</small>' : '') + '</div>' + (right || '<span class="sp"></span>') + '</div>' +
-  netDiv();
+const top = (left, title, sub, right, subHtml) => {
+  const appURL = S.day && window.cbShootAppURL?.(S.day.day);
+  return '<div class="top">' + left + '<div class="t">' + esc(title) + (sub ? '<small>' + esc(sub) + '</small>' : subHtml ? '<small>' + subHtml + '</small>' : '') + '</div>' + (right || '<span class="sp"></span>') + '</div>' +
+    (appURL ? '<a class="shoot-app-link" href="' + esc(appURL) + '">Open in Culling Bay</a>' : '') +
+    netDiv();
+};
 const backBtn = (act, label) => '<button class="tbtn" data-act="' + act + '">' + IC.back + '<span>' + label + '</span></button>';
 
 const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];

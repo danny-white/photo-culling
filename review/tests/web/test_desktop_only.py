@@ -34,6 +34,16 @@ class PhoneGetsTheAppPage(BrowserCase):
     def test_phone_pages(self):
         self.check_pages()
 
+    def test_linked_shoot_opens_the_same_day_in_the_app(self):
+        self.page.route("**/m/api/day/**", lambda route: route.fulfill(json={"stacks": []}))
+        self.open("/m/#/day/" + DAY)
+        button = self.page.get_by_role("link", name="Open in Culling Bay")
+        self.assertEqual(button.get_attribute("href"), "co.dannywhite.cullingbay://shoot/" + DAY)
+        self.page.evaluate("location.hash = '#/day/2025/2025-07-21'")
+        self.page.wait_for_selector('a[href="co.dannywhite.cullingbay://shoot/2025/2025-07-21"]')
+        self.page.evaluate("location.hash = '#/day/2025/2026-07-21'")
+        button.wait_for(state="detached")
+
 
 class TabletGetsTheAppPage(PhoneGetsTheAppPage):
     device = "iPad Pro 11"
@@ -47,6 +57,7 @@ class DesktopGetsTheApp(BrowserCase):
         self.assertTrue(self.page.evaluate("document.documentElement.classList.contains('wide')"))
         self.assertFalse(self.page.query_selector(".cb-phone"))
         self.open_day()
+        self.assertIsNone(self.page.query_selector(".shoot-app-link"))
         self.page.wait_for_selector(".detail-rail .bar [data-act=reject]")
         self.assertTrue(self.page.is_visible(".day-filmstrip"))
         overflow = self.page.evaluate("document.documentElement.scrollWidth - document.documentElement.clientWidth")

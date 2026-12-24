@@ -22,6 +22,7 @@ button{font:inherit;color:inherit}
 .tbtn{display:flex;align-items:center;gap:2px;background:none;border:0;color:var(--accent);font:500 15px/1 var(--body);padding:8px 4px;cursor:pointer;min-width:72px}
 .tbtn svg{width:19px;height:19px}
 .sp{min-width:72px}
+.shoot-app-link{flex:none;align-self:center;padding:10px;color:var(--accent);font-size:14px}
 .tools{display:flex;gap:2px;min-width:72px;justify-content:flex-end}
 .ico{width:36px;height:36px;display:grid;place-items:center;background:none;border:0;color:var(--ink);cursor:pointer;padding:0;border-radius:8px}
 .ico svg{width:20px;height:20px}

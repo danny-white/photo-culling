@@ -1,3 +1,4 @@
+import CullingBayCore
 import SwiftUI
 
 /// Five tabs in one app: Gallery, Highlights (offline-cached TV album), Cull, Practice, and People.
@@ -12,6 +13,7 @@ struct RootView: View {
         ? Tab.highlights : LaunchOptions.startsOnPeople
         ? Tab.people : LaunchOptions.startsOnPractice
         ? Tab.practice : LaunchOptions.startsOnCull ? Tab.cull : Tab.gallery
+    @State private var linkedCullDay: String?
 
     var body: some View {
         @Bindable var services = services
@@ -38,6 +40,12 @@ struct RootView: View {
         .sheet(isPresented: $services.showsSettings) {
             SettingsView()
         }
+        .onOpenURL { url in
+            guard let day = CullShootLink.dayID(from: url) else { return }
+            services.showsSettings = false
+            linkedCullDay = day
+            tab = .cull
+        }
     }
 
     private var tabs: some View {
@@ -50,7 +58,7 @@ struct RootView: View {
                 .id(services.generation)
                 .tabItem { Label("Highlights", systemImage: "sparkles") }
                 .tag(Tab.highlights)
-            CullTabView()
+            CullTabView(linkedDay: $linkedCullDay)
                 .id(services.generation)
                 .tabItem { Label("Cull", systemImage: "rectangle.stack") }
                 .tag(Tab.cull)

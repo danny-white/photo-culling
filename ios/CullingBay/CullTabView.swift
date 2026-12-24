@@ -4,6 +4,7 @@ import UIKit
 /// The Cull tab: the days list, and the day pushed from it. The state lives in `CullDaysModel`
 /// and `CullSessionModel`; the views here bind to them (decision N15).
 struct CullTabView: View {
+    @Binding var linkedDay: String?
     @Environment(AppServices.self) private var services
     @Environment(\.scenePhase) private var scenePhase
     @State private var router = CullRouter()
@@ -21,6 +22,13 @@ struct CullTabView: View {
             // `-CBOpenDay`, for looking at a day in the simulator.
             guard !openedLaunchDay, let day = LaunchOptions.openDay else { return }
             openedLaunchDay = true
+            router.open(day, services: services)
+        }
+        .onChange(of: linkedDay, initial: true) { _, day in
+            guard let day else { return }
+            linkedDay = nil
+            guard router.path.last?.session.dayID != day else { return }
+            router.path.removeAll()
             router.open(day, services: services)
         }
         .onAppear {

@@ -218,6 +218,8 @@ class MergedPhone(MergeCase):
     def test_phone_card_and_tray(self):
         self.open_merge()
         self.assertEqual(self.text(".card .merge-pill"), "HDR · 3 RAWs ▸")
+        self.assertEqual(self.page.get_attribute(".shoot-app-link", "href"),
+                         "co.dannywhite.cullingbay://shoot/" + DAY)
         self.assertGreater(self.page.locator(".card .photo").bounding_box()["width"], 200)
         self.page.tap(".merge-pill")
         self.assertEqual(self.selection(), [0])
