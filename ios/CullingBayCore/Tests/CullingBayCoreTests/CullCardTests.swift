@@ -263,6 +263,39 @@ struct CullCardTests {
         #expect(session.cursor == 4)
     }
 
+    @Test func unflaggedFramesAreTheOnesTheTileCounts() async {
+        let summary = await open(reviewDay()).summary
+        #expect(summary.unflaggedFrames.map(\.id) == [140] && !summary.isFinished)
+        #expect(summary.unflaggedFrames.map(\.label) == [nil])
+        // Untagged on the phone (`clear`) counts as undecided too.
+        let untagged = await open(cullDay([
+            cullStack(0, .burst, [cullFrame(1, decision: draft(.pick)), cullFrame(2, decision: draft(.clear))]),
+        ])).summary
+        #expect(untagged.unflaggedFrames.map(\.id) == [2] && untagged.unflagged == 1)
+        let decided = await open(cullDay([cullStack(0, .single, [cullFrame(1, decision: draft(.pick))])])).summary
+        #expect(decided.unflaggedFrames.isEmpty && decided.unflagged == 0)
+    }
+
+    /// 1 October 2026: the RAWs were kept in October, the merges were made in December.
+    @Test func aMergeMadeAfterItsRAWsWereKeptIsUnflaggedOnAFinishedDay() async {
+        func stack(_ id: Int, merge: Int, raw: Int, kind: String, lr: LightroomState? = nil) -> Stack {
+            Stack(
+                id: id, kind: .bracket, lead: merge,
+                frames: [
+                    Frame(id: merge, file: "M\(merge).dng", lr: lr, isMerged: true),
+                    cullFrame(raw, decision: draft(.pick, state: .landed)),
+                ],
+                merged: CullMerged(id: merge, file: "M\(merge).dng", kind: kind, staged: false, status: "ok", sourceCount: 1))
+        }
+        let summary = await open(cullDay([
+            stack(0, merge: 90, raw: 1, kind: "hdr", lr: lrByYou(pick: 1)),
+            stack(1, merge: 91, raw: 2, kind: "hdr"), stack(2, merge: 92, raw: 3, kind: "pano"),
+        ])).summary
+        #expect(summary.isFinished && summary.subtitle == "Day finished")
+        #expect(summary.unflagged == 3 && summary.unflaggedFrames.map(\.id) == [90, 91, 92])
+        #expect(summary.unflaggedFrames.map(\.label) == ["Picked in LR", "HDR", "Pano"])
+    }
+
     @Test func rejectsAreSplitByWhetherABurstKeepLeftANote() async {
         let summary = await open(reviewDay()).summary
         #expect(summary.rejectsFromBursts.map(\.id) == [110])

@@ -2,7 +2,7 @@ import CullingBayCore
 import SwiftUI
 
 /// The end-of-day review: the counts, the budget, where the decisions have got to in Lightroom,
-/// the kept stacks and the rejects, and Send. Mirrors `vSummary` in `app.js`. Tapping any small
+/// the kept stacks, the unflagged photos and the rejects, and Send. Mirrors `vSummary` in `app.js`. Tapping any small
 /// card goes back to that stack's card, to look again or change it there. Dropping a stack over
 /// budget and Start over come in phase 4.
 struct CullReviewView: View {
@@ -90,6 +90,9 @@ struct CullReviewView: View {
         if let note = summary.budgetNote {
             noteText(note)
         }
+        // On a finished day these are the few that slipped through, so they come first. While
+        // stacks are open there can be hundreds, so they go last.
+        if summary.isFinished { unflaggedSection(summary) }
         if !summary.lightroomLines.isEmpty {
             sectionLabel("Lightroom")
             ForEach(Array(summary.lightroomLines.enumerated()), id: \.offset) { _, line in
@@ -124,6 +127,23 @@ struct CullReviewView: View {
             if !summary.rejectsOutright.isEmpty {
                 sectionLabel("Rejected outright")
                 rejectGrid(summary.rejectsOutright)
+            }
+        }
+        if !summary.isFinished { unflaggedSection(summary) }
+    }
+
+    /// The photos the Unflagged tile counts.
+    @ViewBuilder
+    private func unflaggedSection(_ summary: CullSummary) -> some View {
+        if !summary.unflaggedFrames.isEmpty {
+            sectionLabel("Unflagged")
+            grid {
+                ForEach(summary.unflaggedFrames) { item in
+                    Button { openCard(of: item.frame) } label: {
+                        CullReviewThumb(frame: item.frame, label: item.label, style: .unflagged)
+                    }
+                    .buttonStyle(.plain)
+                }
             }
         }
     }
@@ -263,10 +283,10 @@ private struct CullCountTile: View {
 }
 
 /// One frame in a review list. A reject is dimmed with a red cross; a frame whose Lightroom flag
-/// won shows what that flag was.
+/// won shows what that flag was. An undecided frame has no mark.
 private struct CullReviewThumb: View {
     enum Style {
-        case kept, rejected, won
+        case kept, rejected, won, unflagged
     }
 
     @Environment(AppServices.self) private var services
@@ -279,7 +299,7 @@ private struct CullReviewThumb: View {
             .aspectRatio(3 / 2, contentMode: .fit)
             .overlay {
                 RemoteImage(url: services.client.imageURL(id: frame.id, size: .thumb))
-                    .opacity(style == .rejected ? 0.55 : style == .kept ? 1 : 0.8)
+                    .opacity(style == .rejected ? 0.55 : style == .won ? 0.8 : 1)
             }
             .overlay(alignment: .topTrailing) {
                 if style == .kept {
@@ -326,6 +346,7 @@ private struct CullReviewThumb: View {
         case .kept: "\(frame.file), kept" + (label.map { ", \($0)" } ?? "")
         case .rejected: "\(frame.file), rejected"
         case .won: "\(frame.file), \(label ?? "your Lightroom flag won")"
+        case .unflagged: "\(frame.file), unflagged" + (label.map { ", \($0)" } ?? "")
         }
     }
 }

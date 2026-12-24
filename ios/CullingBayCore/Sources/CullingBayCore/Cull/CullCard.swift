@@ -114,6 +114,8 @@ public struct CullSummary: Sendable, Hashable {
     public let unflagged: Int
     /// `Day finished`, or `Rejects so far` while stacks are open.
     public let subtitle: String
+    /// Whether every stack is decided.
+    public let isFinished: Bool
     /// The day's own summary, lines separated by `\n`.
     public let daySummary: String?
 
@@ -147,6 +149,20 @@ public struct CullSummary: Sendable, Hashable {
 
     /// The kept stacks (Lightroom's included, as the budget counts them), in the day's order.
     public let keptStacks: [Kept]
+
+    /// An undecided frame, for the "Unflagged" section.
+    public struct Unflagged: Sendable, Hashable, Identifiable {
+        public let frame: Frame
+        /// Your own flag in Lightroom (`Picked in LR`), else `HDR` or `Pano` for a merge; nil for
+        /// any other photo.
+        public let label: String?
+
+        public var id: Int { frame.id }
+    }
+
+    /// The frames `unflagged` counts, in the day's order. A finished day can have some: a merge
+    /// made after its RAWs were kept joins a stack that is already decided.
+    public let unflaggedFrames: [Unflagged]
 
     /// Rejected frames (not those Lightroom overruled) that were rejected with a burst note:
     /// "From bursts · similar frame kept".

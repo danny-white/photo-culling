@@ -459,11 +459,18 @@ public final class CullSessionModel {
         let all = board.stacks.flatMap(\.frames)
         let inLightroom = Set(
             board.stacks.filter { board.status($0).source == .lightroom }.flatMap { $0.frames.map(\.id) })
-        var kept = 0, hero = 0, rejected = 0, none = 0
+        let mergeLabels = Dictionary(
+            board.stacks.compactMap(\.merged).map { ($0.id, $0.label) }, uniquingKeysWith: { first, _ in first })
+        var kept = 0, hero = 0, rejected = 0
+        var unflagged: [CullSummary.Unflagged] = []
         for frame in all {
             let d = board.decisions[frame.id]
             if d == nil || d?.flag == .clear {
-                if !inLightroom.contains(frame.id) { none += 1 }
+                if !inLightroom.contains(frame.id) {
+                    let label = board.lrMark(frame) != nil ? board.lrShort(frame)
+                        : frame.isMerged == true ? mergeLabels[frame.id] : nil
+                    unflagged.append(CullSummary.Unflagged(frame: frame, label: label))
+                }
             } else if d?.flag == .reject {
                 rejected += 1
             } else if d?.stars == 5 {
@@ -542,9 +549,10 @@ public final class CullSessionModel {
             }
             return CullSummary.Kept(stackIndex: index, frame: shown, label: label)
         }
+        let isFinished = board.firstOpen() == nil
         return CullSummary(
-            kept: kept, hero: hero, rejected: rejected, unflagged: none,
-            subtitle: board.firstOpen() == nil ? "Day finished" : "Rejects so far",
+            kept: kept, hero: hero, rejected: rejected, unflagged: unflagged.count,
+            subtitle: isFinished ? "Day finished" : "Rejects so far", isFinished: isFinished,
             daySummary: day?.summary.flatMap { $0.isEmpty ? nil : $0 },
             unsent: unsent, missing: missing, queued: queued, landed: landed, conflicts: conflicts,
             lightroomLines: lines,
@@ -552,7 +560,7 @@ public final class CullSessionModel {
             wonNote: won.isEmpty ? nil
                 : "The phone said otherwise, but you had flagged " + (won.count > 1 ? "these" : "this")
                 + " in Lightroom yourself, so Lightroom kept your flag. Change it there if the phone was right.",
-            keptStacks: keptList,
+            keptStacks: keptList, unflaggedFrames: unflagged,
             rejectsFromBursts: burstRejects, rejectsFromMerges: mergeRejects, rejectsOutright: outright,
             overBudget: max(0, over), budgetHeading: heading, budgetNote: note, budgetDropHint: dropHint,
             sendLabel: unsent > 0 ? "Send \(unsent) to Lightroom" : queued > 0 ? "Waiting for Lightroom"
