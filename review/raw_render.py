@@ -16,7 +16,7 @@ def develop(raw, ev: float = 0.0) -> np.ndarray:
 
 
 def _merge(path, read, *args):
-    """Our own panoramas and HDR merges hold JPEG XL, which LibRaw can't decode. None for other files."""
+    """Our merges and Lightroom's hold JPEG XL, which LibRaw can't decode. None for other files."""
     if not str(path).lower().endswith(".dng"):
         return None
     import linear_dng
@@ -27,12 +27,12 @@ def _merge(path, read, *args):
 
 
 def merge_cost(path) -> int | None:
-    """The peak of develop_merge in bytes, from the header. None when the file isn't one of our merges."""
+    """The peak of develop_merge in bytes, from the header. None when the file isn't such a merge."""
     return _merge(path, "read_cost")
 
 
 def develop_merge(path, ev: float = 0.0) -> np.ndarray:
-    """A merge of ours as develop() gives a RAW. The largest come back at half size or a quarter."""
+    """A merge as develop() gives a RAW. The largest come back at half size or a quarter."""
     import linear_dng
     return linear_dng.read_picture(path, ev)
 

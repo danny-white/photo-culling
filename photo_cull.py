@@ -436,6 +436,16 @@ def _exc_text(e: Exception) -> str:
     return str(e)
 
 
+def _larger_preview(path: Path) -> Image.Image | None:
+    """The better preview in a Lightroom merge, which LibRaw can't see. None if there isn't one."""
+    try:
+        import linear_dng
+        pixels = linear_dng.larger_preview(path)
+    except Exception:  # noqa: BLE001 - the small one still does
+        return None
+    return None if pixels is None else Image.fromarray(pixels)
+
+
 def load_source(path: Path) -> Image.Image:
     """Return an upright RGB PIL image for `path`.
 
@@ -456,6 +466,8 @@ def load_source(path: Path) -> Image.Image:
                     im = Image.open(io.BytesIO(thumb.data))
                 else:  # BITMAP -> numpy RGB
                     im = Image.fromarray(thumb.data)
+            if ext == ".dng" and max(im.size) <= 256:
+                im = _larger_preview(path) or im
         else:
             im = Image.open(path)
         im = ImageOps.exif_transpose(im)   # honor orientation, then drop the tag

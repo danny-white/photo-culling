@@ -2,11 +2,14 @@
 
 The merge may outlive its RAWs, so its pixels are stored bit-exact. JPEG XL (DNG 1.7, what
 Lightroom uses for its own merges) takes about 40 % of the uncompressed size. LibRaw can't read it,
-only the embedded JPEG preview, so read_picture and read_headroom do that for the review app.
+only the embedded JPEG preview, so read_picture and read_headroom do that for the review app, for
+our merges and Lightroom's.
 """
 from __future__ import annotations
 
 import math
+import re
+import struct
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -294,6 +297,59 @@ def baseline_exposure(scale: float) -> float:
 # ---------------------------------------------------------------- reading merges back
 
 TILES_IN_PROGRESS = 400 * 1024 ** 2
+MAP_POLYNOMIAL = 8      # the DNG opcode
+
+
+def tone_curves(data: bytes, shape) -> list[np.ndarray]:
+    """The polynomial each colour goes through, lowest power first. Lightroom stores its panoramas
+    with their shadows spread out and says here how to undo that. ValueError for any other opcode."""
+    curves: list = [None] * 3
+    count, at = struct.unpack_from(">I", data)[0], 4
+    for _ in range(count):
+        kind, _, _, size = struct.unpack_from(">4I", data, at)
+        at += 16
+        if kind != MAP_POLYNOMIAL:
+            raise ValueError(f"DNG opcode {kind} is not supported")
+        top, left, bottom, right, plane, planes, down, across, degree = struct.unpack_from(">9I", data, at)
+        if (top, left, bottom, right) != (0, 0, *shape[:2]) or (down, across) != (1, 1) or plane + planes > 3:
+            raise ValueError("A DNG curve for part of the picture is not supported")
+        for k in range(plane, plane + planes):
+            if curves[k] is not None:
+                raise ValueError("Two DNG curves for one colour are not supported")
+            curves[k] = np.array(struct.unpack_from(f">{degree + 1}d", data, at + 36), np.float32)
+        at += size
+    return [np.array([0, 1], np.float32) if c is None else c for c in curves]
+
+
+def lightroom_crop(top) -> tuple[float, float, float, float] | None:
+    """(left, top, right, bottom) as fractions, when Lightroom cropped the picture without turning it
+    and its small preview shows that crop. Our own merges keep their whole frame."""
+    if "Lightroom" not in str(top.software) or "XMP" not in top.tags:
+        return None
+    xmp = top.tags["XMP"].value
+    xmp = xmp.decode("utf-8", "replace") if isinstance(xmp, bytes) else str(xmp)
+
+    def value(name):
+        found = re.search(rf"""crs:{name}(?:=["']|>)([^"'<]+)""", xmp)
+        return found[1] if found else None
+    try:
+        if value("HasCrop") != "True" or float(value("CropAngle") or 0):
+            return None
+        box = tuple(float(value("Crop" + side)) for side in ("Left", "Top", "Right", "Bottom"))
+    except (TypeError, ValueError):
+        return None
+    left, up, right, down = box
+    return box if 0 <= left < right <= 1 and 0 <= up < down <= 1 else None
+
+
+def larger_preview(path) -> np.ndarray | None:
+    """The JPEG XL preview (RGB, uint8) in a merge Lightroom made. Its only JPEG, which is all LibRaw
+    finds, is 256 pixels wide. None when the file has no such preview."""
+    import tifffile
+    with tifffile.TiffFile(path) as tif:
+        found = [q for q in tif.pages[0].pages or [] if q.photometric == tifffile.PHOTOMETRIC.RGB
+                 and q.compression in (JXL_DNG, 50002) and q.dtype == np.uint8 and q.samplesperpixel == 3]
+        return max(found, key=lambda q: q.imagewidth * q.imagelength).asarray() if found else None
 
 
 class _Merge:
@@ -306,15 +362,24 @@ class _Merge:
             top = self.file.pages[0]
             self.page = next((q for q in [top, *(top.pages or [])] if q.photometric == LINEAR_RAW
                               and q.compression in (JXL_DNG, 50002) and int(q.tags["NewSubfileType"].value) == 0), None)
-            if self.page is None or self.page.samplesperpixel != 3 or "OpcodeList2" in self.page.tags:
+            if self.page is None or self.page.samplesperpixel != 3 :
                 raise ValueError("Not a JPEG XL linear DNG")
+            self.curves = (tone_curves(bytes(self.page.tags["OpcodeList2"].value), self.page.shape)
+                           if "OpcodeList2" in self.page.tags else None)
             numbers = lambda tags, name: np.array(tags[name].value, float).reshape(-1, 2) @ [1, 0] / np.array(
                 tags[name].value, float).reshape(-1, 2)[:, 1]
-            self.neutral = numbers(top.tags, "AsShotNeutral")
-            self.cm = numbers(top.tags, "ColorMatrix2")
-            self.black = float(numbers(self.page.tags, "BlackLevel").flat[0]) if "BlackLevel" in self.page.tags else 0.0
+            self.cm = numbers(top.tags, "ColorMatrix2" if "ColorMatrix2" in top.tags else "ColorMatrix1")
+            if "AsShotNeutral" in top.tags:
+                self.neutral = numbers(top.tags, "AsShotNeutral")
+            else:                                       # the light's colour instead, as CIE x and y
+                x, y = numbers(top.tags, "AsShotWhiteXY")
+                self.neutral = self.cm.reshape(3, 3) @ [x / y, 1, (1 - x - y) / y]
+            self.black = np.zeros(3, np.float32)
+            if "BlackLevel" in self.page.tags:
+                self.black[:] = numbers(self.page.tags, "BlackLevel")       # one for all colours, or one each
             self.white = float(np.ravel(self.page.tags["WhiteLevel"].value)[0])
             self.exposure = 2 ** float(numbers(top.tags, "BaselineExposure")[0])
+            self.box = self._shown(top)
         except BaseException:
             self.file.close()
             raise
@@ -325,6 +390,21 @@ class _Merge:
     def __exit__(self, *exc):
         self.file.close()
 
+    def _shown(self, top) -> tuple[int, int, int, int]:
+        """(y, x, height, width) of the part to read: Lightroom's crop if its preview has the crop's
+        shape, so that a spot on the preview is the same spot here. Else everything."""
+        h, w = self.page.shape[:2]
+        crop = lightroom_crop(top)
+        if crop is None:
+            return 0, 0, h, w
+        left, up, right, down = crop
+        cropped, shown = (right - left) * w / ((down - up) * h), top.shape[1] / top.shape[0]
+        if abs(math.log(shown / cropped)) >= abs(math.log(shown / (w / h))):
+            return 0, 0, h, w
+        # In sixteens, like the tiles, so that averaging pixels stays in step from tile to tile.
+        y0, x0 = round(up * h / 16) * 16, round(left * w / 16) * 16
+        return y0, x0, min(round(down * h), h) - y0, min(round(right * w), w) - x0
+
     def tiles(self, step: int = 1, every: int = 1, workers: int = 4):
         """Yield (y, x, linear sRGB float32) with every step x step pixels averaged into one.
         every: take only one tile in so many."""
@@ -333,12 +413,18 @@ class _Merge:
         page, handle = self.page, self.file.filehandle
         th, tw, (h, w) = page.tilelength, page.tilewidth, page.shape[:2]
         across = (w + tw - 1) // tw
-        colour = colour_matrix(self.neutral, self.cm) * np.float32(self.exposure / (self.white - self.black))
+        y0, x0, high, wide = self.box
+        colour = colour_matrix(self.neutral, self.cm) * np.float32(self.exposure)
 
         def decode(job):
             k, data = job
-            y, x = k // across * th, k % across * tw
-            tile = imagecodecs.jpegxl_decode(data).astype(np.float32)[:h - y, :w - x] - np.float32(self.black)
+            y, x = k // across * th - y0, k % across * tw - x0          # where the tile goes in the box
+            tile = imagecodecs.jpegxl_decode(data)[max(0, -y):high - y, max(0, -x):wide - x].astype(np.float32)
+            y, x = max(0, y), max(0, x)
+            tile = (tile - self.black) / (np.float32(self.white) - self.black)
+            if self.curves:
+                for c, curve in enumerate(self.curves):
+                    tile[..., c] = np.clip(np.polynomial.polynomial.polyval(tile[..., c], curve), 0, 1)
             if step > 1:
                 tile = tile[:tile.shape[0] // step * step, :tile.shape[1] // step * step]
                 if not tile.size:
@@ -346,17 +432,18 @@ class _Merge:
                 tile = cv2.resize(tile, (tile.shape[1] // step, tile.shape[0] // step), interpolation=cv2.INTER_AREA)
             return y // step, x // step, tile @ colour
 
-        spots = list(zip(page.dataoffsets, page.databytecounts))
+        spots = [(k, offset, size) for k, (offset, size) in enumerate(zip(page.dataoffsets, page.databytecounts))
+                 if y0 - th < k // across * th < y0 + high and x0 - tw < k % across * tw < x0 + wide]
         with ThreadPoolExecutor(workers) as pool:
             for start in range(0, len(spots), 32 * every):
                 jobs = []
-                for k in range(start, min(start + 32 * every, len(spots)), every):
-                    handle.seek(spots[k][0])
-                    jobs.append((k, handle.read(spots[k][1])))
+                for k, offset, size in spots[start:start + 32 * every:every]:
+                    handle.seek(offset)
+                    jobs.append((k, handle.read(size)))
                 yield from filter(None, pool.map(decode, jobs))
 
     def step_for(self, max_pixels):
-        h, w = self.page.shape[:2]
+        h, w = self.box[2:]
         step = 1
         while (h // step) * (w // step) > max_pixels and step < 8:
             step *= 2
