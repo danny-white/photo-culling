@@ -23,14 +23,20 @@ struct CullReviewView: View {
                 Text(summary.subtitle)
             }
             CullOfflineBanner(queue: session.queue)
-            ScrollView {
-                VStack(alignment: .leading, spacing: 0) {
-                    content(summary)
+            ScrollViewReader { scroller in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 0) {
+                        content(summary)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 16)
                 }
-                .padding(.horizontal, 12)
-                .padding(.bottom, 16)
+                .refreshable { await session.refresh() }
+                // Back from a photo's card: to where that photo is, not the top.
+                .onAppear {
+                    if let id = session.reviewFrameID { scroller.scrollTo(thumbID(id), anchor: .center) }
+                }
             }
-            .refreshable { await session.refresh() }
             .overlay(alignment: .bottom) {
                 CullToastView(session: session)
                     .padding(.horizontal, 12)
@@ -80,10 +86,11 @@ struct CullReviewView: View {
         if !summary.keptStacks.isEmpty {
             grid {
                 ForEach(summary.keptStacks) { kept in
-                    Button { session.open(stackAt: kept.stackIndex) } label: {
+                    Button { session.open(stackAt: kept.stackIndex, frameID: kept.frame.id) } label: {
                         CullReviewThumb(frame: kept.frame, label: kept.label, style: .kept)
                     }
                     .buttonStyle(.plain)
+                    .id(thumbID(kept.frame.id))
                 }
             }
         }
@@ -107,6 +114,7 @@ struct CullReviewView: View {
                         CullReviewThumb(frame: won.frame, label: won.label, style: .won)
                     }
                     .buttonStyle(.plain)
+                    .id(thumbID(won.frame.id))
                 }
             }
             if let note = summary.wonNote {
@@ -143,6 +151,7 @@ struct CullReviewView: View {
                         CullReviewThumb(frame: item.frame, label: item.label, style: .unflagged)
                     }
                     .buttonStyle(.plain)
+                    .id(thumbID(item.frame.id))
                 }
             }
         }
@@ -165,14 +174,18 @@ struct CullReviewView: View {
                     CullReviewThumb(frame: frame, label: nil, style: .rejected)
                 }
                 .buttonStyle(.plain)
+                .id(thumbID(frame.id))
             }
         }
     }
 
     /// Back to the card of the stack this frame is in.
     private func openCard(of frame: Frame) {
-        if let index = session.stackIndex(of: frame.id) { session.open(stackAt: index) }
+        if let index = session.stackIndex(of: frame.id) { session.open(stackAt: index, frameID: frame.id) }
     }
+
+    /// Where the page scrolls to for a photo. A string, so it can't be mistaken for a stack's position.
+    private func thumbID(_ frameID: Int) -> String { "frame-\(frameID)" }
 
     private func grid<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
         LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4), count: 4), spacing: 4) {

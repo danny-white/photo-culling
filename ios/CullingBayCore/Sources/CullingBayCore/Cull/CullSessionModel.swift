@@ -83,6 +83,11 @@ public final class CullSessionModel {
     public private(set) var focus: CullFocusModel?
     /// The stack on the card, an index into `stacks`.
     public private(set) var cursor = 0
+    /// Whether the cards were opened by tapping a photo on the review, so Back returns there
+    /// instead of to the days.
+    public private(set) var openedFromReview = false
+    /// The photo last tapped on the review, for the view to scroll back to.
+    public private(set) var reviewFrameID: Int?
     /// The pass the server records; always 2.
     public private(set) var pass = 2
     public private(set) var matches: Matches?
@@ -246,6 +251,8 @@ public final class CullSessionModel {
         history = []
         let queuedPosition = layQueued(queue.queuedWrites, over: &decisions, day: body.day, stacks: arranged.stacks)
         board = CullBoard(stacks: arranged.stacks, decisions: decisions, budget: body.budget.stacks)
+        openedFromReview = false
+        reviewFrameID = nil
         matches = arranged.matches
         picker = nil
         focus = nil
@@ -586,9 +593,12 @@ public final class CullSessionModel {
 
     /// From the review, the cards at one stack (a kept one, or the one a reject is in), to look
     /// again or change it. Nothing is decided or saved; browsing on from there saves as usual.
-    public func open(stackAt index: Int) {
+    /// `frameID` is the photo that was tapped.
+    public func open(stackAt index: Int, frameID: Int? = nil) {
         guard board.stacks.indices.contains(index) else { return }
         cursor = index
+        openedFromReview = true
+        reviewFrameID = frameID
         screen = .cards
         warmCards()
     }
@@ -600,9 +610,17 @@ public final class CullSessionModel {
 
     /// `back-cull`: from the review back to the cards, on the first stack still open.
     public func backToCards() {
+        openedFromReview = false
+        reviewFrameID = nil
         if let i = board.firstOpen(from: cursor) { cursor = i }
         screen = .cards
         warmCards()
+    }
+
+    /// Back from a card that was opened from the review. Nothing is decided or saved.
+    public func backToReview() {
+        guard screen == .cards, openedFromReview else { return }
+        screen = .summary
     }
 
     /// The toast for the "N matches first" chip.

@@ -296,6 +296,40 @@ struct CullCardTests {
         #expect(summary.unflaggedFrames.map(\.label) == ["Picked in LR", "HDR", "Pano"])
     }
 
+    @Test func backFromACardOpenedOnTheReviewReturnsToTheReview() async {
+        let session = await open(cullDay([
+            cullStack(0, .single, [cullFrame(1, decision: draft(.pick))]),
+            cullStack(1, .single, [cullFrame(2, decision: draft(.reject))]),
+            cullStack(2, .single, [cullFrame(3, decision: draft(.pick))]),
+        ]))
+        #expect(session.screen == .summary && !session.openedFromReview)
+        session.open(stackAt: 1, frameID: 2)
+        #expect(session.screen == .cards && session.openedFromReview)
+        session.go(-1)                                              // looking at others keeps the way back
+        #expect(session.cursor == 0 && session.openedFromReview)
+        session.backToReview()
+        #expect(session.screen == .summary && session.reviewFrameID == 2)
+
+        // Changing the decision goes to the review itself, and Undo from there back to the card.
+        session.open(stackAt: 1, frameID: 2)
+        session.keep()
+        #expect(session.screen == .summary)
+        session.undo()
+        #expect(session.screen == .cards && session.openedFromReview)
+        session.backToReview()
+
+        // The review's own Cards button is ordinary culling: Back from there is Days.
+        session.backToCards()
+        #expect(session.screen == .cards && !session.openedFromReview && session.reviewFrameID == nil)
+        session.backToReview()
+        #expect(session.screen == .cards)
+    }
+
+    @Test func aDayOpenedOnItsCardsGoesBackToTheDays() async {
+        let session = await open(cullDay([cullStack(0, .single, [cullFrame(1)])]))
+        #expect(session.screen == .cards && !session.openedFromReview)
+    }
+
     @Test func rejectsAreSplitByWhetherABurstKeepLeftANote() async {
         let summary = await open(reviewDay()).summary
         #expect(summary.rejectsFromBursts.map(\.id) == [110])

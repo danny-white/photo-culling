@@ -67,7 +67,10 @@ struct CullCardsView: View {
 
     private var topBar: some View {
         VStack(spacing: 0) {
-            CullDayHeader(title: session.title, backTitle: "Days", onBack: { dismiss() }) {
+            CullDayHeader(
+                title: session.title, backTitle: session.openedFromReview ? "Review" : "Days",
+                onBack: { if session.openedFromReview { session.backToReview() } else { dismiss() } }
+            ) {
                 if let chip = session.matchesChip {
                     HStack(spacing: 4) {
                         Button(chip) { session.explainMatches() }
