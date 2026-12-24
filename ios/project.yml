@@ -42,10 +42,12 @@ targets:
         NSPhotoLibraryUsageDescription: Keep your Highlights album (such as Dan Pics) in sync with your TV photo export.
         NSLocalNetworkUsageDescription: Connect to your photo server to browse and download photos.
         CFBundleURLTypes:
-          - CFBundleTypeRole: Viewer
+          - CFBundleTypeRole: Editor
             CFBundleURLName: co.dannywhite.cullingbay.shoot
             CFBundleURLSchemes:
               - co.dannywhite.cullingbay
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
         # DAN-427: "Open Lightroom" asks the phone whether these schemes open an app; iOS only answers
         # canOpenURL for the schemes listed here. Keep in step with LightroomAppLink.candidateSchemes.
         LSApplicationQueriesSchemes:
