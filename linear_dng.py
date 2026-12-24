@@ -83,6 +83,56 @@ def camera_rgb(raw, neutral, half_size: bool = False, flip: int | None = None) -
     return np.minimum(rgb, 1.0, out=rgb)
 
 
+def green_sites(raw, flip: int | None = None) -> np.ndarray:
+    """2 x 2 of the decoded picture: True where the sensor measured green. Follows LibRaw's flip_index."""
+    h, w = raw.raw_image_visible.shape
+    flip = raw.sizes.flip if flip is None else flip
+    colours, green = raw.color_desc.decode(), np.zeros((2, 2), bool)
+    for row in range(2):
+        for col in range(2):
+            y, x = (col, row) if flip & 4 else (row, col)
+            y = h - 1 - y if flip & 2 else y
+            x = w - 1 - x if flip & 1 else x
+            green[row, col] = colours[int(raw.raw_pattern[y % 2, x % 2])] == "G"
+    return green
+
+
+def calm(rgb: np.ndarray, green: np.ndarray, neutral, iso) -> np.ndarray:
+    """Take grain out of a demosaiced frame where the scene is flat, in place.
+
+    A missing green comes from the pair of neighbours along the direction the demosaicer picked, and in a flat
+    area it picks that direction from noise. The average of all four is the better guess there: a sixth less
+    error on simulated frames. Flat means that the two guesses differ by no more than noise makes them, over
+    some 30 pixels. Texture as faint as the noise itself keeps more than 99% of its contrast that way; a
+    looser test (9 pixels, up to 2.5 times the noise) took 13%. Red and blue move along, so colours stay as they were.
+
+    green: from green_sites."""
+    import cv2
+    electrons, black = noise_model(iso)
+    H, W = rgb.shape[:2]
+    g = np.ascontiguousarray(rgb[..., 1])
+    cross = np.float32([[0, .25, 0], [.25, 0, .25], [0, .25, 0]])
+    change = cv2.filter2D(g, -1, cross, borderType=cv2.BORDER_REFLECT_101) - g
+    for y in range(2):
+        for x in range(2):
+            if green[y, x]:
+                change[y::2, x::2] = 0
+    size = max(1, W // 16), max(1, H // 16)
+    cells = lambda v: cv2.GaussianBlur(cv2.resize(v, size, interpolation=cv2.INTER_AREA), (3, 3), 0)
+    level = np.maximum(cells(g), 0)
+    red, blue = ((level * n / electrons + black) / n ** 2 for n in (neutral[0] / neutral[1], neutral[2] / neutral[1]))
+    # Measured on flat simulated frames, for four white balances, three ISOs and six brightnesses: the
+    # demosaicer looks at balanced data, so the noise of red and blue gets into green. The flattest parts of
+    # 269 real frames show 1.3 times as much at nearly every ISO: noise_model promises more light than there is.
+    expected = 1.3 * (.141 * (level / electrons + black) + .061 * (red + blue))
+    flat = np.clip((1.1 - cells(change * change) / expected) / .15, 0, 1).astype(np.float32)
+    change *= cv2.resize(flat, (W, H), interpolation=cv2.INTER_LINEAR)
+    share = np.asarray(neutral, np.float32) / np.float32(neutral[1])
+    for y in range(0, H, 512):
+        rgb[y:y + 512] += change[y:y + 512, :, None] * share
+    return rgb
+
+
 def camera_profile(make: str, model: str, xyz_to_cam=None) -> dict:
     known = CAMERA_PROFILES.get(f"{make} {model}".strip().upper())
     if known:

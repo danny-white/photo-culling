@@ -4,6 +4,7 @@ from unittest.mock import patch
 
 import numpy as np
 try:
+    import cv2
     import torch
     import hdr_merge as h
 except ImportError:
@@ -198,10 +199,246 @@ class FusionTests(unittest.TestCase):
         self.assertFalse(lit[70:].any())
 
     def test_iso_does_not_buy_photons(self):
-        scene = np.zeros((4,4,3))
-        base = self.frame(0,scene)
-        for frame in [self.frame(3,scene,400), self.frame(6,scene,3200)]:
-            self.assertEqual(h.light_ratio(frame,base), 2)
+        def worth(level, ev, iso, ref_iso):     # level as the reference shows it
+            gain = 2. ** -ev
+            return float(h.worth(torch.tensor(level / gain), gain, iso, ref_iso))
+        # Three stops of shutter are eight times the light, three stops of ISO are none.
+        self.assertAlmostEqual(worth(.1, 3, 100, 100), 8, delta=.3)
+        self.assertAlmostEqual(worth(.1, 3, 800, 100), 1, delta=.05)
+        # A darker frame at a lower ISO can hold nearly as much light as the reference.
+        self.assertAlmostEqual(worth(.5, -3, 100, 640), .8, delta=.06)
+        self.assertAlmostEqual(worth(.5, -3, 100, 100), 1 / 8, delta=.01)
+        # Near black the higher ISO still wins: it lifts the signal over the read noise.
+        self.assertGreater(worth(.0002, 3, 1600, 200), 5)
+
+    def merge_still(self, scene, shots, seed=1):
+        rng = np.random.default_rng(seed)
+        frames = []
+        for ev, iso in shots:
+            signal = scene * 2. ** ev
+            noisy = signal + rng.normal(size=signal.shape) * np.sqrt(h.noise_variance(signal, iso))
+            frames.append(self.frame(ev, np.minimum(noisy, 1).astype(np.float32), iso))
+        H, W = scene.shape[:2]
+        with patch.object(h, "solve_homography_gpu", return_value=(np.eye(3, dtype=np.float32), {})), \
+             patch.object(h, "local_offsets", return_value=(np.zeros((H // 16, W // 16, 2), np.float32), 1.)):
+            return h.merge_n_frames_gpu(frames, torch.device("cpu"))[0], frames
+
+    def test_noise_is_close_to_the_least_the_frames_allow(self):
+        # Shadows, midtones and light parts side by side, for brackets on auto ISO and on a fixed one.
+        scene = np.repeat(np.repeat(np.float32([.0005, .004, .03, .2, .4]), 128)[None, :, None], 480, 0).repeat(3, 2)
+        for shots in ([(-3, 100), (0, 200), (3, 1600)], [(-3, 100), (0, 640), (3, 5120)], [(-3, 100), (0, 100), (3, 100)]):
+            merged, _ = self.merge_still(scene, shots)
+            for k in range(5):
+                level = float(scene[0, k * 128 + 64, 0])
+                part = merged[20:-20, k * 128 + 24:k * 128 + 104]
+                best = sum(1 / (4. ** -ev * h.noise_variance(np.float32(level * 2. ** ev), iso)) for ev, iso in shots if level * 2. ** ev < .8) ** -.5
+                self.assertLess(part.std(), 1.1 * best, (shots, level))
+                self.assertAlmostEqual(part.mean(), level, delta=.02 * level + best / 20)
+
+    def test_grain_is_even_where_something_moved(self):
+        # A coat in deep shadow that moved: only the reference shows it, in coloured specks among clean surroundings.
+        H, W = 480, 640
+        scene = np.full((H, W, 3), .004, np.float32)
+        shots = [(-3, 100), (0, 200), (3, 1600)]
+        rng = np.random.default_rng(3)
+        frames = []
+        for ev, iso in shots:
+            at = scene.copy()
+            if ev == 0:
+                at[140:340, 200:440] = .0012
+                at[140:340, 300:304] = .02       # a seam in it
+            signal = at * 2. ** ev
+            frames.append(self.frame(ev, (signal + rng.normal(size=at.shape) * np.sqrt(h.noise_variance(signal, iso))).astype(np.float32), iso))
+        with patch.object(h, "solve_homography_gpu", return_value=(np.eye(3, dtype=np.float32), {})), \
+             patch.object(h, "local_offsets", return_value=(np.zeros((H // 16, W // 16, 2), np.float32), 1.)):
+            merged, _ = h.merge_n_frames_gpu(frames, torch.device("cpu"))
+        coat, before = merged[180:300, 340:400], frames[1].img[180:300, 340:400]
+        self.assertAlmostEqual(coat.mean(), .0012, delta=.00004)            # still where the reference has it
+        self.assertLess(coat.std(), .7 * before.std())
+        # Not smoother than the parts that all frames show, and the seam is as sharp as it was.
+        self.assertGreater(coat.std(), .5 * merged[20:100, 340:400].std())
+        np.testing.assert_allclose(merged[180:300, 296:308].mean(0), frames[1].img[180:300, 296:308].mean(0), atol=.0004)
+
+    def test_shadows_that_only_the_reference_shows_have_no_tint(self):
+        # Red was too dark by a third of the read noise in the reference. Around leaves that swayed, the shadows were teal.
+        H, W = 480, 640
+        rng = np.random.default_rng(6)
+        frames = []
+        for ev in (-3, 0, 3):
+            at = np.full((H, W, 3), .002, np.float32)
+            if ev == 0:
+                at[140:340, 200:440] = .0006
+                at[..., 0] -= .00007
+            signal = at * 2. ** ev
+            frames.append(self.frame(ev, (signal + rng.normal(size=at.shape) * np.sqrt(h.noise_variance(signal, 100))).astype(np.float32)))
+        with patch.object(h, "solve_homography_gpu", return_value=(np.eye(3, dtype=np.float32), {})), \
+             patch.object(h, "local_offsets", return_value=(np.zeros((H // 16, W // 16, 2), np.float32), 1.)):
+            merged, _ = h.merge_n_frames_gpu(frames, torch.device("cpu"))
+        red, green, blue = merged[180:300, 240:400].mean((0, 1))
+        self.assertAlmostEqual(red / green, 1, delta=.03)       # .89 as the reference has it
+        self.assertAlmostEqual(blue / green, 1, delta=.03)
+        self.assertAlmostEqual(green, .0006, delta=.00008)
+
+    def test_black_level_error_does_not_pass_for_movement(self):
+        # Black is off by up to the read noise, up in one part of the sensor and down in another. In deep shadow
+        # brighter frames were left out in patches for it, which showed as dark and coloured clumps.
+        H, W, gain = 1536, 640, 1 / 8
+        rng = np.random.default_rng(7)
+        shot = lambda signal, iso: torch.from_numpy((signal + rng.normal(size=signal.shape) * np.sqrt(h.noise_variance(signal, iso))).astype(np.float32))[None]
+        scene = np.full((3, H, W), .0008, np.float32)
+        error = .0002 * np.tanh(np.linspace(-3, 3, H, dtype=np.float32))[None, :, None]
+        moved = scene.copy()
+        moved[:, 300:, 300:320] = .0002
+        base, donor = shot(scene + error, 100), shot(moved / gain, 400)
+        cells = self.misfit(base, donor, gain, 100, 400)
+        black = h.spread(cells, np.arange(H), np.arange(W), "cpu")[1]
+        np.testing.assert_allclose(black[0, :, 40:-40].mean((0, 2)), -error[0, 40:-40, 0], atol=.00005)
+        with_it = h.agreement(base, donor, gain, 100, 400, black=black)[0, 0]
+        without = h.agreement(base, donor, gain, 100, 400)[0, 0]
+        for rows in (slice(20, 180), slice(-180, -20)):
+            self.assertLess(without[rows, 20:270].mean(), .5)
+            self.assertGreater(with_it[rows, 20:270].mean(), .97)
+        self.assertLess(with_it[-180:-20, 304:316].max(), .1)       # what did move is still seen
+        # Rows in strips are the same as in one piece.
+        torch.testing.assert_close(h.spread(cells, np.arange(100, 130), np.arange(W), "cpu")[1], black[:, :, 100:130])
+
+    def misfit(self, base, donor, gain, base_iso, donor_iso):
+        donor = donor[:, :, ::4, ::4]
+        return h.smooth_misfit(base[:, :, ::4, ::4], donor * gain, donor.amax(1, keepdim=True), torch.zeros(donor.shape[2:]), base_iso, donor_iso, gain)
+
+    def test_a_dark_window_frame_in_a_brighter_wall_has_no_blotches(self):
+        # Black is off by half the read noise in the brighter frame. Measured mostly on the wall, where that frame is a little
+        # darker, it came out with the wrong sign, and the brighter frame was left out of the window frame in spots.
+        H, W = 480, 640
+        rng = np.random.default_rng(6)
+        frames = []
+        for ev in (-3, 0, 3):
+            at = np.full((H, W, 3), .0022, np.float32)
+            at[:, 290:350] = .0002
+            if ev == 3:
+                at = np.where(at > .001, at * .94, at + .00013)
+            signal = at * 2. ** ev
+            frames.append(self.frame(ev, (signal + rng.normal(size=at.shape) * np.sqrt(h.noise_variance(signal, 100))).astype(np.float32), 100))
+        with patch.object(h, "solve_homography_gpu", return_value=(np.eye(3, dtype=np.float32), {})), \
+             patch.object(h, "local_offsets", return_value=(np.zeros((H // 16, W // 16, 2), np.float32), 1.)):
+            merged, _ = h.merge_n_frames_gpu(frames, torch.device("cpu"))
+        least = np.sqrt(h.noise_variance(np.float64(.00033 * 8), 100)) / 8
+        self.assertLess(merged[60:-60, 300:340].std() / least, 1.12)
+
+    def test_what_noise_made_dark_does_not_pass_for_an_offset_in_black(self):
+        # A wall just too bright to measure black on. Only the samples that were dark by chance counted, and it turned green.
+        H, W = 512, 640
+        for ref_iso, iso, gain in ((100, 100, 1 / 8), (640, 5120, 1 / 8), (100, 100, 8)):
+            rng = np.random.default_rng(8)
+            shot = lambda signal, iso: torch.from_numpy((signal + rng.normal(size=signal.shape) * np.sqrt(h.noise_variance(signal, iso))).astype(np.float32))[None]
+            limit = h.black_error(ref_iso, iso, gain)
+            wall = np.full((3, H, W), 10.4 * limit, np.float32)
+            cells = self.misfit(shot(wall, ref_iso), shot(wall / gain, iso), gain, ref_iso, iso)
+            self.assertLess(np.abs(cells[..., 1:]).max() / limit, .3, msg=(ref_iso, iso, gain))
+
+    def test_a_brighter_sky_does_not_spoil_the_black_level_of_the_roof(self):
+        # One frame showed the sky 3% darker. Next to it that passed for an offset in black, and the roof was left
+        # to the noisy reference, with its green cast.
+        H, W, gain = 512, 640, 1 / 8
+        rng = np.random.default_rng(3)
+        shot = lambda signal, iso: torch.from_numpy((signal + rng.normal(size=signal.shape) * np.sqrt(h.noise_variance(signal, iso))).astype(np.float32))[None]
+        scene = np.full((3, H, W), .0009, np.float32)
+        scene[:, :200] = .08
+        other = scene.copy()
+        other[:, :200] *= .97
+        base, donor = shot(scene + .0001, 100), shot(other / gain, 100)
+        cells = self.misfit(base, donor, gain, 100, 100)
+        share, black = h.spread(cells, np.arange(H), np.arange(W), "cpu")
+        self.assertAlmostEqual(float(share[0, :, 40:190].mean()), -.03, delta=.004)
+        np.testing.assert_allclose(black[0, :, 205:].numpy(), -.0001, atol=.00006)
+        self.assertGreater(h.agreement(base, donor, gain / (1 + share), 100, 100, black=black)[0, 0, 212:-20, 20:-20].mean(), .97)
+
+    def test_colour_fringes_along_a_roof_do_not_tint_a_clipped_sky(self):
+        # Green clips in the reference, and at the roof every colour is a little out of place, more in one frame.
+        H, W = 960, 1280
+        neutral = np.float32([.5, 1, .6])
+        y, x = np.mgrid[:H, :W].astype(np.float32)
+        frames = []
+        for ev in (-3, 0, 3):
+            layers = []
+            for c, slip in enumerate((-4, 0, 4)):
+                roof = np.clip((y - 200 - .2 * x - slip * (1 + .8 * (ev < 0))) / 120, 0, 1)      # out of focus
+                layers.append((1.6 * (1 - roof) + .002 * roof) * neutral[c])
+            frames.append(self.frame(ev, np.minimum(np.stack(layers, -1) * 2. ** ev, 1).astype(np.float32), neutral=neutral))
+        with patch.object(h, "solve_homography_gpu", return_value=(np.eye(3, dtype=np.float32), {})), \
+             patch.object(h, "local_offsets", return_value=(np.zeros((H // 16, W // 16, 2), np.float32), 1.)):
+            merged, stats = h.merge_n_frames_gpu(frames, torch.device("cpu"))
+        self.assertEqual(stats["ref_frame"], "0.ARW")
+        sky = (merged / neutral)[y < 180 + .2 * x]
+        np.testing.assert_allclose(sky[:, [0, 2]] / sky[:, [1]], 1, atol=.01)
+
+    def test_a_shutter_that_lets_less_through_at_one_side_leaves_no_patches(self):
+        # 10% less over the last few hundred pixels: too narrow for exposure_match. The frame was left out in patches there.
+        H, W = 480, 3200
+        rng = np.random.default_rng(4)
+        x = np.arange(W, dtype=np.float32)[None, :, None]
+        frames = []
+        for ev, iso in ((-1.5, 100), (0, 320)):
+            signal = np.full((H, W, 3), .1, np.float32) * 2. ** ev * (1 - .1 * np.exp(-x / 250) * (ev < 0))
+            frames.append(self.frame(ev, (signal + rng.normal(size=signal.shape) * np.sqrt(h.noise_variance(signal, iso))).astype(np.float32), iso))
+        with patch.object(h, "solve_homography_gpu", return_value=(np.eye(3, dtype=np.float32), {})), \
+             patch.object(h, "local_offsets", return_value=(np.zeros((H // 16, W // 16, 2), np.float32), 1.)):
+            merged, _ = h.merge_n_frames_gpu(frames, torch.device("cpu"))
+        soft = cv2.GaussianBlur(merged, (0, 0), 4)[30:-30]
+        side, middle = soft[:, 10:400], soft[:, 1600:1990]
+        self.assertAlmostEqual(side.mean() / middle.mean(), 1, delta=.004)
+        self.assertLess(side.std() / side.mean(), .003)        # .0045 to .006 with patches, .0015 is noise
+        self.assertLess(merged[30:-30, 10:400].std(), 1.1 * merged[30:-30, 1600:1990].std())
+
+    def test_a_faint_edge_that_moved_leaves_no_trace(self):
+        # A strap that hangs elsewhere in the reference. Pixel by pixel the difference is lost in the noise, and
+        # the movement mask doesn't see it. The merge is calm enough to show a line 5 % off.
+        H, W = 480, 640
+        for moved_in, strap in ((-3, .0022), (3, .0032)):
+            rng = np.random.default_rng(5)
+            frames = []
+            for ev, iso in [(-3, 100), (0, 640), (3, 5120)]:
+                at = np.full((H, W, 3), .004, np.float32)
+                if ev == moved_in:
+                    at[:, 300:340] = strap
+                signal = at * 2. ** ev
+                frames.append(self.frame(ev, (signal + rng.normal(size=at.shape) * np.sqrt(h.noise_variance(signal, iso))).astype(np.float32), iso))
+            with patch.object(h, "solve_homography_gpu", return_value=(np.eye(3, dtype=np.float32), {})), \
+                 patch.object(h, "local_offsets", return_value=(np.zeros((H // 16, W // 16, 2), np.float32), 1.)):
+                merged, _ = h.merge_n_frames_gpu(frames, torch.device("cpu"))
+            self.assertAlmostEqual(merged[60:-60, 304:336].mean() / merged[60:-60, 60:240].mean(), 1, delta=.025, msg=moved_in)
+
+    def test_darker_frame_shows_in_the_inspection_maps_only_in_highlights(self):
+        # It adds light everywhere now. The maps, and the warning about movement, are about what it is there for.
+        H, W = 480, 640
+        scene = np.full((H, W, 3), .1, np.float32)
+        scene[:, 400:] = 2
+        frames = [self.frame(ev, np.minimum(scene * 2. ** ev, 1).astype(np.float32)) for ev in (-3, 0, 3)]
+        frames[0].img[200:300, 100:200] = .1 / 8 * 2.5      # something else stood here in the darker frame
+        evidence = []
+        with patch.object(h, "solve_homography_gpu", return_value=(np.eye(3, dtype=np.float32), {})), \
+             patch.object(h, "local_offsets", return_value=(np.zeros((H // 16, W // 16, 2), np.float32), 1.)):
+            merged, _ = h.merge_n_frames_gpu(frames, torch.device("cpu"), evidence=evidence)
+        recovered, _, protected, _, _, _, _, dark = np.concatenate(evidence, axis=1)
+        self.assertLess(dark[:, :95].max(), .01)
+        self.assertGreater(dark[:, 110:].min(), .99)
+        self.assertLess(protected[40:80, 15:60].max(), .01)     # where it was turned away
+        np.testing.assert_allclose(merged[210:290, 110:190], .1, rtol=.02)
+
+    def test_grain_of_a_frame_is_left_alone_where_nothing_moved(self):
+        noise = torch.from_numpy(np.random.default_rng(0).normal(.01, .001, (1, 3, 64, 64)).astype(np.float32))
+        same = torch.full((1, 3, 64, 64), 1e-6)
+        self.assertIs(h.even_grain(noise, noise, same, same, torch.ones(1, 1, 64, 64)), noise)
+
+    def test_grain_does_not_depend_on_what_else_is_in_the_strip(self):
+        noise = torch.from_numpy(np.random.default_rng(0).normal(.01, .001, (1, 3, 64, 128)).astype(np.float32))
+        local, spread, clear = h.blur2d(noise, 2.5), torch.full((1, 3, 64, 128), 1e-6), torch.ones(1, 1, 64, 128)
+        could = spread * .85 ** 2                 # most of the picture: 15% less grain if nothing had moved
+        could[..., 96:] = spread[..., 96:] * .3   # and one part where much was left out
+        whole = h.even_grain(noise, local, spread, could, clear)[..., :80]
+        alone = h.even_grain(noise[..., :88], local[..., :88], spread[..., :88], could[..., :88], clear[..., :88])[..., :80]
+        self.assertLess(float((whole - alone).abs().max()), 1e-7)
+        self.assertLess(float(whole.std() / noise[..., :80].std()), .92)
 
     def test_bad_warp(self):
         H = np.eye(3)

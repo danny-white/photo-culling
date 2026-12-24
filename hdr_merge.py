@@ -8,7 +8,7 @@ Hardened pipeline:
   3. Multi-cue v1_region deghosting (log-luma + chroma + Sobel gradient) with GPU morphology + hole-filling
   4. Reject clipped, occluded and out-of-bounds donors before noise-weighted fusion. Donors are
      resampled once, with Lanczos: bilinear sampling cost a fifth of the finest detail
-  5. Strip-tiled low-VRAM (< 350 MB) linear float32 irradiance merge on GPU
+  5. Strip-tiled low-VRAM (< 1 GB) linear float32 irradiance merge on GPU
   6. DNG 1.7 with 16-bit float Linear Raw in lossless JPEG XL tiles, a JPEG preview and the camera's
      EXIF (linear_dng).
 """
@@ -32,7 +32,7 @@ import torch.nn.functional as F
 
 import linear_dng
 import pano_render
-from linear_dng import camera_profile, camera_rgb, noise_model
+from linear_dng import calm, camera_profile, camera_rgb, green_sites, noise_model
 
 @dataclass
 class FrameInfo:
@@ -46,15 +46,16 @@ class FrameInfo:
     img: np.ndarray | None = None
 
 
-def decode_camera_linear(path: Path, flip: int | None = None) -> tuple[np.ndarray, list[float], np.ndarray | None]:
+def decode_camera_linear(path: Path, flip: int | None = None, iso: float = 100.) -> tuple[np.ndarray, list[float], np.ndarray | None]:
     """Decode RAW to un-white-balanced linear camera-native RGB float32, 0 = black (noise goes below), 1 = clip."""
     with rawpy.imread(str(path)) as raw:
         wb = list(raw.camera_whitebalance)
         xyz_mat = np.array(raw.rgb_xyz_matrix[:3, :3], dtype=np.float32) if raw.rgb_xyz_matrix is not None else None
         g_wb = float(wb[1]) or 1.0
         as_shot_neutral = [g_wb / max(float(wb[0]), 1e-6), 1.0, g_wb / max(float(wb[2]), 1e-6)]
+        green = green_sites(raw, flip)
         rgb = camera_rgb(raw, as_shot_neutral, flip=flip)
-    return rgb, as_shot_neutral, xyz_mat
+    return calm(rgb, green, as_shot_neutral, iso), as_shot_neutral, xyz_mat
 
 
 def luma(t: torch.Tensor) -> torch.Tensor:
@@ -213,6 +214,7 @@ def solve_homography_gpu(
 MIN_AGREEMENT = .4     # wrong frames reach 0.35, a selfie before a lake that merges cleanly 0.42
 SOLVE_THREADS = 4
 LOCAL_LIMIT = 80        # pixels: an offset larger than this is a mismatch
+SMOOTH_LIMIT = .2     # of the brightness: more than that is something else
 UNEVEN_CELL = 8         # samples of exposure_match (128 pixels) per cell of the uneven part
 UNEVEN_LIMIT = .6       # stops
 
@@ -456,25 +458,96 @@ def alignment_check(H, agree):
     return "poor registration" if agree < MIN_AGREEMENT else None
 
 
-def agreement(base, donor, gain, base_iso, donor_iso, floor=.7):
+def black_error(ref_iso, mov_iso, gain) -> float:
+    """The most that black is off by between two frames: the read noise of both."""
+    return math.sqrt(noise_model(ref_iso)[1]) + gain * math.sqrt(noise_model(mov_iso)[1])
+
+
+def smooth_misfit(ref_4, mov_4, mov_max, moved, ref_iso, mov_iso, gain) -> np.ndarray:
+    """How a frame still differs from the reference, evenly over an area, per cell of 32 pixels: the share by which
+    it is brighter, and for each colour its offset in black.
+
+    The shutter's edge, flare and a sensor close to clipping make one frame a few percent brighter. Black is off by
+    up to a sigma of the read noise, and not alike all over the sensor. Neither is movement, and both are more than
+    the noise of an average over a few pixels. What moved is narrower than the median's window, or differs
+    by more than the limits: for brightness, that is where compute_v1_region_mask_gpu takes over.
+    The share is measured where black hardly counts, and black where the share hardly does. Next to a
+    bright sky, both together would be taken from the sky and be wrong for the roof.
+    One share for all colours, from even patches only: the colour fringes along a roof gave a clipped sky a tint.
+    The offset in black stays the same over some 300 pixels. Followed more closely, stripes of LED light would pass for it."""
+    limit = black_error(ref_iso, mov_iso, gain)
+    diff = mov_4 - ref_4
+    # How bright it is there, from both frames by their noise at the brightness up to which black is measured. By
+    # one alone, samples would count as dark because its own noise made them so, and that would pass for an offset.
+    dark = torch.tensor(10 * limit)
+    own, other = noise_variance(dark, ref_iso), gain ** 2 * noise_variance(dark / gain, mov_iso)
+    level = F.avg_pool2d(ref_4 + own / (own + other) * diff, 5, stride=1, padding=2, count_include_pad=False)
+    grey = level.mean(1, keepdim=True)
+    known = (F.max_pool2d(ref_4.amax(1, keepdim=True), 3, 1, 1) < .9) & (F.max_pool2d(mov_max, 3, 1, 1) < .9) & (moved < .5)
+    even = F.max_pool2d(grey, 5, 1, 2) < 1.5 * -F.max_pool2d(-grey, 5, 1, 2)
+
+    def cells(top, bottom, use, least, most, wide, sigmas):
+        """top / bottom, each summed over the samples in use: the median of wide x wide cells. Where it is over the limit, or
+        there are none, it comes from the cells around, and fades out further away."""
+        use = use.float()
+        top, bottom, count = (F.avg_pool2d(t * use, 8) for t in (top, bottom, torch.ones_like(top)))
+        value = F.pad(torch.where(count >= least, top / bottom.clamp_min(1e-9), torch.nan), (wide // 2,) * 4, value=torch.nan)
+        value = value.unfold(2, wide, 1).unfold(3, wide, 1).flatten(4).nanmedian(-1).values[0].permute(1, 2, 0).cpu().numpy()
+        have = (np.abs(value) < most).astype(np.float32)
+        value, fill = np.where(have, value, 0).astype(np.float32), np.zeros_like(value)
+        for sigma in sigmas:        # coarse to fine: each takes over where it has support
+            n, d = (cv2.GaussianBlur(v, (0, 0), sigma, borderType=cv2.BORDER_REPLICATE).reshape(v.shape) for v in (value * have, have))
+            fill = (n + .01 * fill) / (d + .01)
+        return fill
+
+    share = cells(diff.mean(1, keepdim=True), ref_4.mean(1, keepdim=True), known & even & (grey > 20 * limit), .5, SMOOTH_LIMIT, 5, (8, 2, 1))
+    there = F.interpolate(torch.from_numpy(share).permute(2, 0, 1)[None].to(diff), diff.shape[2:], mode="nearest")
+    black = cells(diff - there * level, torch.ones_like(diff), known & (level <= dark), .5, limit, 9, (16, 6))
+    return np.concatenate([share, black], axis=2)
+
+
+def spread(cells, y, x, dev) -> tuple[torch.Tensor, torch.Tensor]:
+    """smooth_misfit at rows y and columns x of the full-size frame. A cell's samples are its pixels 0, 4 to 28, so its centre is at 14."""
+    x, y = np.meshgrid((np.asarray(x, np.float32) - 14) / 32, (np.asarray(y, np.float32) - 14) / 32)
+    whole = torch.from_numpy(cv2.remap(cells, x, y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)).permute(2, 0, 1)[None].to(dev)
+    return whole[:, :1], whole[:, 1:]
+
+
+def agreement(base, donor, gain, base_iso, donor_iso, floor=.7, black=0., doubt=0.):
     """1 where a donor differs from the reference by no more than noise, 0 where it clearly does not.
 
     A donor that is a pixel out of register, or shows a leaf that moved, would blur what the
     reference already shows well. The deeper the shadow, the more noise and so the more slack.
-    Where the reference clips it is only a lower limit: 0 for a donor clearly below floor times it."""
+    Where the reference clips it is only a lower limit: 0 for a donor clearly below floor times it.
+    black: the offset of the donor in black, from smooth_misfit. doubt: how far off that may be."""
     low = base.amax(dim=1, keepdim=True)
     known = ((low < .9) & (donor.amax(dim=1, keepdim=True) < .97)).float()
-    miss = (donor * gain - base).square().mean(dim=1, keepdim=True)
-    expected = (noise_variance(base, base_iso) + gain ** 2 * noise_variance(donor, donor_iso)).mean(dim=1, keepdim=True)
-    box = lambda t: F.avg_pool2d(t, 7, stride=1, padding=3, count_include_pad=False)
+    diff = donor * gain - base
+    miss = diff.square().mean(dim=1, keepdim=True)
+    own = (gain ** 2 * noise_variance(donor, donor_iso)).mean(dim=1, keepdim=True)
+    noise = noise_variance(base, base_iso).mean(dim=1, keepdim=True) + own
+    box = lambda t: average(t, 7)
     # A small share of the signal is allowed on top: the two gains never match exactly.
-    expected = expected + (.02 * low).square()
+    slack = (.02 * low).square()
+    expected = noise + slack
+    noise, slack = box(noise * known), box(slack * known)
     # Capped, or one hot pixel would reject the donor that could hide it.
-    ratio = box(torch.minimum(miss, 12 * expected) * known) / box(expected * known).clamp_min(1e-12)
+    ratio = box(torch.minimum(miss, 12 * expected) * known) / (noise + slack).clamp_min(1e-12)
     keep = ((3.5 - ratio) / 1.5).clamp(0, 1)
     support = box(known)
+    # Pixel by pixel, a faint edge that moved hides in the noise, and shows in the calmer merge. Averaged over
+    # the 7 x 7 it stands out: noise there is down to 4/49 (red and blue are measured at one pixel in four).
+    # What exceeds three times that counts as an error of the donor, on top of its own noise. Judged over
+    # 15 x 15: a single high average is a peak of the noise, and leaving the donor out there would bare it.
+    count = support.clamp_min(1e-6)
+    off = (box((diff - black) * known) / count).square().mean(dim=1, keepdim=True) - (3 * 4 / 49 * noise + slack) / count - doubt ** 2
+    off = average(off, 15).clamp_min(0)
+    calm_own = box(own * known) / count * 4 / 49
+    keep = keep * calm_own / (calm_own + off).clamp_min(1e-12)
     keep = 1 - (1 - keep) * (support / .5).clamp(0, 1) * ((.92 - low) / .06).clamp(0, 1)
     near = ((base > .8) & (donor.amax(dim=1, keepdim=True) < .97)).float()
+    if not near.any():
+        return keep
     level = box(donor * gain * near) / box(base * near).clamp_min(1e-6)
     level = torch.where(box(near) > 0, level, 1.).amin(dim=1, keepdim=True)
     return keep * (1 - (1 - ((level - floor + .1) / .2).clamp(0, 1)) * ((low - .8) / .06).clamp(0, 1))
@@ -588,9 +661,34 @@ def level_highlights(estimate, base, measured_4, sure) -> None:
     estimate[ys, xs] *= 2 ** (raise_by * fade)
 
 
-def light_ratio(frame, ref):
-    # Effective brightness includes ISO. Shot noise depends on captured light.
-    return 2 ** (frame.ev_log2 - ref.ev_log2) * ref.iso / max(frame.iso, 1)
+def average(x, size):
+    """Mean over size x size pixels, fewer at the borders. In two passes: one pass takes size / 2 times as long."""
+    x = F.avg_pool2d(x, (size, 1), stride=1, padding=(size // 2, 0), count_include_pad=False)
+    return F.avg_pool2d(x, (1, size), stride=1, padding=(0, size // 2), count_include_pad=False)
+
+
+def worth(level, gain, iso, ref_iso):
+    """How much more a frame's sample is worth than the reference's: the inverse of its noise variance.
+
+    level: the frame's own brightness there. gain: what makes it as bright as the reference.
+    Most brackets are shot on auto ISO, which adds no light. A frame three stops brighter can hold no more light
+    than the reference and only help near black, and one three stops darker can hold nearly as much."""
+    return noise_variance(level * gain, ref_iso) / (gain ** 2 * noise_variance(level, iso))
+
+
+def even_grain(merged, local, variance, could, clear):
+    """Bring the grain down to that of the surroundings where a frame was left out because something moved.
+
+    Only the reference shows what moved, so its noise stood out there as coloured specks in deep shadow. This
+    takes away no more than the missing frames would have, and only where all there is looks like noise.
+    local: merged, blurred by 2.5 pixels. variance: of the noise in the merge. could: the same if nothing had moved. clear: 0 where not to."""
+    least = (could / variance.clamp_min(1e-20)).clamp(0, 1).sqrt()
+    if not (least < .99).any():       # any higher, and neighbouring strips would differ
+        return merged
+    fine = merged - local
+    busy = average((fine.square() / variance.clamp_min(1e-20)).mean(dim=1, keepdim=True), 7)
+    flat = ((2 - busy) / .7).clamp(0, 1) * clear
+    return torch.where(least < 1, local + fine * (1 - flat * (1 - least)), merged)
 
 
 def pick_reference(frames: list[FrameInfo]) -> int:
@@ -619,7 +717,7 @@ def merge_n_frames_gpu(frames: list[FrameInfo], dev: torch.device, *, evidence=N
     ref_4 = torch.from_numpy(np.ascontiguousarray(base_np[::ds, ::ds])).permute(2, 0, 1).unsqueeze(0).to(dev)
 
     skipped = {}
-    aligned_meta = []  # per non-ref frame: (index, (H_np, offsets), (nominal gain, exposure match, floor), ev_rel, mask_q, shift_info)
+    aligned_meta = []  # per non-ref frame: (index, (H_np, offsets), (nominal gain, exposure match, floor, smooth_misfit), ev_rel, mask_q, shift_info)
 
     def fit(target, fr):
         """fr fitted to another frame: (homography, offsets), measurements, problem or None."""
@@ -674,14 +772,16 @@ def merge_n_frames_gpu(frames: list[FrameInfo], dev: torch.device, *, evidence=N
         # Without a measured exposure, allow for a shutter that is 0.8 stops off.
         floor = .7 if samples >= 400 else .5
         mask_q = compute_v1_region_mask_gpu(ref_4, m4_al * gain, m4_max, ev_rel > 0, variance, floor)
+        misfit = smooth_misfit(ref_4, m4_al * gain, m4_max, torch.from_numpy(mask_q).to(dev), ref.iso, fr.iso, nom_gain)
         if ev_rel < 0 and all(fr.ev_log2 <= frames[i].ev_log2 for i in placed):
             # Its edges can make a lamp pass for something that moved. It would then be guessed, and end
             # up darker than its own glow.
             mask_q[steady_lamps(ref_4, m4_al * gain, m4_max, floor) & inside4] = 0
             sure = inside4 & (m4_max[0, 0].cpu().numpy() < .95) & (mask_q < .01)
-            highlights = (m4_al * gain)[0].permute(1, 2, 0).cpu().numpy(), sure
+            share = spread(misfit, np.arange(0, H, ds), np.arange(0, W, ds), dev)[0]
+            highlights = (m4_al * gain / (1 + share))[0].permute(1, 2, 0).cpu().numpy(), sure
         del m4_al
-        aligned_meta.append((idx, place, (nom_gain, match, floor), ev_rel, mask_q, shift_info))
+        aligned_meta.append((idx, place, (nom_gain, match, floor, misfit), ev_rel, mask_q, shift_info))
 
     if not aligned_meta:
         raise ValueError("The frames don't line up: " + ", ".join(f"{k} {v}" for k, v in skipped.items()))
@@ -690,7 +790,7 @@ def merge_n_frames_gpu(frames: list[FrameInfo], dev: torch.device, *, evidence=N
     if dev.type == "cuda": torch.cuda.synchronize()
     t_align_mask = time.perf_counter() - t0
 
-    # Strip-tiled full-res GPU merge (< 350 MB VRAM)
+    # Strip-tiled full-res GPU merge (< 1 GB VRAM)
     t1 = time.perf_counter()
     # Highlights come from the darkest frame that lines up. What clips there too, or where that frame
     # doesn't reach, is estimated from the channels that survived, down to a neutral white.
@@ -704,8 +804,15 @@ def merge_n_frames_gpu(frames: list[FrameInfo], dev: torch.device, *, evidence=N
         pano_render.recover_highlights(frames[darkest].img, ref.as_shot_neutral)
     hdr_np = np.empty_like(base_np)
     unrecovered = 0
-    strip_h = 384
-    pad = 12
+    # The scheduler's profile for merges allows 2 GB. A strip of 384 takes 2.4 with torch's cache, 192 takes 1.3.
+    strip_h = 192 if dev.type == "cuda" else 384
+    pad = 24                # agreement and even_grain look 21 pixels away
+    # Black of the reference is off by up to its read noise, mostly in red. Wherever only the reference is used, that
+    # tinted the deepest shadows teal. A brighter frame knows black better by as much as it is brighter.
+    read = noise_model(ref.iso)[1]
+    trust = {m[0]: read / (read + m[2][0] ** 2 * noise_model(frames[m[0]].iso)[1]) for m in aligned_meta}
+    truest = max(trust, key=trust.get)
+    black_limit = {m[0]: black_error(ref.iso, frames[m[0]].iso, m[2][0]) for m in aligned_meta}
     mask_tensors = {idx: torch.from_numpy(mq).unsqueeze(0).unsqueeze(0).to(dev) for idx, _, _, _, mq, _ in aligned_meta}
 
     with torch.no_grad():
@@ -714,28 +821,37 @@ def merge_n_frames_gpu(frames: list[FrameInfo], dev: torch.device, *, evidence=N
             py0, py1 = max(0, y0 - pad), min(H, y1 + pad)
             sh = py1 - py0
 
+            smooth = {m[0]: spread(m[2][3], np.arange(py0, py1), np.arange(W), dev) for m in aligned_meta}
             base = torch.from_numpy(np.ascontiguousarray(base_np[py0:py1])).permute(2, 0, 1).unsqueeze(0).to(dev)
+            shade = average(base.mean(dim=1, keepdim=True), 7)
+            # Brighter than where it was measured, the offset is a guess, and hardly matters.
+            smooth = {i: (share, black * (2 - shade / (10 * black_limit[i])).clamp(0, 1)) for i, (share, black) in smooth.items()}
+            lift = smooth[truest][1] * trust[truest]
+            base = base + lift
             base_max = base.max(dim=1, keepdim=True).values
             # Exclude saturation per sample, even when the moving frame is darker.
             # If nobody can supply a reliable pixel retain the reference unchanged.
             w_base = ((.995 - base_max) / .18).clamp(0, 1)
+            highlight = ((base_max - .60) / .25).clamp(0, 1)
             num = base * w_base
             den = w_base.clone()
             measured = w_base.clone()      # the part of den that no estimate went into
+            could = w_base.clone()         # what den would be if nothing had moved
             variance = w_base.square()
             dark = torch.zeros_like(den)
             bright = torch.zeros_like(den)
             protected = torch.zeros_like(den)
-            for idx, (H_np, offsets), (nom_gain, match, floor), ev_rel, _, _ in aligned_meta:
+            for idx, (H_np, offsets), (nom_gain, match, floor, _), ev_rel, _, _ in aligned_meta:
                 donor, inside = warp_strip(frames[idx].img, H_np, py0, py1, dev, offsets)
                 # Resampling rings around lamps. Real values don't go below black by more than noise.
                 donor.clamp_(min=-6 * math.sqrt(noise_model(frames[idx].iso)[1]))
                 peak = donor.amax(dim=1, keepdim=True)
-                gain = gain_field(nom_gain, match, np.arange(py0, py1), np.arange(W), H, W, dev)
+                share, black = smooth[idx]
+                # The donor as bright as the reference around there.
+                gain = gain_field(nom_gain, match, np.arange(py0, py1), np.arange(W), H, W, dev) / (1 + share)
                 # Use a fixed upsampling scale so feathering is continuous across strips.
                 mask = F.interpolate(mask_tensors[idx][:, :, py0//ds:(py1+ds-1)//ds],
                                      scale_factor=ds, mode="bilinear", align_corners=False)[:, :, :sh, :W]
-                light = max(.001, light_ratio(frames[idx], ref))
                 if idx == darkest:
                     eligible = inside.float()
                 elif ev_rel > 0:
@@ -744,27 +860,27 @@ def merge_n_frames_gpu(frames: list[FrameInfo], dev: torch.device, *, evidence=N
                     eligible = inside * ((.995 - near) / .12).clamp(0, 1)
                 else:
                     eligible = inside * ((.995 - peak) / .12).clamp(0, 1)
-                if ev_rel <= 0:
-                    eligible *= ((base_max - .60) / .25).clamp(0, 1)
-                protected = torch.maximum(protected, eligible * mask)
-                # Inverse shot variance approximation, with a dark read-noise floor. From the brightness
-                # around the pixel: its own noise goes below black, where this divided by almost nothing
-                # and left single pixels hundreds of times too bright. It would also favour the
-                # brighter half of the noise.
-                level = F.avg_pool2d(peak, 7, stride=1, padding=3, count_include_pad=False).clamp_min(0)
-                reliability = level / (level + .002)
-                w = eligible * (1 - mask) * reliability * min(16., light)
-                w = w * agreement(base, donor, gain, ref.iso, frames[idx].iso, floor)
+                # The inspection maps show a darker frame only in the highlights it is there for.
+                protected = torch.maximum(protected, eligible * mask * (1 if ev_rel > 0 else highlight))
+                # From the brightness around the pixel. Its own would favour the brighter half of the noise.
+                level = average(peak, 7).clamp_min(0)
+                value = worth(level, nom_gain, frames[idx].iso, ref.iso)
+                could.add_(eligible * value)
+                w = eligible * (1 - mask) * value
+                w = w * agreement(base, donor, gain, ref.iso, frames[idx].iso, floor, black - lift, black_limit[idx] / 2)
                 donor.mul_(gain)
                 num.addcmul_(donor, w)
                 den.add_(w)
                 measured.add_(w * (1 - warp_strip(burnt, H_np, py0, py1, dev, offsets)[0].clamp(0, 1)) if idx == darkest else w)
-                variance.add_(w.square() / light)
+                variance.add_(w.square() / value)
                 (bright if ev_rel > 0 else dark).add_(w)
-                del donor, peak, level, mask, w, eligible, inside
+                del donor, peak, level, value, mask, w, eligible, inside
 
             rest = torch.from_numpy(fallback[py0:py1]).permute(2, 0, 1).unsqueeze(0).to(dev)
             out = torch.where(den > 1e-6, num / den.clamp_min(1e-6), rest)
+            local = blur2d(out, 2.5)
+            grain = noise_variance(local, ref.iso)
+            out = even_grain(out, local, grain * variance / den.square().clamp_min(1e-10), grain / could.clamp_min(1e-6), ((.8 - base_max) / .1).clamp(0, 1))
             iy0, iy1 = y0 - py0, y1 - py0
             unrecovered += int((measured[:, 0, iy0:iy1, :] <= 1e-6).sum())
             if evidence is not None:
@@ -775,7 +891,7 @@ def merge_n_frames_gpu(frames: list[FrameInfo], dev: torch.device, *, evidence=N
                 stops = torch.log2(effective.clamp_min(1)) * shadow * valid
                 maps = torch.cat((clipped & valid, shadow * bright / den.clamp_min(1e-6),
                                   protected, clipped, luma(base) < .002, clipped & ~valid,
-                                  stops, dark / den.clamp_min(1e-6)), dim=1)
+                                  stops, dark / den.clamp_min(1e-6) * highlight), dim=1)
                 evidence.append(F.avg_pool2d(maps[:, :, iy0:iy1], ds, ceil_mode=True)[0].cpu().numpy())
             hdr_np[y0:y1] = out[:, :, iy0:iy1, :].squeeze(0).permute(1, 2, 0).cpu().numpy()
             del base, base_max, num, den, measured, rest, out
@@ -810,7 +926,7 @@ def write_hdr_dng(out_path: Path, hdr_f32: np.ndarray, ref: FrameInfo, frames: l
              4 ** (ref.ev_log2 - bright.ev_log2 - stops) * noise_model(bright.iso)[1])
     linear_dng.write_dng(out_path, pixels, neutral=ref.as_shot_neutral, exposure=stops, noise=noise, source=ref.path,
                          profile=camera_profile(ref.make, ref.model, ref.rgb_xyz_matrix),
-                         software="CullingBay HDR v4", workers=8)
+                         software="CullingBay HDR v5", workers=8)
 
 
 def merge_bracket_to_dng(raw_paths: list[Path], out_path: Path, device: str = "cuda") -> dict:
@@ -832,7 +948,7 @@ def _merge_bracket(raw_paths: list[Path], out_path: Path, device: str, work: Pat
 
     def decode(job):
         i, path = job
-        img, neutral, matrix = decode_camera_linear(path, flip)
+        img, neutral, matrix = decode_camera_linear(path, flip, metas[i].iso)
         np.save(work / f"{i}.npy", img)
         del img
         # "c": changes stay in memory, and only the parts that change take any.
