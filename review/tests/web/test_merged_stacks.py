@@ -58,7 +58,7 @@ class MergedDesktop(MergeCase):
         self.assertIn("full resolution unavailable", self.text(".top small"))
         self.assertTrue(self.page.is_visible(".fz img"))
         self.key("p")
-        self.check_action(["pick"] + ["reject"] * 3)
+        self.check_action(["pick"] + ["none"] * 3)
 
     def test_keep_and_undo(self):
         self.open_merge()
@@ -69,11 +69,11 @@ class MergedDesktop(MergeCase):
         self.assertNotIn("sharpest", self.text(".detail-rail"))
         self.page.click(".pb-keep")
         self.assertEqual(self.cursor(), 1)
-        self.assertEqual(self.toast(), "Kept HDR · 3 RAWs rejected")
-        changes = self.check_action(["pick"] + ["reject"] * 3)
+        self.assertEqual(self.toast(), "Kept HDR · 3 source RAWs saved")
+        changes = self.check_action(["pick"] + ["none"] * 3)
         self.assertEqual([c["note"] for c in changes], [""] + ["Merged into DSC05040-HDR.dng"] * 3)
         self.page.click(".film-thumb.st-keep")
-        self.assertEqual(self.text(".stline.keep span"), "Kept HDR · 3 source RAWs rejected")
+        self.assertEqual(self.text(".stline.keep span"), "Kept HDR · 3 source RAWs saved")
         self.page.click(".pb-undo")
         self.drain()
         self.assertEqual(self.cursor(), 0)
@@ -144,8 +144,8 @@ class MergedDesktop(MergeCase):
                 stars = int(key) if key.isdigit() else None
                 rating = " " + "★" * stars if stars else ""
                 self.assertEqual(self.toast(), "Rejected Pano + 16 RAWs" if reject else
-                                 f"Kept Pano{rating} · 16 RAWs rejected")
-                changes = self.check_action(["reject" if reject else "pick"] + ["reject"] * 16, i)
+                                 f"Kept Pano{rating} · 16 source RAWs saved")
+                changes = self.check_action(["reject"] * 17 if reject else ["pick"] + ["none"] * 16, i)
                 self.assertEqual(changes[0].get("stars"), stars)
                 self.key("ArrowLeft")
                 if reject:
@@ -155,7 +155,7 @@ class MergedDesktop(MergeCase):
                     self.assertTrue(all(not c["note"] for c in changes))
                 else:
                     self.assertTrue(self.page.is_visible(".card.st-keep"))
-                    self.assertEqual(self.text(".stline span"), "Kept Pano · 16 source RAWs rejected")
+                    self.assertEqual(self.text(".stline span"), "Kept Pano · 16 source RAWs saved")
                     self.assertEqual(self.text(".stline em"), rating.strip())
                 self.key("Backspace")
                 self.drain()
@@ -166,7 +166,7 @@ class MergedDesktop(MergeCase):
         self.assertEqual(self.text(".pk-merged.cur .pk-tag"), "HDR")
         self.assertTrue(self.page.is_visible(".pk-merged + .pk-div + .pk-th"))
         self.assertEqual(self.selection(), [0])
-        self.assertEqual(self.text("[data-act=pk-keep]"), "Keep merged (reject 3 RAWs)")
+        self.assertEqual(self.text("[data-act=pk-keep]"), "Keep merged · save 3 sources")
         self.key("Space")
         self.assertEqual(self.text("[data-act=pk-keep]"), "Reject all 4")
         self.key("ArrowRight")
@@ -185,7 +185,7 @@ class MergedDesktop(MergeCase):
         self.page.click(".pk-tick")
         self.assertEqual(self.text("[data-act=pk-keep]"), "Keep merged + 1 RAW")
         self.key("Enter")
-        self.check_action(["pick", "pick", "reject", "reject"], 2)
+        self.check_action(["pick", "pick", "none", "none"], 2)
         self.key("Backspace")
         self.assertEqual(self.text(".stline span"), "Custom · kept 1 of 4 frames")
 
@@ -200,7 +200,7 @@ class MergedDesktop(MergeCase):
         self.assertEqual(self.selection(), [0])
         self.assertEqual(self.actions, [])
         self.page.click("[data-act=pk-keep]")
-        changes = self.check_action(["pick"] + ["reject"] * 16)
+        changes = self.check_action(["pick"] + ["none"] * 16)
         self.assertEqual({c["note"] for c in changes[1:]}, {"Merged into DSC05040-Pano.dng"})
         self.key("Backspace")
         self.key("Enter")
@@ -229,7 +229,7 @@ class MergedPhone(MergeCase):
         self.check_action(["reject", "pick", "pick", "pick"])
         self.page.tap(".pb-undo")
         self.page.tap('.stars [data-n="4"]')
-        changes = self.check_action(["pick", "reject", "reject", "reject"], 2)
+        changes = self.check_action(["pick", "none", "none", "none"], 2)
         self.assertEqual(changes[0]["stars"], 4)
         self.page.tap(".pb-undo")
         self.page.tap(".pb-rej")

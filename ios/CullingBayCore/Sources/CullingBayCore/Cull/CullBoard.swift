@@ -66,6 +66,8 @@ struct CullBoard: Sendable {
 
     static func isPick(_ decision: Decision?) -> Bool { decision?.flag == .pick }
 
+    static func isSource(_ decision: Decision?) -> Bool { decision?.isMergeSource == true }
+
     func leadOf(_ stack: Stack) -> Frame {
         stack.frames.first { $0.id == stack.lead } ?? stack.frames[0]
     }
@@ -124,6 +126,10 @@ struct CullBoard: Sendable {
         if marks.allSatisfy({ $0 == .reject }) {
             return StackStatus(verdict: .reject, source: .lightroom, frame: nil)
         }
+        // Sources whose merge is no longer in their stack: nothing here is waiting for a decision.
+        if ds.allSatisfy({ $0?.flag == .reject || Self.isSource($0) }) {
+            return StackStatus(verdict: .keep, source: .phone, frame: nil)
+        }
         return .open
     }
 
@@ -165,9 +171,13 @@ struct CullBoard: Sendable {
     /// Stacks you had already flagged or rated in Lightroom.
     var lrDone: Int { stacks.filter { status($0).source == .lightroom }.count }
 
-    /// Stacks kept, Lightroom's included (they count towards the budget).
+    /// Stacks kept, Lightroom's included (they count towards the budget). Saved sources alone are not a keep.
     var keptCount: Int {
-        stacks.filter { let st = status($0); return st.isDone && st.verdict != .reject }.count
+        stacks.filter {
+            let st = status($0)
+            guard st.isDone, st.verdict != .reject else { return false }
+            return st.source == .lightroom || $0.frames.contains { Self.isPick(decisions[$0.id]) }
+        }.count
     }
 
     // MARK: Lightroom clashes and the budget
@@ -221,16 +231,20 @@ struct CullBoard: Sendable {
                 text = merged.rejectedText
             } else {
                 let kept = stack.frames.filter { Self.isPick(decisions[$0.id]) }
-                let mergedOnly = Self.isPick(decisions[f.id])
-                    && stack.frames.dropFirst().allSatisfy { decisions[$0.id]?.flag == .reject }
-                text = mergedOnly ? merged.keptText : CullFormat.customSelection(kept: kept.count, total: n)
+                let sources = stack.frames.dropFirst().map { decisions[$0.id] }
+                let keptMerge = Self.isPick(decisions[f.id])
+                text = keptMerge && sources.allSatisfy(Self.isSource) ? merged.keptText
+                    : keptMerge && sources.allSatisfy { $0?.flag == .reject } ? merged.keptRejectingText
+                    : CullFormat.customSelection(kept: kept.count, total: n)
                 stars = kept.first.flatMap(frameMark)?.stars ?? 0
             }
         } else if verdict == .reject {
             text = n > 1 ? "Rejected · all \(n) frames" : "Rejected"
         } else {
             let k = stack.frames.filter { Self.isPick(decisions[$0.id]) }.count
-            if n == 1 {
+            if k == 0 {
+                text = n == 1 ? "Merge source" : "Merge sources"
+            } else if n == 1 {
                 text = verdict == .hero ? "Hero" : "Kept"
             } else if k == n {
                 text = "Kept all \(n)"

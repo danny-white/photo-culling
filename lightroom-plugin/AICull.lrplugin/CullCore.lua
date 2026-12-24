@@ -1,5 +1,5 @@
 --[[
-  AI Cull Sync 2.4 rules for inbox rows, Passport addresses, and photo matching.
+  AI Cull Sync rules for inbox rows, Passport addresses, and photo matching.
   Caption, flag, rating, and People keyword changes are also decided here.
   The rules run under Lua 5.1 without Lightroom.
 ]]
@@ -339,7 +339,9 @@ local function isDecisionNote(line)
     return M.rejectKeyword(line) ~= nil or line == M.MERGE_OVERRIDE
 end
 
+-- A source RAW saved with its merge is unflagged and keeps its note, and so its keyword.
 function M.decisionNote(dec)
+    if dec.flag == 'none' and dec.note:sub(1, #M.MERGED_PREFIX) == M.MERGED_PREFIX then return dec.note end
     if dec.flag ~= 'reject' and isDecisionNote(dec.note) then return '' end
     return dec.note
 end

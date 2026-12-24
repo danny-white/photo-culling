@@ -84,11 +84,12 @@ do
     eq('keep similar caption', merge('Merged two sunsets.', nil, nil, ''), 'Merged two sunsets.')
     eq('override idempotent', merge(override, nil, nil, override), override)
     eq('override stripped on rescue', merge(override, nil, nil, ''), '')
-    for _, flag in ipairs({ 'pick', 'none' }) do
-        local note = C.decisionNote({flag = flag, note = source})
-        eq(flag .. ' ignores stale reject note', note, '')
-        eq(flag .. ' clears reject keyword', C.rejectKeyword(note), nil)
+    for _, case in ipairs({ { 'pick', source }, { 'pick', NOTE }, { 'none', NOTE }, { 'none', '' } }) do
+        local note = C.decisionNote({flag = case[1], note = case[2]})
+        eq(case[1] .. ' ignores stale reject note', note, '')
+        eq(case[1] .. ' clears reject keyword', C.rejectKeyword(note), nil)
     end
+    eq('unflagged source keeps its note', C.decisionNote({flag = 'none', note = source}), source)
 end
 do
     local c, s, st = merge('', nil, 'AI one.', nil, 'keep')

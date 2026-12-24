@@ -367,7 +367,8 @@ or `""` (nobody). Only `you` should count as "already culled in Lightroom": the 
 `stars_by == you && rating > 0` as rated.
 
 `decision.flag` is `pick`, `reject` or `none`. `decision.stars` is 1 to 5 or null, and only a `pick`
-has any. `decision.note` is `""` when empty. `decision.state`:
+has any. `decision.note` is `""` when empty. A `none` with the note `Merged into <file>` is a source RAW saved
+with its merge: it is settled, so it is not unflagged and never leaves its stack or day open. `decision.state`:
 
 | state | Meaning |
 |---|---|

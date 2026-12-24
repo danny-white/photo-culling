@@ -137,6 +137,18 @@ struct CullReviewView: View {
                 rejectGrid(summary.rejectsOutright)
             }
         }
+        if !summary.mergeSources.isEmpty {
+            sectionLabel("Merge sources · saved, not flagged")
+            grid {
+                ForEach(summary.mergeSources) { frame in
+                    Button { openCard(of: frame) } label: {
+                        CullReviewThumb(frame: frame, label: nil, style: .source)
+                    }
+                    .buttonStyle(.plain)
+                    .id(thumbID(frame.id))
+                }
+            }
+        }
         if !summary.isFinished { unflaggedSection(summary) }
     }
 
@@ -299,7 +311,7 @@ private struct CullCountTile: View {
 /// won shows what that flag was. An undecided frame has no mark.
 private struct CullReviewThumb: View {
     enum Style {
-        case kept, rejected, won, unflagged
+        case kept, rejected, won, unflagged, source
     }
 
     @Environment(AppServices.self) private var services
@@ -359,6 +371,7 @@ private struct CullReviewThumb: View {
         case .kept: "\(frame.file), kept" + (label.map { ", \($0)" } ?? "")
         case .rejected: "\(frame.file), rejected"
         case .won: "\(frame.file), \(label ?? "your Lightroom flag won")"
+        case .source: "\(frame.file), merge source"
         case .unflagged: "\(frame.file), unflagged" + (label.map { ", \($0)" } ?? "")
         }
     }

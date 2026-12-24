@@ -26,6 +26,7 @@ local M = {}
 M.INBOX               = '/Volumes/Passport/AICullInbox'
 M.LIBRARY             = '/Volumes/Passport/Pictures/'   -- the PC merges photos from here only
 local COLLECTION_NAME = 'Burst rejects, similar kept'
+local SOURCES_NAME    = 'Merge sources'
 local BATCH_SIZE      = 100  -- photos per write transaction; yield + update progress between batches
                              -- (the SDK disallows yielding while holding write access, so a batch
                              -- boundary is the only place progress can actually redraw)
@@ -433,15 +434,19 @@ local function apply(context, work)
         end, { timeout = 60 })
         assert(status == 'executed', 'Catalog write access unavailable for cull keywords.')
         local ok, err = LrTasks.pcall(function()
-            catalog:withWriteAccessDo('AI Cull: burst-rejects collection', function()
+            catalog:withWriteAccessDo('AI Cull: smart collections', function()
                 catalog:createSmartCollection(COLLECTION_NAME, {
                     { criteria = 'keywords', operation = 'words', value = 'Burst reject' },
                     { criteria = 'pick', operation = '==', value = -1 },
                     combine = 'intersect',
                 }, nil, true)
+                catalog:createSmartCollection(SOURCES_NAME, {
+                    { criteria = 'keywords', operation = 'words', value = 'Merged source' },
+                    combine = 'intersect',
+                }, nil, true)
             end, { timeout = 60 })
         end)
-        if not ok then collectionNote = 'Could not create the "' .. COLLECTION_NAME .. '" smart collection: ' .. tostring(err) end
+        if not ok then collectionNote = 'Could not create the "' .. COLLECTION_NAME .. '" or "' .. SOURCES_NAME .. '" smart collection: ' .. tostring(err) end
     end
 
     -- Read People keywords before writing. Yield between groups of reads.

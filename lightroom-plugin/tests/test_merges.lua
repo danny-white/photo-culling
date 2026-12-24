@@ -109,6 +109,23 @@ decide(hdr .. '\tpick\t5\t', 'A.ARW\treject\t\t' .. note)
 Sync.checkAndOffer({})
 eq('override removed', merged.caption, 'Evening light.')
 
+-- A source saved with its merge: no flag, still tagged. One rejected by an earlier sync is unflagged; your own
+-- pick stays.
+eq('rejected before', a.pickStatus, -1)
+decide('A.ARW\tnone\t\t' .. note, 'B.ARW\tnone\t\t' .. note, 'C.ARW\tnone\t\t' .. note)
+Sync.checkAndOffer({})
+for name, photo in pairs({ rejected = a, unflagged = b }) do
+    eq(name .. ' source ends unflagged', photo.pickStatus, 0)
+    eq(name .. ' source tagged', photo.keywords['Cull > Merged source'], true)
+    eq(name .. ' source noted', contains(photo.caption, note), true)
+end
+eq('source received', contains(report('receipt'), 'A.ARW\tapplied\tnone'), true)
+eq('own pick kept on a source', manual.pickStatus, 1)
+eq('sources collection', F.catalog.collections['Merge sources'] ~= nil, true)
+decide('B.ARW\tnone\t\t', 'C.ARW\tnone\t\t')
+Sync.checkAndOffer({})
+eq('cleared source untagged', b.keywords['Cull > Merged source'], nil)
+
 -- Reject a new panorama and its source. Apply using the remote entry point.
 local pano = 'B-pAnO.DNG'
 write(staging .. pano, 'panorama')

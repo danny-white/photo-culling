@@ -469,10 +469,12 @@ public final class CullSessionModel {
         let mergeLabels = Dictionary(
             board.stacks.compactMap(\.merged).map { ($0.id, $0.label) }, uniquingKeysWith: { first, _ in first })
         var kept = 0, hero = 0, rejected = 0
-        var unflagged: [CullSummary.Unflagged] = []
+        var unflagged: [CullSummary.Unflagged] = [], sources: [Frame] = []
         for frame in all {
             let d = board.decisions[frame.id]
-            if d == nil || d?.flag == .clear {
+            if CullBoard.isSource(d) {
+                sources.append(frame)
+            } else if d == nil || d?.flag == .clear {
                 if !inLightroom.contains(frame.id) {
                     let label = board.lrMark(frame) != nil ? board.lrShort(frame)
                         : frame.isMerged == true ? mergeLabels[frame.id] : nil
@@ -567,7 +569,7 @@ public final class CullSessionModel {
             wonNote: won.isEmpty ? nil
                 : "The phone said otherwise, but you had flagged " + (won.count > 1 ? "these" : "this")
                 + " in Lightroom yourself, so Lightroom kept your flag. Change it there if the phone was right.",
-            keptStacks: keptList, unflaggedFrames: unflagged,
+            keptStacks: keptList, unflaggedFrames: unflagged, mergeSources: sources,
             rejectsFromBursts: burstRejects, rejectsFromMerges: mergeRejects, rejectsOutright: outright,
             overBudget: max(0, over), budgetHeading: heading, budgetNote: note, budgetDropHint: dropHint,
             sendLabel: unsent > 0 ? "Send \(unsent) to Lightroom" : queued > 0 ? "Waiting for Lightroom"
@@ -697,10 +699,10 @@ public final class CullSessionModel {
     public var panoramaNote: String? {
         guard let merge = currentStack?.merged, merge.kind == "pano" else { return nil }
         let kept = panoramaSources.count
-        let rejected = merge.sourceCount - kept
+        let saved = merge.sourceCount - kept
         var note = "Keep or rate saves the panorama"
         if kept > 0 { note += " and \(kept) selected RAW\(kept == 1 ? "" : "s")" }
-        if rejected > 0 { note += " · Rejects \(rejected) RAW\(rejected == 1 ? "" : "s")" }
+        if saved > 0 { note += " · Saves \(saved) source RAW\(saved == 1 ? "" : "s"), unflagged" }
         return note
     }
 
@@ -834,7 +836,8 @@ public final class CullSessionModel {
         warmCards()
     }
 
-    /// `keepFrames`: keeps `keeps` and rejects the rest of the stack with the burst note.
+    /// `keepFrames`: keeps `keeps` and rejects the rest of the stack with the burst note. A kept merge
+    /// saves its other source RAWs instead: no flag, and a note that tags them in Lightroom.
     /// `rates` has the stars for a kept frame.
     private func keepFrames(of stack: Stack, _ keeps: [Frame], rates: [Int: Int]?, via: CullVia) {
         let rates = rates ?? [:]
@@ -847,8 +850,10 @@ public final class CullSessionModel {
             let dng = stack.frames[0].id
             let mergedOnly = keepIDs == [dng]
             changes += others.map { frame in
-                let note = frame.id == dng ? "Merged rejected · kept source RAW(s)"
-                    : mergedOnly ? "Merged into \(merged.file)" : ""
+                if keepIDs.contains(dng) {
+                    return CullChange(id: frame.id, flag: .clear, note: Decision.sourcePrefix + merged.file, via: via)
+                }
+                let note = frame.id == dng ? "Merged rejected · kept source RAW(s)" : ""
                 return CullChange(id: frame.id, flag: .reject, note: note, via: via)
             }
             let label = mergedOnly ? merged.keptText

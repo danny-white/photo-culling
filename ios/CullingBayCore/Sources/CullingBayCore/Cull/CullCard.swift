@@ -163,6 +163,8 @@ public struct CullSummary: Sendable, Hashable {
     /// The frames `unflagged` counts, in the day's order. A finished day can have some: a merge
     /// made after its RAWs were kept joins a stack that is already decided.
     public let unflaggedFrames: [Unflagged]
+    /// Source RAWs saved with their merge: not flagged, and not counted in `unflagged`.
+    public let mergeSources: [Frame]
 
     /// Rejected frames (not those Lightroom overruled) that were rejected with a burst note:
     /// "From bursts · similar frame kept".

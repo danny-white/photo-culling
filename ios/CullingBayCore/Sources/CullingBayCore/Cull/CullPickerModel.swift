@@ -177,7 +177,7 @@ public final class CullPickerModel {
                 return "Keep base · reject other \(merged.sourceCount)"
             }
             if selected.contains(frames[0].id) {
-                if n == 1 { return "Keep merged (reject \(merged.sourceCount) RAWs)" }
+                if n == 1 { return "Keep merged · save \(merged.sourceCount) sources" }
                 return "Keep merged + \(n - 1) \(n == 2 ? "RAW" : "RAWs")"
             }
             return "Keep \(n) \(n == 1 ? "RAW" : "RAWs") · reject merged"

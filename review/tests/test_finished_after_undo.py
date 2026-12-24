@@ -101,6 +101,21 @@ class FinishedAfterUndo(unittest.TestCase):
         self.assertEqual(self.undo("b"), {"ok": True, "finished": False, "reopened": False, "open_stacks": None})
         self.assertEqual(self.row()["open_stacks"], 2)
 
+    def test_merge_sources_saved_without_a_flag_do_not_hold_a_day_open_finished_after_undo(self):
+        source, (s1, s2), other = self.single(), self.burst(), self.single()
+        self.start()
+        note = "Merged into A-HDR.dng"
+        self.post("decide", {"day": DAY, "action_id": "sources", "changes": [
+            {"id": i, "flag": "none", "note": note, "via": "card"} for i in (source, s1, s2)]})
+        self.assertEqual(self.row()["open_stacks"], 1)           # only the photo nobody has looked at
+        self.decide("other", (other, "pick"))
+        self.assertEqual(self.row()["open_stacks"], 0)
+        self.finish()
+        self.decide("again", (other, "reject"))
+        self.assertEqual(self.undo("again")["finished"], True)
+        self.decide("untag", (source, "none"))                   # a flag taken back has no note: still open
+        self.assertEqual(self.undo("other")["open_stacks"], 2)
+
     def test_a_day_that_was_never_finished_stays_unfinished_though_everything_is_decided_finished_after_undo(self):
         a, b = self.single(), self.single()
         self.start()

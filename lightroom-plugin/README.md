@@ -13,6 +13,7 @@ The plug-in tracks the metadata it writes in [hidden catalog fields](AICull.lrpl
 | `Stars-N`, `Cull-*`, `Scene-*`, tag keywords | **AI** — set by this plugin |
 | Caption: the AI sentence | **AI** — replaced only while it is exactly what the plugin wrote |
 | Caption: a first line `Burst reject · kept DSC05015` | **phone** — added and removed by the plugin |
+| Caption: a first line `Merged into DSC05040-HDR.dng`, and `Cull > Merged source` | **phone** — on the source RAWs of a merge you kept. Since 2.7.2 they are saved unflagged instead of rejected |
 | Caption: anything else | **you** — never touched |
 | `People > <name>` keywords | **Culling Bay** — added for the people you named; removed only when Culling Bay no longer has that person in the photo, and only if this plugin added it |
 | any other keyword, under `People` or not | **you** — never removed |
@@ -109,7 +110,9 @@ alone does not trigger an offer.
 
 A caption that became yours gets AI text again only if you clear it. When your own flag wins over
 a phone reject, the burst note and the `Cull › Burst reject` keyword stay off that photo too. A
-smart collection, **Burst rejects, similar kept**, gathers rejects that carry the keyword.
+smart collection, **Burst rejects, similar kept**, gathers rejects that carry the keyword, and
+**Merge sources** the RAWs behind the merges you kept (2.7.2), so you can redo a merge. They have no
+flag, so they stay out of Smart Picked and *Delete Rejected Photos* never takes them.
 
 ### Repair captions from the 29 Nov sync
 

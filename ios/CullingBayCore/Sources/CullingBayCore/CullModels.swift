@@ -544,6 +544,12 @@ public struct Decision: Codable, Sendable, Hashable {
         self.resendable = resendable
     }
 
+    /// How a merged photo's source RAW is noted (`Merged into DSC05040-HDR.dng`). The plug-in reads it too.
+    static let sourcePrefix = "Merged into "
+
+    /// A RAW saved because its merge was kept: no flag, only the note. It is settled, not waiting for a decision.
+    public var isMergeSource: Bool { flag == .clear && note.hasPrefix(Self.sourcePrefix) }
+
     var receiptOverdue: Bool { state == .queued && resendable == true }
     var isUnsent: Bool { state == .draft || state == .missing || receiptOverdue }
 }

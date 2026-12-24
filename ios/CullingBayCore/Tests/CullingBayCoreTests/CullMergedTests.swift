@@ -59,14 +59,16 @@ struct CullMergedTests {
         session.keep(stars: stars)
         #expect(session.screen == .cards && session.picker == nil && session.cursor == 1)
         let changes = try await singleDecision(rig)
-        let rejects = [1, 2, 3].map {
-            CullChange(id: $0, flag: .reject, note: "Merged into A-HDR.dng", via: .card)
+        let sources = [1, 2, 3].map {
+            CullChange(id: $0, flag: .clear, note: "Merged into A-HDR.dng", via: .card)
         }
-        #expect(changes == [CullChange(id: 99, flag: .pick, stars: stars, note: "", via: .card)] + rejects)
-        #expect(session.summary.rejectsFromMerges.map(\.id) == [1, 2, 3])
+        #expect(changes == [CullChange(id: 99, flag: .pick, stars: stars, note: "", via: .card)] + sources)
+        #expect(session.summary.mergeSources.map(\.id) == [1, 2, 3])
+        #expect(session.summary.rejectsFromMerges.isEmpty && session.summary.rejected == 0)
+        #expect(session.summary.unflaggedFrames.map(\.id) == [4])
         #expect(session.summary.rejectsFromBursts.isEmpty && session.summary.rejectsOutright.isEmpty)
         session.go(-1)
-        #expect(session.card?.statusLine?.text == "Kept HDR · 3 source RAWs rejected")
+        #expect(session.card?.statusLine?.text == "Kept HDR · 3 source RAWs saved")
         #expect(session.card?.stars == (stars ?? 0))
         #expect(session.card?.pressed.keep == true)
         session.undo()
@@ -103,15 +105,15 @@ struct CullMergedTests {
         picker.selectKeepAllSources()
         #expect(picker.selected == [1, 2, 3] && picker.keepLabel == "Keep 3 RAWs · reject merged")
         picker.selectMergedOnly()
-        #expect(picker.selected == [99] && picker.keepLabel == "Keep merged (reject 3 RAWs)")
+        #expect(picker.selected == [99] && picker.keepLabel == "Keep merged · save 3 sources")
         picker.rate(stars: 4)
         session.keepPicked()
         let changes = try await singleDecision(rig)
         #expect(changes.first == CullChange(id: 99, flag: .pick, stars: 4, note: "", via: .burst))
         #expect(changes.dropFirst().map(\.id) == [1, 2, 3])
-        #expect(changes.dropFirst().allSatisfy { $0.flag == .reject && $0.note == "Merged into A-Pano.dng" })
+        #expect(changes.dropFirst().allSatisfy { $0.flag == .clear && $0.note == "Merged into A-Pano.dng" })
         session.go(-1)
-        #expect(session.card?.statusLine?.text == "Kept Pano · 3 source RAWs rejected")
+        #expect(session.card?.statusLine?.text == "Kept Pano · 3 source RAWs saved")
     }
 
     @Test func keepAllSourcesRejectsJustTheDNG() async throws {
@@ -152,7 +154,7 @@ struct CullMergedTests {
         session.openFocus()
         session.keepFromFocus()
         #expect(session.picker == nil && session.decisions[99] == draft(.pick))
-        #expect(session.decisions[2] == draft(.reject, note: "Merged into A-HDR.dng"))
+        #expect(session.decisions[2] == draft(.clear, note: "Merged into A-HDR.dng"))
     }
 
     @Test func mergedAndSourceAreACustomSelection() async throws {
@@ -166,6 +168,34 @@ struct CullMergedTests {
         session.go(-1)
         #expect(session.card?.statusLine?.text == "Custom · kept 2 of 4 frames")
         #expect(session.decisions[99] == draft(.pick) && session.decisions[1] == draft(.pick))
+        #expect(session.summary.mergeSources.map(\.id) == [2, 3])
+    }
+
+    /// Sources without a flag never hold a day open, wherever their merge is.
+    @Test func savedSourcesFinishTheDay() async throws {
+        let source = Decision(flag: .clear, note: "Merged into A-HDR.dng", state: .landed)
+        let rig = CullRig(day: cullDay([
+            cullStack(0, .single, [cullFrame(1)]), cullStack(1, .burst, [cullFrame(2), cullFrame(3)]),
+            cullStack(2, .single, [cullFrame(4)]),
+        ]))
+        let session = rig.session()
+        await session.load()
+        var board = CullBoard(stacks: session.day?.stacks ?? [], decisions: [1: source, 2: source, 3: source], budget: 1)
+        #expect(board.firstOpen() == 2 && board.keptCount == 0)
+        #expect(board.statusLine(board.stacks[0])?.text == "Merge source")
+        #expect(board.statusLine(board.stacks[1])?.text == "Merge sources")
+        board.decisions[4] = Decision(flag: .pick, state: .draft)
+        #expect(board.firstOpen() == nil && board.keptCount == 1)
+        // A flag taken back leaves no note: that photo is open again.
+        board.decisions[1] = Decision(flag: .clear, state: .draft)
+        #expect(board.firstOpen() == 0)
+    }
+
+    @Test func aMergeKeptBeforeSourcesWereSavedStillSaysRejected() async throws {
+        let (session, _) = await open()
+        var board = CullBoard(stacks: session.day?.stacks ?? [], decisions: [99: Decision(flag: .pick, state: .landed)], budget: 0)
+        for id in 1...3 { board.decisions[id] = Decision(flag: .reject, note: "Merged into A-HDR.dng", state: .landed) }
+        #expect(board.statusLine(board.stacks[0])?.text == "Kept HDR · 3 source RAWs rejected")
     }
 }
 
@@ -209,7 +239,7 @@ extension CullMergedTests {
 
     @Test func panoramaBothAndReratingPreservesSourceStars() async throws {
         let (session, rig) = await open(pano: true)
-        #expect(session.panoramaNote?.contains("Rejects 3 RAWs") == true)
+        #expect(session.panoramaNote?.contains("Saves 3 source RAWs") == true)
         session.openPicker()
         let picker = try #require(session.picker)
         picker.selectBoth()

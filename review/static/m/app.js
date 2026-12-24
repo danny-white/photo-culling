@@ -260,6 +260,9 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden) pump
 
 /* ---------------------------------------------------------------- model */
 const isPick = d => !!d && d.flag === 'pick';
+// A RAW saved because its merge was kept: no flag, only the note, which tags it in Lightroom. It is settled.
+const SOURCE_PREFIX = 'Merged into ';
+const isSource = d => !!d && d.flag === 'none' && (d.note || '').startsWith(SOURCE_PREFIX);
 const frameById = id => { for (const s of S.stacks) for (const f of s.frames) if (f.id === id) return f; return null; };
 const leadOf = s => s.frames.find(f => f.id === s.lead) || s.frames[0];
 const mergeName = s => s.merged.kind === 'pano' ? 'Pano' : 'HDR';
@@ -289,6 +292,7 @@ function status(s) {
   const lr = s.frames.map(lrMark);
   if (lr.includes('pick') || lr.includes('rated')) return { done: true, v: 'keep', src: 'lr', frame: s.frames.find(f => lrMark(f) === 'pick') || s.frames.find(f => lrMark(f) === 'rated') };
   if (lr.every(m => m === 'reject')) return { done: true, v: 'reject', src: 'lr' };
+  if (ds.every(d => isSource(d) || (d && d.flag === 'reject'))) return { done: true, v: 'keep', src: 'phone' };   // its merge is in another stack
   return { done: false };
 }
 // How many of these changes disagree with a flag you set in Lightroom (that flag will win).
@@ -431,19 +435,19 @@ function keepFrames(s, keeps, rates, via) {
   const head = 'Kept ' + (keeps.length > 1 ? keeps.length + ' frames' : stem(keeps[0].file) + (rates[keeps[0].id] ? ' ' + starText(rates[keeps[0].id]) : ''));
   commit(others.length ? head + ' · ' + others.length + ' rejected with a note' : head, changes);
 }
+const sourcesSaved = n => n + ' source RAW' + (n === 1 ? '' : 's') + ' saved';
 // Card shortcuts and tray saves share one change set and therefore one Undo.
 function commitMerged(s, sel, rates, via) {
   const dng = s.frames[0], keepMerged = sel.has(dng.id), n = s.frames.length - 1;
   const changes = s.frames.map(f => {
     if (sel.has(f.id)) return { id: f.id, flag: 'pick', stars: rates[f.id] || null, note: '', via };
-    let note = '';
-    if (keepMerged) note = 'Merged into ' + s.merged.file;
-    else if (f === dng && sel.size) note = 'Merged rejected · kept source RAW(s)';
+    if (keepMerged) return { id: f.id, flag: 'none', note: SOURCE_PREFIX + s.merged.file, via };
+    const note = f === dng && sel.size ? 'Merged rejected · kept source RAW(s)' : '';
     return { id: f.id, flag: 'reject', note, via };
   });
   const stars = rates[dng.id] ? ' ' + starText(rates[dng.id]) : '';
   const label = !sel.size ? 'Rejected ' + mergeName(s) + ' + ' + n + ' RAWs'
-    : keepMerged && sel.size === 1 ? 'Kept ' + mergeName(s) + stars + ' · ' + n + ' RAWs rejected'
+    : keepMerged && sel.size === 1 ? 'Kept ' + mergeName(s) + stars + ' · ' + sourcesSaved(n)
     : 'Custom · kept ' + sel.size + ' of ' + s.frames.length + ' frames';
   commit(label, changes);
 }
@@ -604,7 +608,10 @@ function stLine(s, st) {
     stars = m.stars;
   } else if (s.merged) {
     if (st.v === 'reject') t = 'Rejected · merged + ' + (n - 1) + ' source RAWs';
-    else if (isPick(S.dec[f.id]) && s.frames.slice(1).every(x => S.dec[x.id]?.flag === 'reject')) {
+    else if (isPick(S.dec[f.id]) && s.frames.slice(1).every(x => isSource(S.dec[x.id]))) {
+      t = 'Kept ' + mergeName(s) + ' · ' + sourcesSaved(n - 1);
+      stars = frameMark(f).stars;
+    } else if (isPick(S.dec[f.id]) && s.frames.slice(1).every(x => S.dec[x.id]?.flag === 'reject')) {   // before 24 Dec 2026
       t = 'Kept ' + mergeName(s) + ' · ' + (n - 1) + ' source RAWs rejected';
       stars = frameMark(f).stars;
     } else t = 'Custom · kept ' + s.frames.filter(x => isPick(S.dec[x.id])).length + ' of ' + n + ' frames';
@@ -612,7 +619,8 @@ function stLine(s, st) {
     t = n > 1 ? 'Rejected · all ' + n + ' frames' : 'Rejected';
   } else {
     const k = s.frames.filter(x => isPick(S.dec[x.id])).length;
-    t = n === 1 ? (st.v === 'hero' ? 'Hero' : 'Kept')
+    t = !k ? 'Merge source' + (n === 1 ? '' : 's')
+      : n === 1 ? (st.v === 'hero' ? 'Hero' : 'Kept')
       : k === n ? 'Kept all ' + n + (s.kind === 'bracket' ? ' · bracket' : s.kind === 'pano' ? ' · panorama' : '')
       : k > 1 ? 'Kept ' + k + ' of ' + n + ' · ' + (n - k) + ' rejected'
       : 'Kept ' + stem(f.file) + ' · ' + (n - 1) + ' other' + (n > 2 ? 's' : '') + ' rejected';
@@ -1281,7 +1289,7 @@ function sourceFooter(fr, sel, baseId) {
   const raws = k + (k === 1 ? ' RAW' : ' RAWs');
   const label = !sel.size ? 'Reject all ' + fr.length
     : !merged ? 'Keep ' + raws + ' · reject merged'
-    : k ? 'Keep merged + ' + raws : 'Keep merged (reject ' + n + ' RAWs)';
+    : k ? 'Keep merged + ' + raws : 'Keep merged · save ' + n + ' sources';
   return '<div class="pk-presets">' +
     '<button class="pb2" data-act="merged-only" aria-pressed="' + (merged && !k) + '">Merged only (default)</button>' +
     (S.stacks[S.cursor].merged.kind==='pano' ? '<button class="pb2" data-act="both" aria-pressed="'+(sel.size===fr.length)+'">Keep both</button>' : '') +
@@ -1448,18 +1456,19 @@ function closeFocus() {
 function finalMark(f) {
   const d = S.dec[f.id];
   if (d && d.state !== 'conflict' && d.flag !== 'none') return d.flag === 'reject' ? 'reject' : d.stars === 5 ? 'hero' : 'pick';
+  if (isSource(d)) return 'source';
   if (f.lr && f.lr.pick) return f.lr.pick === 1 ? 'pick' : 'reject';
   return 'none';
 }
 const GRID_FILTERS = { all: 'All', picks: 'Picks', rejects: 'Rejects', none: 'Unflagged' };
 function vGrid() {
   const all = S.stacks.flatMap((s, si) => s.frames.map((f, fi) => ({ f, s, si, fi, m: finalMark(f) })));
-  const n = { pick: 0, reject: 0, none: 0 };
+  const n = { pick: 0, reject: 0, none: 0, source: 0 };
   for (const x of all) n[x.m === 'hero' ? 'pick' : x.m]++;
   const keep = x => S.gridFilter === 'all' || (S.gridFilter === 'picks' ? (x.m === 'pick' || x.m === 'hero') : S.gridFilter === 'rejects' ? x.m === 'reject' : x.m === 'none');
   const tile = x => {
     const stars = (x.f.lr && x.f.lr.rating) || (S.dec[x.f.id] && S.dec[x.f.id].stars) || 0;
-    return '<button class="gv-t m-' + x.m + '" data-act="grid-open" data-stack="' + x.si + '" aria-label="' + esc(x.f.file + ', ' + ({ pick: 'picked', hero: 'hero', reject: 'rejected', none: 'unflagged' })[x.m]) + '">' +
+    return '<button class="gv-t m-' + x.m + '" data-act="grid-open" data-stack="' + x.si + '" aria-label="' + esc(x.f.file + ', ' + ({ pick: 'picked', hero: 'hero', reject: 'rejected', none: 'unflagged', source: 'merge source' })[x.m]) + '">' +
       thumb(x.f) +
       (x.s.frames.length > 1 ? '<span class="gv-n">' + (x.fi + 1) + '/' + x.s.frames.length + '</span>' : '') +
       (stars ? '<span class="gv-s">' + '★'.repeat(stars) + '</span>' : '') +
@@ -1467,7 +1476,7 @@ function vGrid() {
   };
   const shown = all.filter(keep);
   return top(backBtn('grid', S.gridFrom === 'summary' ? 'Review' : 'Cards'), dayTitle(S.day),
-      n.pick + ' picked · ' + n.reject + ' rejected · ' + n.none + ' unflagged',
+      n.pick + ' picked · ' + n.reject + ' rejected · ' + n.none + ' unflagged' + (n.source ? ' · ' + n.source + ' merge source' + (n.source === 1 ? '' : 's') : ''),
       '<div class="tools"><button class="ico on" data-act="grid" aria-label="Back to the cards">' + IC.grid + '</button></div>') +
     preTools() + '<div class="dtools gv-tools"><div class="seg" role="tablist">' + Object.entries(GRID_FILTERS).map(([k, label]) =>
       '<button data-act="grid-filter" data-f="' + k + '" aria-selected="' + (S.gridFilter === k) + '">' + label + '</button>').join('') + '</div></div>' +
@@ -1486,11 +1495,13 @@ function vSummary() {
   const inLr = new Set(S.stacks.filter(s => status(s).src === 'lr').flatMap(s => s.frames.map(f => f.id)));
   for (const f of all) {
     const d = S.dec[f.id];
+    if (isSource(d)) continue;
     if (!d || d.flag === 'none') { if (!inLr.has(f.id)) none++; }
     else if (d.flag === 'reject') rej++;
     else if (d.stars === 5) hero++;
     else keep++;
   }
+  const sources = all.filter(f => isSource(S.dec[f.id]));
   const rejects = all.filter(f => S.dec[f.id] && S.dec[f.id].flag === 'reject' && S.dec[f.id].state !== 'conflict');
   const won = all.filter(f => S.dec[f.id] && S.dec[f.id].state === 'conflict');
   const wonGrid = '<div class="sm-grid">' + won.map(f => '<div class="sm-th won" title="' + esc(f.file) + '"><img src="' + img(f.id, 'thumb') + '" alt="" loading="lazy">' +
@@ -1538,6 +1549,8 @@ function vSummary() {
         (fromBurst.length ? '<p class="sec">From bursts · similar frame kept</p>' + grid(fromBurst) : '') +
         (outright.length ? '<p class="sec">Rejected outright</p>' + grid(outright) : '') + '<p class="note">Click a frame to look at it large and rescue it.</p>'
         : '<p class="note">No rejects today.</p>') +
+      (sources.length ? '<p class="sec">Merge sources</p><div class="sm-grid">' + sources.map(f => '<div class="sm-th" title="' + esc(f.file) + '">' + thumb(f) + '</div>').join('') +
+        '</div><p class="note">Saved with their merged photo. Not flagged, and tagged “Merged source” in Lightroom.</p>' : '') +
       '<p class="note"><button class="link" data-act="reset-ask">Start this day over</button></p></div>' +
     '<div class="foot"><button class="pb2" data-act="days">Back to days</button><button class="pb2 pri" data-act="send"' + (unsent ? '' : ' disabled') + '>' + sendLabel + '</button></div>';
 }
@@ -1884,7 +1897,7 @@ function showKeys() {
   const el = $('#sheet');
   el.innerHTML = '<div class="sheet key-sheet" role="dialog" aria-modal="true" aria-label="Keyboard shortcuts">' +
     '<p class="sh-q">Keyboard shortcuts</p><dl>' + rows.map(([k, v]) => '<dt>' + k + '</dt><dd>' + v + '</dd>').join('') +
-    '</dl><p class="sh-muted">' + (merged ? 'Keep saves the merged DNG and rejects its source RAWs. In Sources, Enter keeps the checked frames and rejects the rest.'
+    '</dl><p class="sh-muted">' + (merged ? 'Keep picks the merged DNG and saves its source RAWs, unflagged and tagged as merge sources. In Sources, Enter keeps the checked frames; with the merged photo unchecked, the rest are rejected.'
       : 'In a burst: P ticks the frame, X unticks it, Enter keeps what is ticked and rejects the rest.') + '</p>' +
     '<button class="pb2" data-act="close-sheet">Close</button></div>';
   S.sheet = true; el.hidden = false;

@@ -180,6 +180,9 @@ ROW_COLS = ("rowid, path, filename, capture_ts, camera, sharpness, exposure_flag
             "blown_pct, crushed_pct, phash, place, drive, seq, ev, af_u, af_v")
 DETAIL_COLS = "rowid, lens, caption, blown_pct, mean_lum, place"
 FLAGS = ("pick", "reject", "none")
+# A RAW saved because its merge was kept has no flag, only the note "Merged into <file>". It is settled:
+# the apps' isMergeSource and the plug-in's decisionNote read the note the same way.
+FLAG_OR_SOURCE_SQL = "CASE WHEN flag='none' AND note LIKE 'Merged into %' THEN 'source' ELSE flag END"
 VIAS = ("sweep", "card", "burst", "rescue", "precull")
 
 
@@ -223,12 +226,13 @@ def lr_marks(con, day: str | None = None) -> dict[str, int]:
 def stack_decided(paths, flag_of, lr_of) -> bool:
     """The apps' status(): a stack has a decision when a frame is picked, or every frame is rejected, on
     the phone; or, failing that, when you picked or rated a frame in Lightroom, or rejected every frame
-    there. flag_of(path) is the phone's flag or None, lr_of(path) is lr_marks()'s -1, 1 or None."""
+    there; or when all it has left are saved merge sources and rejects. flag_of(path) is the phone's
+    FLAG_OR_SOURCE_SQL or None, lr_of(path) is lr_marks()'s -1, 1 or None."""
     flags = [flag_of(p) for p in paths]
     if "pick" in flags or all(f == "reject" for f in flags):
         return True
     marks = [lr_of(p) for p in paths]
-    return 1 in marks or all(m == -1 for m in marks)
+    return 1 in marks or all(m == -1 for m in marks) or all(f in ("reject", "source") for f in flags)
 
 
 def guarded(fn):
@@ -1629,7 +1633,7 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
             # started days not finished: their decisions, to count the stacks still waiting for one
             open_days = [d for d, row in decided.items() if row[0] and not days_state.get(d, {}).get("finished_at")]
             flags = {r["path"]: r["flag"] for r in con.execute(
-                "SELECT path, flag FROM cull_decisions WHERE day IN (SELECT value FROM json_each(?))",
+                f"SELECT path, {FLAG_OR_SOURCE_SQL} flag FROM cull_decisions WHERE day IN (SELECT value FROM json_each(?))",
                 (json.dumps(open_days),))} if open_days else {}
         finally:
             con.close()
@@ -1962,7 +1966,7 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
         waiting = None
         if marked and layout:
             flags = {r["path"]: r["flag"] for r in con.execute(
-                "SELECT path, flag FROM cull_decisions WHERE day=?", (a["day"],))}
+                f"SELECT path, {FLAG_OR_SOURCE_SQL} flag FROM cull_decisions WHERE day=?", (a["day"],))}
             lr = lr_marks(con, a["day"])
             waiting = sum(1 for paths in layout if not stack_decided(paths, flags.get, lr.get))
         reopened = marked and waiting != 0

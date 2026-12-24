@@ -4,7 +4,9 @@ extension CullMerged {
     public var label: String { kind == "pano" ? "Pano" : "HDR" }
     public var badge: String { "\(label) · \(sourceCount) RAWs" }
 
-    var keptText: String { "Kept \(label) · \(sourceCount) source RAWs rejected" }
+    var keptText: String { "Kept \(label) · \(sourceCount) source RAW\(sourceCount == 1 ? "" : "s") saved" }
+    /// A merge kept before 24 Dec 2026, when its sources were rejected.
+    var keptRejectingText: String { "Kept \(label) · \(sourceCount) source RAWs rejected" }
     var rejectedText: String { "Rejected · merged + \(sourceCount) source RAWs" }
 }
 
