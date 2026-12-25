@@ -1,3 +1,46 @@
+# AI Cull Sync 2.8.0: the automatic sync
+
+About 25 minutes at the Mac. The fake SDK can't show that Lightroom starts normally or how long a sync
+takes, so check both here before installing on the real catalog. Photo Workflow's agent has to be the
+version with `auto_sync.py`. The automatic sync is off by default; install and use the plug-in like that
+first (menu sync, dashboard button, Picked mirror), then switch it on in the agent for the rest.
+
+**Set up a scratch catalog.** Pause the automatic sync in Photo Workflow first. Quit Lightroom, install the
+2.8.0 folder, then open Lightroom holding Option and create `AI Cull test`. Add two or three shoots with **Add**
+(never **Move**). The agent refuses the automatic sync for any catalog but the real one, so a scratch
+catalog can't use up the real inbox. **Don't choose Sync with Culling Bay… here:** the menu item has no such check.
+
+**Start-up (DAN-224).** Quit and open the scratch catalog three times. Each time Lightroom has to open at its
+usual speed, show no dialog, and let you scroll the grid for two minutes:
+
+| Passport | How |
+|---|---|
+| reachable | as usual |
+| missing | eject it in Finder first |
+| offline | leave it mounted and turn Wi-Fi off and unplug Ethernet before opening Lightroom |
+
+**Timing, on the real catalog.** Open it, resume the automatic sync, and note the time of each in Photo Workflow:
+
+| What | Before (2.7.0) | 2.8.0 |
+|---|---|---|
+| first sync after installing (full: there is no record yet) | about 70 s | |
+| a round with nothing waiting | about 70 s | |
+| 3 culls sent from the phone | about 70 s | |
+| one new merge | about 85 s | |
+
+Then:
+
+1. Send a cull from the phone and leave the Mac alone. It is in Lightroom within about 5 minutes.
+2. Pause in Photo Workflow and send another. It is still waiting after 6 minutes. Resume, and it arrives.
+3. Edit a photo in Develop across a round. Your edit is not interrupted, and Undo first undoes your own step.
+4. Start an SD import or a publish. No automatic sync runs until it ends.
+5. Flag a photo in Lightroom that nobody culled on the phone. Culling Bay shows it within six hours.
+
+**Roll back.** Put the 2.7.0 folder back and restart Lightroom. Nothing in the catalog has to be undone.
+`~/Library/Application Support/AI Cull Sync/synced.tsv` can stay or go.
+
+---
+
 # AI Cull Sync 2.4.0 scratch-catalog checklist
 
 About 15 minutes at the Mac. The test copy of the plug-in reads its own inbox, so your real

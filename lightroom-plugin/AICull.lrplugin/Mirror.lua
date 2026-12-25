@@ -32,8 +32,6 @@ M.SOURCE = 'Smart Picked'
 M.TARGET = 'Picked'
 M.INDEX_FILE = 'lr-index.tsv'
 M.INDEX_HEADER = '#lr-index v1'
-M.DEFAULT_INTERVAL = 300
-M.MIN_INTERVAL = 60
 M.GUARD_MIN = 25            -- removals above this and above GUARD_FRACTION of Picked wait for a person
 M.GUARD_FRACTION = 0.25
 local COCOA_TO_UNIX = 978307200
@@ -227,40 +225,6 @@ function M.run(Sync, opts)
     prefs.mirrorLast = string.format('%s %s%s', tostring(LrDate.currentTime()), M.summary(result),
         indexed and '' or (' (index not written: ' .. tostring(why) .. ')'))
     return result, indexed, why
-end
-
--- The optional periodic task ----------------------------------------------------------------------
-
-function M.interval()
-    local n = tonumber(LrPrefs.prefsForPlugin().mirrorInterval)
-    if n and n >= M.MIN_INTERVAL then return n end
-    return M.DEFAULT_INTERVAL
-end
-
--- Starts the loop when the setting is on. Returns at once; the loop is its own async task and the
--- newest loop wins, so a plug-in reload or a toggle never leaves two running.
-function M.startLoop(Sync)
-    local prefs = LrPrefs.prefsForPlugin()
-    if not prefs.mirrorAuto then return false end
-    local id = tostring(LrDate.currentTime()) .. '-' .. tostring(math.random(1, 1e9))
-    prefs.mirrorLoop = id
-    LrTasks.startAsyncTask(function()
-        local first = true
-        while prefs.mirrorAuto and prefs.mirrorLoop == id do
-            -- Wait first: Lightroom is still opening when the plug-in loads.
-            local waited, total = 0, first and 60 or M.interval()
-            first = false
-            while waited < total and prefs.mirrorAuto and prefs.mirrorLoop == id do
-                LrTasks.sleep(5)
-                waited = waited + 5
-            end
-            if prefs.mirrorAuto and prefs.mirrorLoop == id then
-                local ok, err = LrTasks.pcall(M.run, Sync, { interactive = false })
-                if not ok then logger:error('mirror loop: ' .. tostring(err)) end
-            end
-        end
-    end)
-    return true
 end
 
 return M

@@ -9,9 +9,10 @@ that left Smart Picked out of Picked. Nothing else.
 
 - Menu: **Library → Plug-in Extras → Mirror Picked now…** (once, on request) and **Automatic Picked
   mirror…** (turns the loop on or off, off by default, remembered across restarts).
-- The loop (about every 5 minutes, first run 60 s after Lightroom loads, only while Classic is open) is
-  its own async task started from `Init.lua`, which returns at once. It never opens a dialog and gives
-  up after 10 s if Lightroom is busy with your own edit.
+- It runs at the end of each round of the [automatic sync](README.md#automatic-sync-280) (every 5 minutes,
+  first 60 s after Lightroom loads), so new picks are in it. It has its own on/off setting: it runs whether
+  the automatic sync is on, paused or off (the default). It waits while an import, a publish or another sync has Lightroom,
+  never opens a dialog, and gives up after 10 s if Lightroom is busy with your own edit.
 - It uses the existing collections by name (`Smart Picked`, `Picked`, searched in every set). It never
   creates, renames or deletes a collection, and does nothing if either is missing, ambiguous, or the
   wrong kind (Smart Picked must be smart, Picked regular).
@@ -22,8 +23,7 @@ that left Smart Picked out of Picked. Nothing else.
   and a quarter of Picked would leave, the automatic run adds but holds the removals and says so in
   the log note; **Mirror Picked now** asks you.
 - Repeat runs are free: equal collections write nothing.
-- Cull import is still manual (DAN-224). The plug-in's only start-up file is `Init.lua`, which starts
-  the mirror loop when the setting is on and nothing otherwise.
+- The plug-in's only start-up file is `Init.lua`, which queues that one loop and returns at once.
 
 After each run it writes `lr-index.tsv` to the inbox (only if Passport is already mounted; it never
 mounts anything). The PC reads it so the app can say where a photo stands. Format, `#lr-index v1`:
@@ -46,7 +46,7 @@ What is and is not observable (the SDK has no sync status):
 
 | Shown | Source |
 |---|---|
-| in catalog / not in catalog | the whole-catalog read-back every manual Sync leaves (`lr_state`) |
+| in catalog / not in catalog | the whole-catalog read-back that a manual Sync leaves, and the automatic sync every six hours (`lr_state`) |
 | pick, rating | `lr-index.tsv` (live), else that read-back |
 | in Smart Picked, in regular Picked | `lr-index.tsv` |
 | age of the answer; stale after 20 min | `#generated` in `lr-index.tsv` (a Mac that is off looks stale) |

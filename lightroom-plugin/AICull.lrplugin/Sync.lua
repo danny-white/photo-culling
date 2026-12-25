@@ -18,9 +18,15 @@ local LrFileUtils       = import 'LrFileUtils'
 local LrPathUtils       = import 'LrPathUtils'
 local LrUUID            = import 'LrUUID'
 
+local LrLogger          = import 'LrLogger'
+
 local Core = require 'CullCore'
 local AddPhotos = require 'AddPhotos'
+local Auto = require 'Auto'
 local RemoteReport = require 'RemoteReport'
+
+local logger = LrLogger('AICull')
+logger:enable('logfile')
 
 local M = {}
 M.INBOX               = '/Volumes/Passport/AICullInbox'
@@ -30,6 +36,7 @@ local SOURCES_NAME    = 'Merge sources'
 local BATCH_SIZE      = 100  -- photos per write transaction; yield + update progress between batches
                              -- (the SDK disallows yielding while holding write access, so a batch
                              -- boundary is the only place progress can actually redraw)
+local CATALOG_READ    = 1000 -- photos whose flags are read between yields
 local PEOPLE_READ_YIELD = 200 -- photos whose keywords are read between yields, before any writing
 
 local function shellQuote(value)
@@ -189,16 +196,20 @@ end
 -- master's file and are left out.
 local function writeCatalog(catalog, photos, dir, stamp)
     local ok, result = LrTasks.pcall(function()
-        local raw = catalog:batchGetRawMetadata(photos, { 'path', 'isVirtualCopy', 'pickStatus', 'rating' })
-        local props = catalog:batchGetPropertyForPlugin(photos, _PLUGIN, { 'cullFlag', 'cullStars' })
         local lines = { Core.CATALOG_HEADER }
-        for _, photo in ipairs(photos) do
-            local r, p = raw[photo] or {}, props[photo] or {}
-            local folder, fname = (r.path or ''):match('([^/\\]+)[/\\]([^/\\]+)$')
-            if folder and not r.isVirtualCopy then
-                lines[#lines + 1] = Core.catalogLine(folder, fname, r.pickStatus, r.rating,
-                    tonumber(p.cullFlag), tonumber(p.cullStars))
+        for first = 1, #photos, CATALOG_READ do
+            local part = { unpack(photos, first, math.min(first + CATALOG_READ - 1, #photos)) }
+            local raw = catalog:batchGetRawMetadata(part, { 'path', 'isVirtualCopy', 'pickStatus', 'rating' })
+            local props = catalog:batchGetPropertyForPlugin(part, _PLUGIN, { 'cullFlag', 'cullStars' })
+            for _, photo in ipairs(part) do
+                local r, p = raw[photo] or {}, props[photo] or {}
+                local folder, fname = (r.path or ''):match('([^/\\]+)[/\\]([^/\\]+)$')
+                if folder and not r.isVirtualCopy then
+                    lines[#lines + 1] = Core.catalogLine(folder, fname, r.pickStatus, r.rating,
+                        tonumber(p.cullFlag), tonumber(p.cullStars))
+                end
             end
+            LrTasks.yield()
         end
         local appliedDir = LrPathUtils.child(dir, 'applied')
         LrFileUtils.createDirectory(appliedDir)
@@ -208,6 +219,27 @@ local function writeCatalog(catalog, photos, dir, stamp)
     end)
     if not ok then return false, tostring(result) end
     return true, result
+end
+
+-- A name for this run's files in applied/, different from any run's before it.
+local function newStamp()
+    local stamp = LrDate.timeToUserFormat(LrDate.currentTime(), '%Y%m%d-%H%M%S')
+    local appliedDir = LrPathUtils.child(M.INBOX, 'applied')
+    if LrFileUtils.exists(LrPathUtils.child(appliedDir, stamp .. '-receipt.tsv'))
+            or LrFileUtils.exists(LrPathUtils.child(appliedDir, stamp .. '-catalog.tsv')) then
+        stamp = stamp .. '-' .. LrUUID.generateUUID()
+    end
+    return stamp
+end
+
+-- Every photo's flag and rating, for Culling Bay. It only reads the catalog. False when Passport is away;
+-- otherwise true, whatever came of it.
+function M.sendFlags()
+    if not reachInbox() then return false end
+    local catalog = LrApplication.activeCatalog()
+    local ok, info = writeCatalog(catalog, catalog:getAllPhotos(), M.INBOX, newStamp())
+    if not ok then logger:warn('flags for Culling Bay: ' .. info) end
+    return true
 end
 
 local function readInbox(name, parseLine, headerOK, skipped, strict)
@@ -251,22 +283,29 @@ local function aiHeaderOK(line)
     return not Core.isOtherInboxHeader(line)
 end
 
--- Find phone cull shoots by walking Lightroom's folders, as at launch in 2.3.
-local function phonePhotos(catalog, rows)
-    local wanted, photos = {}, {}
-    for _, row in pairs(rows) do wanted[row.folder] = true end
-    if not next(wanted) then return photos end
-
+-- The photos of the shoots in `wanted` ({ folder name = true }), found by walking Lightroom's folders
+-- (some 400 of them, against 41,000 photos), and how many each shoot has.
+local function shootPhotos(catalog, wanted)
+    local photos, counts = {}, {}
+    if not next(wanted) then return photos, counts end
     local function walk(folder)
         local name = folder:getName()
         if wanted[name] then
-            for _, photo in ipairs(folder:getPhotos(false)) do
-                photos[photo] = true
-            end
+            local direct = folder:getPhotos(false)
+            for _, photo in ipairs(direct) do photos[#photos + 1] = photo end
+            counts[name] = (counts[name] or 0) + #direct
         end
         for _, child in ipairs(folder:getChildren()) do walk(child) end
     end
     for _, top in ipairs(catalog:getFolders()) do walk(top) end
+    return photos, counts
+end
+
+-- Find phone cull shoots by walking Lightroom's folders, as at launch in 2.3.
+local function phonePhotos(catalog, rows)
+    local wanted, photos = {}, {}
+    for _, row in pairs(rows) do wanted[row.folder] = true end
+    for _, photo in ipairs((shootPhotos(catalog, wanted))) do photos[photo] = true end
 
     return photos
 end
@@ -317,6 +356,72 @@ local function stagedMerges()
         end
     end
     return found
+end
+
+-- Quick syncs ---------------------------------------------------------------------------------
+-- A full sync looks at every photo and re-checks the keywords of all 16,000 that have a name, which
+-- takes over a minute whatever is new. A quick one looks only at the shoots with something new, and
+-- applies to those exactly what a full one would. It needs the record the last complete sync left.
+
+local function syncedPath()
+    if M.SYNCED then return M.SYNCED end
+    local home = LrPathUtils.getStandardFilePath('home')
+    return LrPathUtils.child(home, 'Library/Application Support/AI Cull Sync/synced.tsv')
+end
+
+local function readSynced(catalogPath)
+    local ok, data = LrTasks.pcall(readContents, syncedPath())
+    return ok and data and Core.parseSynced(data, catalogPath) or nil
+end
+
+-- The shoots a quick sync has to look at: { folder name = true }.
+local function newShoots(catalog, synced, input)
+    local scope = Core.changedPeopleFolders(synced.people, input.people.data or synced.people)
+    for _, rows in ipairs({ input.decisions.rows, input.pending.rows, input.merges }) do
+        for _, row in pairs(rows) do scope[row.folder] = true end
+    end
+    local _, counts = shootPhotos(catalog, synced.waiting)
+    for folder, before in pairs(synced.waiting) do
+        if (counts[folder] or 0) ~= before then scope[folder] = true end
+    end
+    return scope
+end
+
+-- Remember what this complete sync covered. A failure only means the next quick sync does more.
+-- work.scope: the shoots it looked at, or nil for all of them.
+local function recordSynced(catalog, catalogPath, work)
+    if not Auto.enabled() then
+        -- Off: no quick sync will read a record, and one kept from before would miss what this sync did.
+        LrTasks.pcall(function()
+            if LrFileUtils.exists(syncedPath()) then LrFileUtils.delete(syncedPath()) end
+        end)
+        return
+    end
+    if work.people.invalid then return end
+    local ok, err = LrTasks.pcall(function()
+        local waiting = {}
+        for folder in pairs(work.scope and work.synced.waiting or {}) do
+            if not work.scope[folder] then waiting[folder] = true end
+        end
+        local have = {}
+        for _, key in ipairs(work.catalogKeys) do have[key] = true end
+        for key, row in pairs(work.people.rows) do
+            if #row.names > 0 and not have[key] then waiting[row.folder] = true end
+        end
+        for key, row in pairs(work.aiByKey) do
+            if not have[key] then waiting[row.folder] = true end
+        end
+        local _, counts = shootPhotos(catalog, waiting)
+        for folder in pairs(waiting) do waiting[folder] = counts[folder] or 0 end
+        local path = syncedPath()
+        LrFileUtils.createAllDirectories(LrPathUtils.parent(path))
+        publishReport(path, Core.syncedText(catalogPath, waiting,
+            work.people.data or work.synced and work.synced.people))
+    end)
+    if not ok then
+        logger:warn('could not record the sync: ' .. tostring(err))
+        LrFileUtils.delete(syncedPath())
+    end
 end
 
 local function heldText(n)
@@ -751,12 +856,7 @@ local function apply(context, work)
     if (#work.additions > 0 or retryCount > 0) and not AddPhotos.reachable(reachInbox) then
         notes[#notes + 1] = 'The NAS is unavailable. Catalog changes were kept and inbox files will be retried.'
     else
-        local stamp = LrDate.timeToUserFormat(LrDate.currentTime(), '%Y%m%d-%H%M%S')
-        local appliedDir = LrPathUtils.child(M.INBOX, 'applied')
-        if LrFileUtils.exists(LrPathUtils.child(appliedDir, stamp .. '-receipt.tsv'))
-                or LrFileUtils.exists(LrPathUtils.child(appliedDir, stamp .. '-catalog.tsv')) then
-            stamp = stamp .. '-' .. LrUUID.generateUUID()
-        end
+        local stamp = newStamp()
         local receiptOK = true
         if (work.decisions.path and (retryCount == 0 or decRows > retryCount)) or #receipt > 0 then
             local ok, info = writeReceipt(M.INBOX, stamp, receipt)
@@ -794,11 +894,13 @@ local function apply(context, work)
         cok, cinfo = writeCatalog(catalog, work.photos, M.INBOX, stamp)
         notes[#notes + 1] = cok and string.format('Flags and ratings of %d photo(s) sent back to Culling Bay.', cinfo)
             or ('Could not write the catalog file for Culling Bay: ' .. tostring(cinfo))
+        recordSynced(catalog, work.catalogPath, work)
     end
     AddPhotos.previews(catalog, added, reachInbox, progress, work.emit, notes)
     progress:done()
     if work.remote then
         work.emit('completed', {
+            quick = work.scope ~= nil,
             catalog_path = work.catalogPath, total = total, processed = i - 1, changed = counts.changed,
             ai_rows = work.aiRows, ai_applied = counts.ai,
             phone_rows = decRows, phone_applied = counts.dec, imported_merges = imported,
@@ -843,16 +945,15 @@ local function check(context, opts)
     local interactive = not opts or opts.interactive ~= false
     local remote = opts and opts.remote
     local emit = noEmit
-    local catalogPath
+    local catalogPath = LrApplication.activeCatalog():getPath()
     if remote then
-        emit = function(event, payload) RemoteReport.send(remote, event, payload) end
-        catalogPath = LrApplication.activeCatalog():getPath()
+        emit = function(event, payload) return RemoteReport.send(remote, event, payload) end
         if remote.catalog and remote.catalog ~= catalogPath then
             emit('failed', { error = 'Lightroom has a different catalog open than the one requested.',
                 catalog_path = catalogPath })
             return
         end
-        emit('accepted', { catalog_path = catalogPath })
+        emit('accepted', { catalog_path = catalogPath, version = Core.VERSION })
     end
 
     local ok, reachable, reason = LrTasks.pcall(reachInbox)
@@ -900,10 +1001,24 @@ local function check(context, opts)
     for _ in pairs(aiByKey) do aiRows = aiRows + 1 end
 
     local catalog = LrApplication.activeCatalog()
-    local photos = catalog:getAllPhotos()
-    if #photos == 0 and decisions.count == 0 then
-        nothingWaiting()
-        return
+    -- The 29 Nov repairs look at every caption, so they always take a full sync.
+    local synced = opts and opts.quick and Auto.enabled() and not repair.path and readSynced(catalogPath) or nil
+    local scope = synced and newShoots(catalog, synced,
+        { decisions = decisions, pending = pending, people = people, merges = missingMerges })
+    local photos
+    if scope then
+        photos = shootPhotos(catalog, scope)
+        local rows, count = {}, 0
+        for key, row in pairs(people.rows) do
+            if scope[row.folder] then rows[key], count = row, count + 1 end
+        end
+        people = { rows = rows, count = count, path = people.path, data = people.data, invalid = people.invalid }
+    else
+        photos = catalog:getAllPhotos()
+        if #photos == 0 and decisions.count == 0 then
+            nothingWaiting()
+            return
+        end
     end
     local raw, captionProps = {}, {}
     if #photos > 0 then
@@ -1065,15 +1180,19 @@ local function check(context, opts)
         end
     end
     local decCount = decisions.count
+    local covered = { scope = scope, synced = synced, people = people, aiByKey = aiByKey, catalogKeys = catalogKeys }
     if decCount + aiCount + peopleCount + repairCount + newMerges == 0 then
+        recordSynced(catalog, catalogPath, covered)
         nothingWaiting(missingRepairs, heldMerges)
         return
     end
     if remote then
-        emit('ack', { catalog_path = catalogPath, total = #targets + addTargets, phone_culls = decCount,
+        local agreed = emit('ack', { catalog_path = catalogPath, total = #targets + addTargets, phone_culls = decCount,
             photos_to_add = addCount, ai_photos = aiCount,
             people_photos = peopleCount, caption_repairs = repairCount, new_merges = newMerges,
             skipped_inbox_files = skipped })
+        -- An automatic run only has Lightroom while the agent says so; by now it may have given it away.
+        if opts.auto and not agreed then return end
     else
         local details = warning or ''
         if addCount > 0 then
@@ -1086,7 +1205,8 @@ local function check(context, opts)
         pending = pending, waiting = waiting, waitingLines = {}, aiByKey = aiByKey, matchedAI = matchedAI,
         decisions = decisions, people = people, additions = additions, deferred = deferred,
         repair = repair, repairCount = repairCount, missingRepairs = missingRepairs,
-        remote = remote, emit = emit, catalogPath = catalogPath })
+        remote = remote, emit = emit, catalogPath = catalogPath,
+        scope = scope, synced = synced, catalogKeys = catalogKeys })
 end
 
 -- For Mirror.lua: the same atomic publish and the same no-mount reachability check.

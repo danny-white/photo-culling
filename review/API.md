@@ -554,6 +554,21 @@ the timestamp about every 10 seconds. The route returns
 the response. A missing or unreadable status file gives `200` with `state: "idle"` and null fields.
 `last` first becomes available when the watcher finishes a folder after this feature is installed.
 
+## What's waiting (for Photo Workflow, not the app)
+
+`GET /m/api/waiting` lists what has not reached Lightroom yet. Read only; it never asks the Mac.
+
+| Field | Meaning |
+|---|---|
+| `unsent` | `[{day, n, at}]`: decisions nobody has pressed Send for (`at`: the latest one) |
+| `sent` | `[{day, n, at, overdue}]`: sent, with no answer from Lightroom yet. `overdue` counts those older than 3 hours, which Send offers again |
+| `merges_waiting` | `[{id, kind, file, day, at}]`: finished merges still in the inbox |
+| `merges_failed` | the same plus `reason`, in words: merges that failed on the PC. A later success clears it |
+| `unmatched` | `[{day, file, at}]`: sent decisions whose photo Lightroom doesn't have |
+| `held` | string?: why the Picked mirror held removals back, as of `index.generated_at` |
+| `index` | `{state: fresh/stale/unknown, generated_at, age_s}` of the plug-in's `lr-index.tsv` |
+| `plugin` | string?: the AI Cull Sync version that belongs with this server |
+
 ## Pipeline health (for the Pi status page, not the app)
 
 `GET /m/api/pipeline-health` returns `{status: ok|warn|bad, alerts: [{level, title, detail, fix}], index, model,

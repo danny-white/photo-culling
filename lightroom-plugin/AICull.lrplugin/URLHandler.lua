@@ -5,7 +5,8 @@
   mirror?..&approve=N runs Mirror Picked once; N approves taking out at most N held photos.
   sync?..&approve=N approves adding at most N NAS originals in this run.
   Without a token it runs the same flow as the Library menu item; with one it runs the same
-  check/apply with no dialogs and reports events over HTTP.
+  check/apply with no dialogs and reports events over HTTP. sync?..&quick=1 looks only at the shoots
+  with something new since the last complete sync (a full sync while the automatic sync is off).
 ]]
 
 local LrFunctionContext = import 'LrFunctionContext'
@@ -75,7 +76,7 @@ local function handle(url)
         end
         local catalog = params.catalog
         if catalog == '' then catalog = nil end
-        Sync.checkAndOffer(context, { interactive = false, remote = {
+        Sync.checkAndOffer(context, { interactive = false, quick = params.quick == '1', remote = {
             job_id = ctx.job_id or '', token = token, port = ctx.port, catalog = catalog, approve = params.approve } })
     end)
 end

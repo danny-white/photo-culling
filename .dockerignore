@@ -8,6 +8,7 @@ trial_out
 models
 ios
 lightroom-plugin
+!lightroom-plugin/AICull.lrplugin/Info.lua
 cull.csv
 review/cache
 review/tests

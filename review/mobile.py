@@ -42,7 +42,7 @@ import previews
 import region_decode
 import search
 import stacks
-from review import decode_memory, gpu_export, raw_render, hdr_render, panorama, scores
+from review import decode_memory, gpu_export, raw_render, hdr_render, panorama, scores, waiting
 
 log = logging.getLogger(__name__)
 
@@ -2904,6 +2904,18 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
         images, con = db_ro(), anno_db()
         try:
             return jsonify(find_in_lightroom.find(images, con, inbox, time.time(), rowid=rowid, name=name, date=day))
+        finally:
+            images.close()
+            con.close()
+
+    @bp.get("/api/waiting")
+    def api_waiting():
+        """What has not reached Lightroom yet, and why, for Photo Workflow. Read only; never asks the Mac."""
+        images, con = db_ro(), anno_db()
+        try:
+            return jsonify(waiting.report(
+                images, con, inbox, time.time(), imported_sql=IMPORTED, overdue_sql=OVERDUE_QUEUED_SQL,
+                cutoff=resend_cutoff(), root=LIBRARY_ROOT, inbox_ready=inbox_problem() is None))
         finally:
             images.close()
             con.close()

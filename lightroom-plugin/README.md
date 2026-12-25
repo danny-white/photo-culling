@@ -1,10 +1,11 @@
-# AI Cull Sync 2.6.0 for Lightroom Classic
+# AI Cull Sync 2.8.0 for Lightroom Classic
 
-2.6.0 adds the optional Smart Picked to Picked mirror (menu items **Mirror Picked now…** and **Automatic Picked mirror…**); see [MIRROR.md](MIRROR.md).
+Brings AI captions and keywords, phone culls, named people and finished HDR and panorama merges from
+Culling Bay into Lightroom on demand via **Library → Plug-in Extras → Sync with Culling Bay…**, or by
+itself every five minutes while Lightroom is open ([automatic sync](#automatic-sync-280), off by
+default). It never mounts the NAS and never holds up Lightroom's start. The Smart Picked to Picked
+mirror is described in [MIRROR.md](MIRROR.md).
 
-Syncs AI captions and keywords, phone culls, and named people from Culling Bay on demand via
-**Library → Plug-in Extras → Sync with Culling Bay…** (no startup hook, no background polling,
-and no NAS mounting inside Lightroom).
 The plug-in tracks the metadata it writes in [hidden catalog fields](AICull.lrplugin/AICullMetadata.lua).
 
 | Field | Owner |
@@ -31,8 +32,8 @@ different shoots.
    to update the catalog for the plug-in's hidden fields, accept the update.
 3. Mounting Passport is handled outside Lightroom (on the Mac via the home-network
    `com.danny.mount-passport` LaunchAgent, or manually in Finder via **Go → Connect to Server**).
-   Lightroom starts normally whether Passport is mounted, unmounted, or unreachable. When you run
-   **Sync with Culling Bay…**, the plug-in checks `/sbin/mount` and probes the NAS SMB port with
+   Lightroom starts normally whether Passport is mounted, unmounted, or unreachable. Before every
+   sync the plug-in checks `/sbin/mount` and probes the NAS SMB port with
    a 2-second timeout before reading `/Volumes/Passport/AICullInbox`, reporting a clear message
    if Passport isn't connected or the NAS isn't responding.
 
@@ -41,10 +42,8 @@ read-write inbox mount. Culling Bay writes `cull-decisions.tsv` and `people.tsv`
 
 ## Sync
 
-- Sync is strictly manual: choose **Library → Plug-in Extras → Sync with Culling Bay…**. The
-  plug-in does not run at launch, poll in the background, or attempt to mount network shares.
-  When run by hand, it reports an unavailable inbox, an unreachable NAS, an empty queue, or
-  skipped files.
+- **Library → Plug-in Extras → Sync with Culling Bay…** goes through the whole catalog (about 70
+  seconds). It reports an unavailable inbox, an unreachable NAS, an empty queue, or skipped files.
 - The question counts the waiting phone culls, photos with AI data, and photos with People
   changes. **Apply** syncs them together. **Not now** leaves the catalog and inbox files alone.
 - Since 2.7.1, a sent pick, reject or star rating can add an original in place from
@@ -52,7 +51,7 @@ read-write inbox mount. Culling Bay writes `cull-decisions.tsv` and `people.tsv`
   existing entries by shoot folder and filename, ignoring case across catalog locations.
   The Apply dialog shows the number of originals to add and an estimate of 5.6 seconds per
   photo. Flags, ratings, waiting AI metadata and People names apply in the same run.
-- After a complete sync, the plug-in writes the whole catalog's flags and ratings to
+- After a complete sync, the plug-in writes the flags and ratings of the photos it went through to
   `applied/<time>-catalog.tsv`. The receipt, when needed, records phone outcomes and any
   captions left as yours. When People keywords change, the receipt includes a People summary.
   Version 2.4.2 publishes both reports by renaming a completed temporary file and includes the
@@ -69,6 +68,43 @@ read-write inbox mount. Culling Bay writes `cull-decisions.tsv` and `people.tsv`
   problems in the completion notes.
 - Files with the wrong header or malformed AI rows are skipped. Their names appear in the
   question or in the menu's status message.
+
+## Automatic sync (2.8.0)
+
+**Off by default.** It is switched on in the Photo Workflow agent on the Mac, not here: see
+[its README](https://github.com/danny-white/photo-workflow#automatic-lightroom-sync-dan-486). While it is
+off the agent keeps no token file, so the loop below only does step 4, every sync is a full one, and no
+record of synced shoots is kept. The rest of this section is about when it is on.
+
+[`Auto.lua`](AICull.lrplugin/Auto.lua) runs one loop: first a minute after Lightroom opens, then every
+five minutes. Each round:
+
+1. Asks the [Photo Workflow agent](https://github.com/danny-white/photo-workflow) on this Mac
+   (`POST http://127.0.0.1:18793/internal/auto-begin`) whether it may run. The agent says no while an SD
+   import, a publish, a photo sync or another culling import is running, while Danny has paused it, or
+   while a different catalog is open. No agent, no automatic sync.
+2. Runs a **quick sync**, without dialogs. While it runs, the agent holds other jobs back.
+3. Every six hours, writes every photo's flag and rating to `applied/<time>-catalog.tsv`, so that what
+   you flag in Lightroom itself reaches Culling Bay. This only reads the catalog.
+4. Runs the Picked mirror, if that is on.
+
+A quick sync looks only at the shoots with something new: waiting phone culls, new AI rows, changed
+People rows, new merges, and shoots that had rows for photos Lightroom did not have yet and have gained
+photos since. It compares against `~/Library/Application Support/AI Cull Sync/synced.tsv`, the record of
+the last complete sync. Without that record, with another catalog's record, or with a caption repair
+waiting, it does the full pass instead. More than 40 originals to add from the NAS still need an approval,
+from the dashboard's import button. The rules for each photo are the same in both.
+
+What only the menu's full pass does:
+
+- puts back a People keyword you removed by hand from a photo Culling Bay still names someone in;
+- updates a photo you removed from the catalog and then added again.
+
+Each sync that changes something adds its steps to Lightroom's undo history, as the menu does.
+
+Lightroom keeps a plug-in's code loaded until it restarts or you choose **Reload Plug-in**. The plug-in
+therefore tells the agent the version it is running (`Core.VERSION`), and Photo Workflow warns when that
+is older than the one installed. `Info.lua` must carry the same number.
 
 ## People keywords
 
@@ -150,9 +186,11 @@ lua5.1 lightroom-plugin/tests/test_cullcore.lua   # the rules
 lua5.1 lightroom-plugin/tests/test_sync.lua       # the manual menu sync and NAS/mount checks, on a fake SDK
 lua5.1 lightroom-plugin/tests/test_remote.lua     # the remote URL trigger, its events and JSON
 lua5.1 lightroom-plugin/tests/test_add_photos.lua # add-in-place, retries, approval and Smart Previews
+lua5.1 lightroom-plugin/tests/test_quick.lua      # a quick sync leaves the catalog as a full one would
+lua5.1 lightroom-plugin/tests/test_auto.lua       # start-up and the automatic loop
 ```
 
-[`TESTING.md`](TESTING.md) has the 2.4 scratch-catalog checklist for Lightroom and Passport
+[`TESTING.md`](TESTING.md) has the scratch-catalog checklists for Lightroom and Passport
 on the Mac. `review/tests/test_round_trip.py` exercises the server-to-plug-in round trip on
 the fake SDK.
 
@@ -165,9 +203,9 @@ sync. Pressing the dashboard button makes a local Mac agent run `open <url>`:
 lightroom://com.dannywhite.photocull.aicull/sync?job_id=<id>&token=<token>&port=<port>&catalog=<url-encoded absolute catalog path>
 ```
 
-It is an explicit user invocation, so the DAN-224 rules still hold: no startup hook, no polling,
-no automatic sync, no mounting of shares, and no direct catalog database writes. Supported
-actions are `sync` and `mirror`.
+`&quick=1` makes it a [quick sync](#automatic-sync-280) while the automatic sync is switched on, and does
+nothing otherwise. The URL never mounts shares and never writes to the catalog database directly. The
+actions are `sync` and `mirror`; anything else is logged and, if a token was sent, reported as `failed`.
 
 - **No token:** the same flow as Library > Plug-in Extras > Sync with Culling Bay… (with dialogs).
 - **With a token:** the same matching, metadata rules, receipts, waiting file, archiving and
@@ -184,12 +222,12 @@ Events, each with `job_id` and `event`, in order:
 |---|---|---|
 | `busy` | a sync check is already running (terminal) | `error` |
 | `failed` | `catalog` given and a different catalog is open (nothing is read); the inbox is unreachable; a Lua error; or Cancel in the progress bar | `error`, and `catalog_path`, or `processed` and `total` on cancel |
-| `accepted` | the busy and catalog checks passed | `catalog_path` |
+| `accepted` | the busy and catalog checks passed | `catalog_path`, `version` |
 | `nothing` | nothing is waiting (terminal) | `catalog_path`, `message`, `missing_repairs`, `skipped_inbox_files` |
 | `approval_required` | NAS additions exceed the current limit (terminal) | `catalog_path`, `photos_to_add`, `estimated_seconds`, `summary` |
-| `ack` | where the menu flow would ask Apply? | `catalog_path`, `total`, `phone_culls`, `ai_photos`, `people_photos`, `caption_repairs`, `photos_to_add`, `skipped_inbox_files` |
+| `ack` | where the menu flow would ask Apply? | `catalog_path`, `total`, `phone_culls`, `ai_photos`, `people_photos`, `caption_repairs`, `new_merges`, `photos_to_add`, `skipped_inbox_files` |
 | `progress` | during NAS planning, registration, metadata writes and previews | NAS and preview phases send their own processed and total counts. Metadata progress sends `processed`, `total`, `ai_applied`, `phone_applied`, `people_photos_changed`. |
-| `completed` | instead of the final dialog | Includes `photos_added`, `phone_rows_for_retry`, `imported_merges`, the metadata counts, `unmatched_phone_rows`, `waiting_ai_rows`, `receipt`, `catalog_rows_sent`, `summary` and `notes`. |
+| `completed` | instead of the final dialog | Includes `quick`, `photos_added`, `phone_rows_for_retry`, `imported_merges`, the metadata counts, `unmatched_phone_rows`, `waiting_ai_rows`, `receipt`, `catalog_rows_sent`, `summary` and `notes`. |
 
 Install or update on the Mac: quit Lightroom (or use File > Plug-in Manager > Reload Plug-in),
 then copy `AICull.lrplugin` over `~/Pictures/Lightroom/plugins/AICull.lrplugin`. Lightroom

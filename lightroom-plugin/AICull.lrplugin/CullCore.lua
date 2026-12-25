@@ -6,6 +6,10 @@
 
 local M = {}
 
+-- Reported to the Photo Workflow agent. Lightroom keeps modules loaded until the plug-in is reloaded, so
+-- this is the version that is running; Info.lua on disk is the version that is installed.
+M.VERSION          = '2.8.0'
+
 M.AI_FILE          = 'pending.tsv'
 M.WAITING_FILE     = 'pending-waiting.tsv'
 M.DECISIONS_FILE   = 'cull-decisions.tsv'
@@ -17,6 +21,7 @@ M.REPAIR_HEADER    = '#caption-repair v1'
 M.YOURS_1DEC       = 'yours-1dec'
 M.PEOPLE_FILE      = 'people.tsv'
 M.PEOPLE_HEADER    = '#people v1'
+M.SYNCED_HEADER    = '#aicull-synced v1'
 M.PEOPLE_PARENT    = 'People'                       -- the keyword the named people go under
 M.NOTE_PREFIX      = 'Burst reject \194\183 kept '   -- "Burst reject · kept " (UTF-8 middle dot)
 M.MERGED_PREFIX    = 'Merged into '
@@ -499,6 +504,62 @@ end
 
 M.decideFlag  = decide
 M.decideStars = decide
+
+--[[
+  What the last complete sync covered, kept on the Mac, so a quick sync can tell which shoots have
+  something new without asking Lightroom about every photo:
+    #aicull-synced v1
+    #catalog \t <path of the catalog it describes>
+    #waiting \t folder \t photos     a shoot with rows for photos Lightroom did not have, and how many
+                                     photos it held then: worth another look once that number changes
+    <people.tsv as it was applied>
+]]
+function M.syncedText(catalogPath, waiting, peopleData)
+    local lines = { M.SYNCED_HEADER, '#catalog\t' .. catalogPath }
+    local folders = {}
+    for folder in pairs(waiting) do folders[#folders + 1] = folder end
+    table.sort(folders)
+    for _, folder in ipairs(folders) do
+        lines[#lines + 1] = '#waiting\t' .. folder .. '\t' .. waiting[folder]
+    end
+    return table.concat(lines, '\n') .. '\n' .. (peopleData or '')
+end
+
+-- nil when the text is not a whole record of this catalog.
+function M.parseSynced(text, catalogPath)
+    if type(text) ~= 'string' then return nil end
+    local first = M.SYNCED_HEADER .. '\n#catalog\t' .. catalogPath .. '\n'
+    if text:sub(1, #first) ~= first then return nil end
+    local waiting, at = {}, #first + 1
+    while true do
+        local folder, count, after = text:match('^#waiting\t([^\t\n]+)\t(%d+)\n()', at)
+        if not folder then break end
+        waiting[folder], at = tonumber(count), after
+    end
+    return { waiting = waiting, people = text:sub(at) }
+end
+
+-- The shoots whose People rows differ between two copies of people.tsv: { folder = true }.
+function M.changedPeopleFolders(before, after)
+    local changed = {}
+    if before == after then return changed end
+    local function rows(text)
+        local set = {}
+        for line in text:gmatch('[^\n]+') do
+            line = chomp(line)
+            if line:sub(1, 1) ~= '#' then set[line] = true end
+        end
+        return set
+    end
+    local old, new = rows(before), rows(after)
+    for _, pair in ipairs({ { old, new }, { new, old } }) do
+        for line in pairs(pair[1]) do
+            local folder = not pair[2][line] and line:match('^([^\t]+)\t')
+            if folder then changed[folder] = true end
+        end
+    end
+    return changed
+end
 
 function M.receiptLine(folder, fname, outcome, detail, version)
     return table.concat({ folder, fname, outcome, detail or '', version }, '\t')

@@ -36,6 +36,8 @@ COPY photo_cull.py gpu_queue.py hdr_merge.py linear_dng.py pano_hugin.py pano_re
 COPY eval/evalcommon.py ./eval/evalcommon.py
 COPY review/ ./review/
 COPY ops/ ./ops/
+# Only its version, for /m/api/waiting: the plug-in itself runs in Lightroom on the Mac.
+COPY lightroom-plugin/AICull.lrplugin/Info.lua ./lightroom-plugin/AICull.lrplugin/Info.lua
 
 ENV PATH="/opt/venv/bin:${PATH}" \
     PYTHONPATH="/app" \

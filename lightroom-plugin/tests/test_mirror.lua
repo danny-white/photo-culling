@@ -225,42 +225,7 @@ eq('run: index failed', indexed, false)
 eq('run: last note says so', prefs.mirrorLast:find('index not written', 1, true) ~= nil, true)
 F.drive.mounted = true
 
--- the periodic task --------------------------------------------------------------------------------
-F.asyncTasks = {}
-prefs.mirrorAuto = nil
-eq('off: no loop', Mirror.startLoop(Sync), false)
-eq('off: no task', #F.asyncTasks, 0)
-dofile('lightroom-plugin/AICull.lrplugin/Init.lua')
-eq('start-up with the setting off does nothing', #F.asyncTasks, 0)
-
-reset(3)
-prefs.mirrorAuto = true
-prefs.mirrorInterval = nil
-dofile('lightroom-plugin/AICull.lrplugin/Init.lua')
-eq('on: start-up only queues a task', #F.asyncTasks, 1)
-eq('on: and has not run anything yet', F.writes, 0)
-F.sleeps = {}
-F.onSleep = function(n)
-    if #F.sleeps == 12 + 60 then prefs.mirrorAuto = false end   -- 60 s first wait, then one 300 s interval
-end
-F.asyncTasks[1]()
-F.onSleep = nil
-eq('first run only after 60 s', #F.sleeps >= 12, true)
-eq('loop mirrored once Lightroom had settled', count(picked), 3)
-eq('loop is bounded by the setting', #F.sleeps, 72)
-eq('loop never asked anybody', #F.dialog.confirms, 0)
-
--- a second loop retires the first ------------------------------------------------------------------
-reset(3)
-F.asyncTasks = {}
-prefs.mirrorAuto = true
-Mirror.startLoop(Sync)
-Mirror.startLoop(Sync)
-F.sleeps = {}
-F.onSleep = function() if #F.sleeps == 15 then prefs.mirrorAuto = false end end
-F.asyncTasks[1]()                       -- the old loop sees a newer id and ends without running
-eq('old loop did not mirror', count(picked), 0)
-F.onSleep = nil
+-- The loop that runs it every five minutes is in Auto.lua: see test_auto.lua.
 
 print(string.format('%d passed, %d failed', passed, failed))
 os.exit(failed == 0 and 0 or 1)

@@ -169,6 +169,7 @@ function Folder:getPhotos(includeChildren) assert(includeChildren == false, 'fak
 -- catalog ----------------------------------------------------------------------------------
 local catalog = { photos = {}, keywords = {}, collections = {} }
 function catalog:getAllPhotos()
+    F.allPhotoReads = (F.allPhotoReads or 0) + 1
     local snapshot = {}
     for i, photo in ipairs(self.photos) do snapshot[i] = photo end
     return snapshot
@@ -368,6 +369,7 @@ local modules = {
         assert(not inWrite, 'http inside write access')
         F.http.posts[#F.http.posts + 1] = { url = url, body = body, headers = headers, method = method, timeout = timeout }
         if F.http.fail then error('connection refused') end
+        if F.http.onPost then return F.http.onPost(url, body, headers) end
         return '', { status = F.http.status }
     end },
     LrLogger = function()
@@ -377,7 +379,8 @@ local modules = {
         end
         return log
     end,
-    LrFunctionContext = { postAsyncTaskWithContext = function(_, fn) fn({}) end },
+    LrFunctionContext = { postAsyncTaskWithContext = function(_, fn) fn({}) end,
+                          callWithContext = function(_, fn) return fn({}) end },
     LrProgressScope = setmetatable({}, { __call = function(_, opts)
         return { setCancelable = function() end, setCaption = function() end,
                  setPortionComplete = function() end,
@@ -397,6 +400,7 @@ local modules = {
             if file then file:close(); return 'file' end
             return false
         end,
+        createAllDirectories = function(p) os.execute('mkdir -p "' .. p .. '"') end,
         createDirectory = function(p) os.execute('mkdir -p "' .. p .. '"') end,
         move = function(src, dest)
             if F.failMove then return false, 'fake: move failed' end
@@ -414,6 +418,10 @@ local modules = {
         child = function(p, c) return p .. '/' .. c end,
         leafName = function(p) return p:match('([^/]+)$') end,
         getStandardFilePath = function(name)
+            if name == 'home' then          -- never the real one
+                F.home = F.home or F.scratchName() .. '-home'
+                return F.home
+            end
             assert(name == 'temp')
             return os.getenv('TMPDIR') or '/tmp'
         end,

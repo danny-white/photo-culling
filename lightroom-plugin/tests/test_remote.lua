@@ -244,11 +244,11 @@ eq('cancel: accepted, ack, failed', names(ev), 'accepted,ack,failed')
 eq('cancel message', ev[3].body:find('Canceled in Lightroom after 0 of 8 photos. Already-applied changes were kept; run it again to finish.', 1, true) ~= nil, true)
 eq('cancel shows no dialog', #F.dialog.messages, 0)
 
--- static: still no startup hook ---------------------------------------------------------------
+-- static: one start-up file ---------------------------------------------------------------
 local info = dofile('lightroom-plugin/AICull.lrplugin/Info.lua')
--- DAN-427: the one start-up file is the Picked mirror's loop starter (off unless turned on); it must
--- never touch the inbox or the sync (test_mirror.lua runs it).
-eq('Info init is only the mirror starter', info.LrInitPlugin, 'Init.lua')
+-- DAN-486: the one start-up file only queues Auto.lua's loop; it must never touch the inbox or the sync
+-- itself (test_auto.lua runs it).
+eq('Info init is only the loop starter', info.LrInitPlugin, 'Init.lua')
 local init = read('lightroom-plugin/AICull.lrplugin/Init.lua')
 eq('Init.lua never reads the inbox or syncs', init:find('checkAndOffer', 1, true) or init:find('INBOX', 1, true), nil)
 eq('Info has no LrShutdownPlugin', info.LrShutdownPlugin, nil)
