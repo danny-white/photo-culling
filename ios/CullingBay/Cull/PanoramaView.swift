@@ -1,101 +1,92 @@
 import CullingBayCore
 import SwiftUI
 
-/// Rebuilding the staged DNG and choosing which RAWs to keep are independent.
+/// Identifies a panorama re-stitch sheet opened from `CullCardsView`.
+struct PanoramaRenderTarget: Identifiable {
+    let stack: Stack
+    let pano: PanoramaReview
+
+    var id: String { "\(stack.lead)-\(pano.revision)" }
+}
+
+/// Compact panorama bar under the photo card. Render-job polling state lives on `CullCardsView` so
+/// hiding chrome never cancels an active render poll.
 struct PanoramaActions: View {
-    @Environment(AppServices.self) private var services
     let session: CullSessionModel
     let stack: Stack
     let pano: PanoramaReview
+    let jobState: String
+    let retryStatus: Bool
     @Binding var fullCanvas: Bool
-    @State private var editing = false
-    @State private var job: String?
-    @State private var retryStatus = false
+    let onEdit: () -> Void
 
-    private var state: String { job ?? pano.job }
-    private var busy: Bool { state == "queued" || state == "running" }
+    private var busy: Bool { jobState == "queued" || jobState == "running" }
 
     var body: some View {
         VStack(spacing: 4) {
-            if let width = pano.width, let height = pano.height {
-                Text("\(pano.used ?? pano.included.count) of \(stack.frames.count - 1) RAWs · \(width) × \(height)" +
-                     (pano.full ? " · Full resolution" : ""))
-                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-            }
-            if !pano.weak.isEmpty || pano.fallback {
-                HStack {
-                    if pano.fallback { Text("Backup stitcher used") }
-                    ForEach(pano.weak, id: \.self) { id in
-                        if let index = stack.frames.firstIndex(where: { $0.id == id }) {
-                            Button("Weak match · Check RAW \(index)") {
-                                session.openPicker()
-                                session.picker?.show(index)
-                            }.frame(minHeight: 44)
+            if hasMetaLine {
+                HStack(spacing: 6) {
+                    if let width = pano.width, let height = pano.height {
+                        Text("\(pano.used ?? pano.included.count)/\(max(0, stack.frames.count - 1)) RAWs · \(width)×\(height)" +
+                             (pano.full ? " · Full" : ""))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                    }
+                    if pano.fallback {
+                        Text("Backup")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(.yellow)
+                    }
+                    if let firstWeak = pano.weak.first,
+                       let index = stack.frames.firstIndex(where: { $0.id == firstWeak }) {
+                        Button {
+                            session.openPicker(fromStart: false, initialFrameID: firstWeak)
+                        } label: {
+                            Text(pano.weak.count == 1 ? "Weak RAW \(index)" : "\(pano.weak.count) weak RAWs")
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(.yellow)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.yellow.opacity(0.16), in: Capsule())
                         }
+                        .buttonStyle(.plain)
+                        .accessibilityHint("Weak alignment. Opens Sources at this frame.")
                     }
                 }
-                .font(.caption.bold()).foregroundStyle(.yellow)
-                .accessibilityHint("Weak alignment. Opens Sources at this frame.")
+                .padding(.horizontal, 12)
             }
-            HStack {
+            HStack(spacing: 6) {
                 Button("Inspect") { session.openFocus() }
                 if pano.safeCrop != nil {
                     Button(fullCanvas ? "Show crop" : "Full canvas") { fullCanvas.toggle() }
                 }
                 if pano.retry {
-                    Button(state == "queued" ? "Queued" : state == "running" ? "Rendering…" : "Re-stitch") {
-                        editing = true
-                    }.disabled(busy)
-                }
-            }
-            .font(.subheadline.weight(.medium))
-            .buttonStyle(.bordered)
-            .controlSize(.large)
-            if state == "failed" {
-                Text("Render failed. Previous panorama kept.").font(.caption).foregroundStyle(.yellow)
-            } else if retryStatus {
-                Text("Can’t check the render. Retrying…").font(.caption).foregroundStyle(.secondary)
-            }
-        }
-        .sheet(isPresented: $editing) {
-            PanoramaRenderSheet(stack: stack, pano: pano) { job = $0 }
-        }
-        .task(id: busy) {
-            guard pano.retry else { return }
-            if !busy {
-                // The user may have browsed away or hidden the controls while a render ran.
-                guard let next = try? await services.client.panoramaState(id: stack.lead),
-                      !Task.isCancelled, session.screen == .cards else { return }
-                if next == "done", pano.job != "done" { await session.refresh() }
-                job = next
-                return
-            }
-            while !Task.isCancelled {
-                do {
-                    try await Task.sleep(for: .seconds(8))
-                    let next = try await services.client.panoramaState(id: stack.lead)
-                    guard !Task.isCancelled else { return }
-                    retryStatus = false
-                    if next == "done" {
-                        guard session.screen == .cards, session.currentStack?.lead == stack.lead else { continue }
-                        await session.refresh()
-                        if session.currentStack?.merged?.pano?.revision == pano.revision {
-                            retryStatus = true
-                            continue
-                        }
+                    Button(jobState == "queued" ? "Queued" : jobState == "running" ? "Rendering…" : "Re-stitch") {
+                        onEdit()
                     }
-                    job = next
-                    if !busy { return }
-                } catch {
-                    if Task.isCancelled { return }
-                    retryStatus = true
+                    .disabled(busy)
                 }
             }
+            .font(.caption.weight(.semibold))
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            if jobState == "failed" {
+                Text("Render failed. Previous panorama kept.").font(.caption2).foregroundStyle(.yellow)
+            } else if retryStatus {
+                Text("Can’t check the render. Retrying…").font(.caption2).foregroundStyle(.secondary)
+            }
         }
+        .padding(.top, 4)
+    }
+
+    private var hasMetaLine: Bool {
+        (pano.width != nil && pano.height != nil) || pano.fallback || !pano.weak.isEmpty
     }
 }
 
-private struct PanoramaRenderSheet: View {
+struct PanoramaRenderSheet: View {
     @Environment(AppServices.self) private var services
     @Environment(\.dismiss) private var dismiss
     let stack: Stack
@@ -167,17 +158,20 @@ private struct PanoramaRenderSheet: View {
                 }
             }
         }
+        .preferredColorScheme(.dark)
     }
 }
 
-struct PanoramaNavigator: View {
+/// Interactive panorama thumbnail with live visible-region box. Used both in portrait footer and
+/// floating bottom-leading in landscape focus mode.
+struct PanoramaMinimap: View {
     @Environment(AppServices.self) private var services
     @Environment(\.displayScale) private var displayScale
     let pano: PanoramaReview
     let id: Int
     let zoom: ViewerZoomModel
-    @Binding var showSeams: Bool
-    @State private var index = -1
+    var maxWidth: Double = 216
+    var maxHeight: Double = 75
 
     private func inspect(_ point: Point) {
         guard let size = zoom.sourceSize else { return }
@@ -186,39 +180,113 @@ struct PanoramaNavigator: View {
     }
 
     var body: some View {
-        VStack(spacing: 4) {
-            let rect = zoom.visible
-            let ratio = Double(pano.width ?? 3) / max(1, Double(pano.height ?? 1))
-            GeometryReader { g in
-                RemoteImage(url: services.client.imageURL(id: id, size: .thumb, pano: pano.revision), fit: true)
-                    .overlay(alignment: .topLeading) {
-                        Rectangle().strokeBorder(.white, lineWidth: 2)
-                            .frame(width: g.size.width * rect.width, height: g.size.height * rect.height)
-                            .offset(x: g.size.width * rect.x, y: g.size.height * rect.y)
-                    }
-                    .onTapGesture { location in
-                        inspect(Point(x: location.x / g.size.width, y: location.y / g.size.height))
-                    }
-            }
-            .frame(width: min(216, 75 * ratio), height: min(75, 216 / ratio))
-            .accessibilityLabel("Visible area in panorama")
-            HStack {
-                Button("Fit") { zoom.reset() }
-                Button("1:1") { inspect(zoom.center) }
-                if !pano.seams.isEmpty {
-                    Button(showSeams ? "Hide seams" : "Seams") { showSeams.toggle() }
-                    Button("Next seam") {
-                        index = (index + 1) % pano.seams.count
-                        let points = pano.seams[index].filter { $0.count == 2 }
-                        if let p = points.min(by: { abs($0[1] - 0.5) < abs($1[1] - 0.5) }) {
-                            inspect(Point(x: p[0], y: p[1]))
-                        }
-                    }
-                } else {
-                    Text("No saved seams").foregroundStyle(.secondary)
+        let rect = zoom.visible
+        let ratio = Double(pano.width ?? 3) / max(1, Double(pano.height ?? 1))
+        GeometryReader { g in
+            RemoteImage(url: services.client.imageURL(id: id, size: .thumb, pano: pano.revision), fit: true)
+                .id("\(id)-\(pano.revision)")
+                .overlay(alignment: .topLeading) {
+                    Rectangle().strokeBorder(.white, lineWidth: 2)
+                        .frame(width: g.size.width * rect.width, height: g.size.height * rect.height)
+                        .offset(x: g.size.width * rect.x, y: g.size.height * rect.y)
                 }
+                .onTapGesture { location in
+                    inspect(Point(x: location.x / g.size.width, y: location.y / g.size.height))
+                }
+        }
+        .frame(width: min(maxWidth, maxHeight * ratio), height: min(maxHeight, maxWidth / ratio))
+        .accessibilityLabel("Visible area in panorama")
+    }
+}
+
+/// Panorama Fit / 1:1 / Seams / Next seam controls. Tapping "Next seam" enables seam lines
+/// automatically and displays `"Seam X / N"`.
+struct PanoramaActionPills: View {
+    @Environment(\.displayScale) private var displayScale
+    let pano: PanoramaReview
+    let zoom: ViewerZoomModel
+    @Binding var showSeams: Bool
+    @Binding var seamIndex: Int
+    var floating: Bool = false
+
+    private func inspect(_ point: Point) {
+        guard let size = zoom.sourceSize else { return }
+        zoom.show(center: point, scale: CullFocusModel.oneToOneScale(
+            source: size, fit: zoom.fitSize, screenScale: Double(displayScale)))
+    }
+
+    private func stepNextSeam() {
+        guard !pano.seams.isEmpty else { return }
+        showSeams = true
+        seamIndex = (seamIndex + 1) % pano.seams.count
+        let points = pano.seams[seamIndex].filter { $0.count == 2 }
+        if let p = points.min(by: { abs($0[1] - 0.5) < abs($1[1] - 0.5) }) {
+            inspect(Point(x: p[0], y: p[1]))
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            pillButton("Fit") { zoom.reset() }
+            pillButton("1:1") { inspect(zoom.center) }
+            if !pano.seams.isEmpty {
+                pillButton(showSeams ? "Hide seams" : "Seams", active: showSeams) { showSeams.toggle() }
+                let seamLabel = seamIndex >= 0 ? "Seam \(seamIndex + 1) / \(pano.seams.count)" : "Next seam"
+                pillButton(seamLabel, active: seamIndex >= 0 && showSeams) { stepNextSeam() }
+                    .accessibilityLabel(
+                        seamIndex >= 0
+                            ? "Next seam, showing seam \(seamIndex + 1) of \(pano.seams.count)"
+                            : "Next seam")
+            } else if !floating {
+                Text("No saved seams").font(.caption).foregroundStyle(.secondary)
             }
-            .font(.caption.bold()).buttonStyle(.bordered).frame(minHeight: 44)
+        }
+    }
+
+    @ViewBuilder
+    private func pillButton(_ title: String, active: Bool = false, action: @escaping () -> Void) -> some View {
+        if floating {
+            Button(action: action) {
+                Text(title)
+                    .font(.caption.weight(.bold))
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .foregroundStyle(active ? Color.black : Color.white)
+                    .padding(.horizontal, 10)
+                    .frame(minHeight: 36)
+                    .background(active ? Color.yellow : Color.black.opacity(0.72), in: Capsule())
+                    .overlay(
+                        Capsule().strokeBorder(
+                            active ? Color.clear : Color.white.opacity(0.22), lineWidth: 1)
+                    )
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+        } else {
+            Button(action: action) {
+                Text(title)
+                    .monospacedDigit()
+                    .lineLimit(1)
+            }
+            .font(.caption.bold())
+            .buttonStyle(.bordered)
+            .tint(active ? .yellow : .accentColor)
+            .frame(minHeight: 44)
+        }
+    }
+}
+
+struct PanoramaNavigator: View {
+    let pano: PanoramaReview
+    let id: Int
+    let zoom: ViewerZoomModel
+    @Binding var showSeams: Bool
+    @Binding var seamIndex: Int
+
+    var body: some View {
+        VStack(spacing: 4) {
+            PanoramaMinimap(pano: pano, id: id, zoom: zoom)
+            PanoramaActionPills(pano: pano, zoom: zoom, showSeams: $showSeams, seamIndex: $seamIndex)
         }
     }
 }

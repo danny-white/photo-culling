@@ -1,16 +1,28 @@
 import CullingBayCore
 import SwiftUI
+import UIKit
+
+/// Snapshot of rejects opened in the large rescue viewer so rescuing one doesn't shift indices.
+private struct RejectRescueLaunch: Identifiable {
+    let id = UUID()
+    let frames: [Frame]
+    let startIndex: Int
+}
 
 /// The end-of-day review: the counts, the budget, where the decisions have got to in Lightroom,
-/// the kept stacks, the unflagged photos and the rejects, and Send. Mirrors `vSummary` in `app.js`. Tapping any small
-/// card goes back to that stack's card, to look again or change it there. Dropping a stack over
-/// budget and Start over come in phase 4.
+/// the kept stacks (with tap-to-drop when over budget), the unflagged photos, the rejects (with
+/// large rescue viewer), Start over, and Send. Mirrors `vSummary` in `app.js`.
 struct CullReviewView: View {
     @Environment(AppServices.self) private var services
+    @Environment(CullRouter.self) private var router
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var typeSize
     let session: CullSessionModel
     @State private var isRefreshing = false
+    /// When over budget, kept stacks default to tap-to-drop; toggle this to open cards instead.
+    @State private var inspectingKept = false
+    @State private var confirmsReset = false
+    @State private var rescueLaunch: RejectRescueLaunch?
 
     var body: some View {
         let summary = session.summary
@@ -38,14 +50,46 @@ struct CullReviewView: View {
                 }
             }
             .overlay(alignment: .bottom) {
-                CullToastView(session: session)
-                    .padding(.horizontal, 12)
-                    .padding(.bottom, 8)
+                if rescueLaunch == nil {
+                    CullToastView(session: session)
+                        .padding(.horizontal, 12)
+                        .padding(.bottom, 8)
+                }
             }
             footer(summary)
         }
         // The receipts: which decisions Lightroom has taken. It waits for the taps to be saved first.
         .task { await session.refresh() }
+        .onChange(of: summary.overBudget) { _, over in
+            if over == 0 { inspectingKept = false }
+        }
+        .onChange(of: router.dismissModalsToken) { _, _ in
+            rescueLaunch = nil
+            confirmsReset = false
+        }
+        .sheet(item: $rescueLaunch) { launch in
+            CullRejectRescueView(
+                session: session,
+                frames: launch.frames,
+                startIndex: launch.startIndex,
+                onOpenCard: { frame in
+                    rescueLaunch = nil
+                    openCard(of: frame)
+                })
+        }
+        .alert("Start this day over?", isPresented: $confirmsReset) {
+            Button("Start over", role: .destructive) {
+                Task {
+                    if await session.resetDay() {
+                        await services.cullDays.refresh()
+                        services.offline.sync()
+                    }
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This clears all phone decisions for this day and withdraws any queued Lightroom sync items.")
+        }
     }
 
     // MARK: Content
@@ -78,24 +122,61 @@ struct CullReviewView: View {
                 .padding(.horizontal, 4)
         }
         counts(summary)
+        let trimMode = summary.overBudget > 0 && !inspectingKept
         if let heading = summary.budgetHeading {
-            sectionLabel(heading)
+            HStack(alignment: .firstTextBaseline) {
+                sectionLabel(heading)
+                Spacer(minLength: 8)
+                Button(inspectingKept ? "Tap to drop" : "Inspect") {
+                    inspectingKept.toggle()
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(inspectingKept ? Color.yellow : Color.accentColor)
+                .padding(.top, 16)
+                .padding(.bottom, 8)
+                .padding(.horizontal, 4)
+            }
         } else if !summary.keptStacks.isEmpty {
             sectionLabel("Kept")
         }
         if !summary.keptStacks.isEmpty {
             grid {
                 ForEach(summary.keptStacks) { kept in
-                    Button { session.open(stackAt: kept.stackIndex, frameID: kept.frame.id) } label: {
-                        CullReviewThumb(frame: kept.frame, label: kept.label, style: .kept)
+                    Button {
+                        if trimMode {
+                            session.dropFromReview(stackAt: kept.stackIndex)
+                        } else {
+                            session.open(stackAt: kept.stackIndex, frameID: kept.frame.id)
+                        }
+                    } label: {
+                        CullReviewThumb(
+                            frame: kept.frame, label: kept.label,
+                            style: trimMode ? .dropTarget : .kept)
                     }
                     .buttonStyle(.plain)
+                    .contextMenu {
+                        Button("Open card") {
+                            session.open(stackAt: kept.stackIndex, frameID: kept.frame.id)
+                        }
+                        if summary.overBudget > 0 {
+                            Button("Drop stack", role: .destructive) {
+                                session.dropFromReview(stackAt: kept.stackIndex)
+                            }
+                        }
+                    }
                     .id(thumbID(kept.frame.id))
                 }
             }
         }
         if let note = summary.budgetNote {
             noteText(note)
+        }
+        if trimMode, let hint = summary.budgetDropHint {
+            Text(hint)
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(Color.yellow)
+                .padding(.bottom, 6)
+                .padding(.horizontal, 4)
         }
         // On a finished day these are the few that slipped through, so they come first. While
         // stacks are open there can be hundreds, so they go last.
@@ -121,20 +202,46 @@ struct CullReviewView: View {
                 noteText(note)
             }
         }
-        if summary.rejectsFromBursts.isEmpty && summary.rejectsFromMerges.isEmpty && summary.rejectsOutright.isEmpty {
+        let allRejects = summary.rejectsFromBursts + summary.rejectsFromMerges + summary.rejectsOutright
+        if allRejects.isEmpty {
             noteText("No rejects today.")
         } else {
+            Button {
+                rescueLaunch = RejectRescueLaunch(frames: allRejects, startIndex: 0)
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                        .font(.subheadline.weight(.semibold))
+                    Text("Review \(allRejects.count) reject\(allRejects.count == 1 ? "" : "s") large")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer(minLength: 0)
+                    Text("Rescue")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 12)
+                .frame(minHeight: 44)
+                .background(CullStyle.panel, in: RoundedRectangle(cornerRadius: 12))
+                .contentShape(RoundedRectangle(cornerRadius: 12))
+            }
+            .buttonStyle(.plain)
+            .padding(.top, 14)
+
             if !summary.rejectsFromBursts.isEmpty {
                 sectionLabel("From bursts · similar frame kept")
-                rejectGrid(summary.rejectsFromBursts)
+                rejectGrid(summary.rejectsFromBursts, allRejects: allRejects)
             }
             if !summary.rejectsFromMerges.isEmpty {
                 sectionLabel("From HDR and panorama stacks")
-                rejectGrid(summary.rejectsFromMerges)
+                rejectGrid(summary.rejectsFromMerges, allRejects: allRejects)
             }
             if !summary.rejectsOutright.isEmpty {
                 sectionLabel("Rejected outright")
-                rejectGrid(summary.rejectsOutright)
+                rejectGrid(summary.rejectsOutright, allRejects: allRejects)
             }
         }
         if !summary.mergeSources.isEmpty {
@@ -150,6 +257,30 @@ struct CullReviewView: View {
             }
         }
         if !summary.isFinished { unflaggedSection(summary) }
+        if (summary.kept + summary.hero + summary.rejected) > 0 && summary.landed == 0 {
+            Button(role: .destructive) {
+                confirmsReset = true
+            } label: {
+                HStack {
+                    Spacer()
+                    if session.isResetting {
+                        ProgressView().tint(.red)
+                    } else {
+                        Label("Start this day over", systemImage: "arrow.counterclockwise")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    Spacer()
+                }
+                .frame(minHeight: 46)
+                .background(Color.red.opacity(0.14), in: RoundedRectangle(cornerRadius: 12))
+                .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color.red.opacity(0.4), lineWidth: 1))
+                .contentShape(RoundedRectangle(cornerRadius: 12))
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.red)
+            .disabled(session.isResetting || session.isSending)
+            .padding(.top, 20)
+        }
     }
 
     /// The photos the Unflagged tile counts.
@@ -179,19 +310,26 @@ struct CullReviewView: View {
         .padding(.top, 6)
     }
 
-    private func rejectGrid(_ frames: [Frame]) -> some View {
+    private func rejectGrid(_ frames: [Frame], allRejects: [Frame]) -> some View {
         grid {
             ForEach(frames) { frame in
                 Button { openCard(of: frame) } label: {
                     CullReviewThumb(frame: frame, label: nil, style: .rejected)
                 }
                 .buttonStyle(.plain)
+                .contextMenu {
+                    Button("View large / Rescue") {
+                        let start = allRejects.firstIndex(where: { $0.id == frame.id }) ?? 0
+                        rescueLaunch = RejectRescueLaunch(frames: allRejects, startIndex: start)
+                    }
+                    Button("Open card") { openCard(of: frame) }
+                }
                 .id(thumbID(frame.id))
             }
         }
     }
 
-    /// Back to the card of the stack this frame is in.
+    /// Back to the card (or picker on the tapped sub-frame) of the stack this frame is in.
     private func openCard(of frame: Frame) {
         if let index = session.stackIndex(of: frame.id) { session.open(stackAt: index, frameID: frame.id) }
     }
@@ -284,6 +422,269 @@ struct CullReviewView: View {
     }
 }
 
+/// Large reject review & rescue viewer (matching desktop `vLarge`): step through rejected photos
+/// large with `←`/`→` or horizontal swipe, inspect camera details, and tap Rescue to pull a photo
+/// back from the reject pile (`via: .rescue`).
+private struct CullRejectRescueView: View {
+    @Environment(AppServices.self) private var services
+    @Environment(\.dismiss) private var dismiss
+    let session: CullSessionModel
+    let frames: [Frame]
+    let onOpenCard: (Frame) -> Void
+    @State private var index: Int
+    @State private var dragOffset: CGFloat = 0
+    @State private var detailsFor: PhotoInfoTarget?
+
+    init(
+        session: CullSessionModel, frames: [Frame], startIndex: Int,
+        onOpenCard: @escaping (Frame) -> Void
+    ) {
+        self.session = session
+        self.frames = frames
+        self.onOpenCard = onOpenCard
+        let clamped = frames.isEmpty ? 0 : min(max(startIndex, 0), frames.count - 1)
+        _index = State(initialValue: clamped)
+    }
+
+    private var current: Frame? { frames.indices.contains(index) ? frames[index] : nil }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                if let frame = current {
+                    let decision = session.decisions[frame.id]
+                    let isRescued = decision?.flag == .pick
+                    ZStack {
+                        Color.black
+                        RescueLargePhoto(
+                            viewURL: rescueImageURL(for: frame, size: .view),
+                            thumbURL: rescueImageURL(for: frame, size: .thumb))
+                            .id(frame.id)
+                            .offset(x: dragOffset)
+                            .gesture(swipeGesture)
+                        if isRescued {
+                            Text("Rescued")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(.black)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(Color.green, in: Capsule())
+                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                                .padding(12)
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .clipped()
+                    .overlay(alignment: .bottom) {
+                        CullToastView(session: session)
+                            .padding(.horizontal, 12)
+                            .padding(.bottom, 8)
+                    }
+
+                    VStack(spacing: 8) {
+                        HStack(spacing: 4) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(frame.file)
+                                    .font(.system(.caption, design: .monospaced).weight(.semibold))
+                                    .foregroundStyle(.white)
+                                    .lineLimit(1)
+                                if let note = decision?.note, !note.isEmpty {
+                                    Text(note)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                            }
+                            Spacer(minLength: 4)
+                            PhotoInfoButton {
+                                detailsFor = PhotoInfoTarget(id: frame.id, file: frame.file)
+                            }
+                            .foregroundStyle(.secondary)
+                        }
+                        .padding(.horizontal, 14)
+
+                        HStack(spacing: 8) {
+                            Button { step(-1) } label: {
+                                Image(systemName: "chevron.left")
+                                    .font(.body.weight(.semibold))
+                                    .frame(width: 50, height: 50)
+                                    .background(Color(.systemGray5), in: RoundedRectangle(cornerRadius: 14))
+                            }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(.white)
+                            .disabled(index == 0)
+                            .opacity(index == 0 ? 0.35 : 1)
+                            .accessibilityLabel("Previous reject")
+
+                            Button {
+                                if isRescued {
+                                    onOpenCard(frame)
+                                } else {
+                                    session.rescue(frameID: frame.id)
+                                    advanceToNextRejected()
+                                }
+                            } label: {
+                                Label(
+                                    isRescued ? "Rescued · Open card" : "Rescue",
+                                    systemImage: isRescued ? "checkmark.circle.fill" : "arrow.uturn.up")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(isRescued ? Color.green : Color.black)
+                                    .frame(maxWidth: .infinity, minHeight: 50)
+                                    .background(
+                                        isRescued ? Color.green.opacity(0.22) : Color.green,
+                                        in: RoundedRectangle(cornerRadius: 14))
+                                    .overlay {
+                                        if isRescued {
+                                            RoundedRectangle(cornerRadius: 14)
+                                                .strokeBorder(Color.green, lineWidth: 1.5)
+                                        }
+                                    }
+                            }
+                            .buttonStyle(.plain)
+
+                            Button { step(1) } label: {
+                                Image(systemName: "chevron.right")
+                                    .font(.body.weight(.semibold))
+                                    .frame(width: 50, height: 50)
+                                    .background(Color(.systemGray5), in: RoundedRectangle(cornerRadius: 14))
+                            }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(.white)
+                            .disabled(index >= frames.count - 1)
+                            .opacity(index >= frames.count - 1 ? 0.35 : 1)
+                            .accessibilityLabel("Next reject")
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.bottom, 8)
+                    }
+                    .padding(.top, 6)
+                    .background(Color.black)
+                }
+            }
+            .background(Color.black)
+            .navigationTitle(frames.isEmpty ? "Rejects" : "Reject \(index + 1) of \(frames.count)")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    if let frame = current {
+                        Button("Open card") { onOpenCard(frame) }
+                    }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+        .task(id: index) { await prefetchNeighbours() }
+        .sheet(item: $detailsFor) { PhotoInfoSheet(target: $0) }
+    }
+
+    private var swipeGesture: some Gesture {
+        DragGesture(minimumDistance: 12)
+            .onChanged { value in
+                let dx = value.translation.width, dy = value.translation.height
+                guard abs(dx) > abs(dy) else { return }
+                let atStart = index == 0 && dx > 0
+                let atEnd = index >= frames.count - 1 && dx < 0
+                dragOffset = (atStart || atEnd) ? dx * 0.25 : dx * 0.8
+            }
+            .onEnded { value in
+                let dx = value.translation.width, dy = value.translation.height
+                let predicted = value.predictedEndTranslation.width
+                if abs(dx) > abs(dy), (abs(dx) > 45 || abs(predicted) > 120) {
+                    let delta = dx < 0 ? 1 : -1
+                    if frames.indices.contains(index + delta) {
+                        step(delta)
+                        dragOffset = 0
+                        return
+                    }
+                }
+                withAnimation(.spring(duration: 0.22)) { dragOffset = 0 }
+            }
+    }
+
+    private func step(_ delta: Int) {
+        let next = min(max(index + delta, 0), max(0, frames.count - 1))
+        guard next != index else { return }
+        withAnimation(.easeOut(duration: 0.14)) { index = next }
+    }
+
+    private func advanceToNextRejected() {
+        for candidate in (index + 1)..<frames.count {
+            if session.decisions[frames[candidate].id]?.flag == .reject {
+                step(candidate - index)
+                return
+            }
+        }
+    }
+
+    private func rescueImageURL(for frame: Frame, size: ImageSize) -> URL {
+        let stack = session.stackIndex(of: frame.id).map { session.stacks[$0] }
+        let merged = stack?.merged
+        let pano = merged?.id == frame.id ? merged?.pano?.revision : nil
+        let hdr: String?
+        if size == .view, let merged, merged.kind == "hdr",
+           let key = merged.hdrValue?.inspection?.key,
+           merged.id == frame.id || merged.hdrValue?.baseID == frame.id {
+            hdr = key
+        } else {
+            hdr = nil
+        }
+        return services.client.imageURL(id: frame.id, size: size, hdr: hdr, pano: pano)
+    }
+
+    private func prefetchNeighbours() async {
+        do { try await Task.sleep(for: .milliseconds(80)) } catch { return }
+        let loader = services.loader
+        for neighbor in [index + 1, index - 1] where frames.indices.contains(neighbor) {
+            let url = rescueImageURL(for: frames[neighbor], size: .view)
+            _ = await ImagePipeline.load(url, maxPixel: ImagePixels.view, loader: loader)
+        }
+    }
+}
+
+private struct RescueLargePhoto: View {
+    @Environment(AppServices.self) private var services
+    let viewURL: URL
+    let thumbURL: URL
+    @State private var image: UIImage?
+
+    init(viewURL: URL, thumbURL: URL) {
+        self.viewURL = viewURL
+        self.thumbURL = thumbURL
+        _image = State(
+            initialValue: DecodedImageCache.shared.image(for: viewURL, maxPixel: ImagePixels.view)
+                ?? DecodedImageCache.shared.image(for: thumbURL, maxPixel: ImagePixels.thumb))
+    }
+
+    var body: some View {
+        ZStack {
+            if let image {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFit()
+            } else {
+                ProgressView().tint(.white)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .task {
+            if DecodedImageCache.shared.image(for: viewURL, maxPixel: ImagePixels.view) != nil { return }
+            if image == nil,
+               let thumb = await ImagePipeline.load(thumbURL, maxPixel: ImagePixels.thumb, loader: services.loader),
+               !Task.isCancelled, image == nil {
+                image = thumb.image
+            }
+            if let full = await ImagePipeline.load(viewURL, maxPixel: ImagePixels.view, loader: services.loader),
+               !Task.isCancelled {
+                image = full.image
+            }
+        }
+    }
+}
+
 /// A number over a word: how many frames were kept, rejected and so on.
 private struct CullCountTile: View {
     let value: Int
@@ -311,7 +712,7 @@ private struct CullCountTile: View {
 /// won shows what that flag was. An undecided frame has no mark.
 private struct CullReviewThumb: View {
     enum Style {
-        case kept, rejected, won, unflagged, source
+        case kept, dropTarget, rejected, won, unflagged, source
     }
 
     @Environment(AppServices.self) private var services
@@ -333,6 +734,13 @@ private struct CullReviewThumb: View {
                         .foregroundStyle(Color.black)
                         .padding(4)
                         .background(Color.green, in: Circle())
+                        .padding(3)
+                } else if style == .dropTarget {
+                    Image(systemName: "minus")
+                        .font(.system(.caption2, weight: .heavy))
+                        .foregroundStyle(Color.black)
+                        .padding(4)
+                        .background(Color.yellow, in: Circle())
                         .padding(3)
                 } else if style == .rejected {
                     Image(systemName: "xmark")
@@ -362,13 +770,13 @@ private struct CullReviewThumb: View {
             .clipShape(RoundedRectangle(cornerRadius: 4))
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(accessibilityText)
-            .accessibilityHint("Opens its card")
+            .accessibilityHint(style == .dropTarget ? "Drops this stack to trim over budget" : "Opens its card")
             .accessibilityAddTraits(.isButton)
     }
 
     private var accessibilityText: String {
         switch style {
-        case .kept: "\(frame.file), kept" + (label.map { ", \($0)" } ?? "")
+        case .kept, .dropTarget: "\(frame.file), kept" + (label.map { ", \($0)" } ?? "")
         case .rejected: "\(frame.file), rejected"
         case .won: "\(frame.file), \(label ?? "your Lightroom flag won")"
         case .source: "\(frame.file), merge source"

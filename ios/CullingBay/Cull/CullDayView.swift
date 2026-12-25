@@ -1,5 +1,6 @@
 import CullingBayCore
 import SwiftUI
+import UIKit
 
 /// One opened day: the cards while stacks are open, the review when they are done, the burst
 /// picker over a card, and the 1:1 focus check over a card or the picker. Which one shows is
@@ -70,7 +71,12 @@ struct CullDayView: View {
             case .hero: .success
             case .rejected: .impact(flexibility: .rigid, intensity: 0.8)
             case .undone: .warning
-            case nil: nil
+            case .untagged, nil: nil
+            }
+        }
+        .onChange(of: session.feedback) { _, new in
+            if new?.kind == .untagged {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
             }
         }
     }

@@ -68,6 +68,41 @@ struct OfflineTransportTests {
         #expect(response.statusCode == 415)
     }
 
+    @Test func anHDRImageTriesNetworkFirstAndFallsBackToSavedViewOffline() async throws {
+        let root = TempRoot()
+        let store = root.store()
+        try store.writeImage(Data("saved-view".utf8), kind: .view, id: 5)
+        let onlineBase = network(body: "hdr-render")
+        let (onlineData, onlineResp) = try await transport(onlineBase, store)
+            .send(getRequest("/m/api/img/5?s=view&hdr=rev1"))
+        #expect(onlineData == Data("hdr-render".utf8))
+        #expect(onlineResp.value(forHTTPHeaderField: OfflineTransport.offlineHeader) == nil)
+        #expect(await onlineBase.requests.count == 1)
+
+        let (offlineData, offlineResp) = try await transport(network(fails: true), store)
+            .send(getRequest("/m/api/img/5?s=view&hdr=rev1"))
+        #expect(offlineData == Data("saved-view".utf8))
+        #expect(offlineResp.statusCode == 200)
+        #expect(offlineResp.value(forHTTPHeaderField: OfflineTransport.offlineHeader) == "1")
+
+        // An HTTP error passes through rather than serving the fallback.
+        let (_, errResp) = try await transport(network(status: 404, body: #"{"error":"missing"}"#), store)
+            .send(getRequest("/m/api/img/5?s=view&hdr=rev1"))
+        #expect(errResp.statusCode == 404)
+
+        // Cancellation does not serve the fallback.
+        let cancelled = FakeTransport { _, _ in throw CancellationError() }
+        await #expect(throws: CancellationError.self) {
+            _ = try await transport(cancelled, store).send(getRequest("/m/api/img/5?s=view&hdr=rev1"))
+        }
+
+        // An EV-shifted preview never falls back to the 0 EV cached copy.
+        await #expect(throws: CullingBayError.self) {
+            _ = try await transport(network(fails: true), store)
+                .send(getRequest("/m/api/img/5?s=view&hdr=rev1&ev=-2.0"))
+        }
+    }
+
     // MARK: Days and a day: network first
 
     @Test func aGoodDaysAnswerIsSavedAndPassedOn() async throws {

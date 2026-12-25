@@ -41,10 +41,10 @@ struct CullDayRowView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             // Until the PC has the taps, that is the news, whatever else the row would say; the
-            // percent, which counts them, stays above it.
+            // percent and any Lightroom conflict warning stay visible above it.
             if pendingTaps > 0 {
                 VStack(alignment: .trailing, spacing: 4) {
-                    if let tag = row.tag, tag.style == .normal { CullTagView(tag: tag) }
+                    if let tag = row.tag, tag.style == .normal || tag.style == .warn { CullTagView(tag: tag) }
                     CullPhoneTagView(count: pendingTaps)
                 }
             } else if let tag = row.tag {

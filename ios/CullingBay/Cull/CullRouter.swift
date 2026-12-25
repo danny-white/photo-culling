@@ -23,6 +23,8 @@ final class CullRouter {
     }
 
     var isDayOpen: Bool { !path.isEmpty }
+    /// Bumped when a deep link arrives so any presented Cull sheet/modal dismisses cleanly.
+    var dismissModalsToken = 0
 
     /// Opens a day. A second tap on the same row while it is opening does nothing.
     func open(_ day: String, match: CullMatch? = nil, services: AppServices) {

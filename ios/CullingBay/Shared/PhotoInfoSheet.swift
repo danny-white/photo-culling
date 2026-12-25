@@ -46,6 +46,7 @@ struct PhotoInfoSheet: View {
     /// The face "This is…" was chosen for, and the person who already has the name typed for it.
     @State private var assigning: PhotoFace?
     @State private var assigningTaken: (face: PhotoFace, existing: Person)?
+    @State private var showsFindInLightroom = false
 
     private enum Phase {
         case loading
@@ -64,6 +65,7 @@ struct PhotoInfoSheet: View {
                     }
                 }
         }
+        .preferredColorScheme(.dark)
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
         .task(id: attempt) { await load() }
@@ -76,6 +78,11 @@ struct PhotoInfoSheet: View {
             PersonPickerSheet(title: "Who is this?", allowsNew: true, services: services) { choice in
                 assign(face, choice)
             }
+            .preferredColorScheme(.dark)
+        }
+        .sheet(isPresented: $showsFindInLightroom) {
+            FindInLightroomSheet(subject: .library(id: target.id), client: services.client)
+                .preferredColorScheme(.dark)
         }
         .alert(
             "“\(assigningTaken?.existing.name ?? "")” is already someone",
@@ -102,6 +109,10 @@ struct PhotoInfoSheet: View {
                     .foregroundStyle(.secondary)
                 Button("Try again") { attempt += 1 }
                     .buttonStyle(.bordered)
+                Button { showsFindInLightroom = true } label: {
+                    Label("Find in Lightroom", systemImage: "magnifyingglass")
+                }
+                .buttonStyle(.bordered)
             }
             .padding(.horizontal, 24)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -123,6 +134,11 @@ struct PhotoInfoSheet: View {
                         .accessibilityHidden(true)
                         .listRowBackground(Color.clear)
                         .listRowInsets(EdgeInsets(top: 0, leading: 4, bottom: 0, trailing: 4))
+                }
+            }
+            Section {
+                Button { showsFindInLightroom = true } label: {
+                    Label("Find in Lightroom", systemImage: "magnifyingglass")
                 }
             }
             if let faces {

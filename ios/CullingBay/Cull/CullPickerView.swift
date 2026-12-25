@@ -14,10 +14,14 @@ struct CullPickerView: View {
         if let picker = session.picker {
             VStack(spacing: 0) {
                 CullDayHeader(
-                    title: picker.title, backTitle: "Cancel", backIcon: nil, onBack: { session.closePicker() }
+                    title: picker.title,
+                    backTitle: session.pickerReturnsToReview ? "Review" : "Cancel",
+                    backIcon: session.pickerReturnsToReview ? "chevron.left" : nil,
+                    onBack: { session.closePicker() }
                 ) {
                     Text(picker.subtitle)
                 }
+                .overlay(alignment: .trailing) { CullAFToggle().padding(.trailing, 8) }
                 CullOfflineBanner(queue: session.queue)
                 CullStripPicker(session: session, picker: picker)
                 footer(picker)
@@ -28,24 +32,24 @@ struct CullPickerView: View {
     private func footer(_ picker: CullPickerModel) -> some View {
         VStack(spacing: 8) {
             if let merged = picker.stack.merged {
+                let mergedOnlyOn = picker.frames.first.map { picker.selected == [$0.id] } ?? false
+                let keepBothOn = picker.selected == Set(picker.frames.map(\.id))
+                let allSourcesOn = picker.selected == Set(picker.frames.dropFirst().map(\.id))
                 HStack(spacing: 8) {
-                    Button("Merged only") { picker.selectMergedOnly() }
+                    presetButton("Merged only", isActive: mergedOnlyOn) { picker.selectMergedOnly() }
                     if merged.kind == "pano" {
-                        Button("Keep both") { picker.selectBoth() }
-                        Button("RAWs only") { picker.selectKeepAllSources() }
+                        presetButton("Keep both", isActive: keepBothOn) { picker.selectBoth() }
+                        presetButton("RAWs only", isActive: allSourcesOn) { picker.selectKeepAllSources() }
                     } else if let base = picker.baseIndex {
-                        Button("Base only") { picker.selectBaseOnly() }
-                            .overlay {
-                                if picker.selected == [picker.frames[base].id] {
-                                    RoundedRectangle(cornerRadius: 14).stroke(.green, lineWidth: 2)
-                                }
-                            }
-                        Button("All RAWs") { picker.selectKeepAllSources() }
+                        let baseOnlyOn = picker.selected == [picker.frames[base].id]
+                        presetButton("Base only", isActive: baseOnlyOn) { picker.selectBaseOnly() }
+                        presetButton("All RAWs", isActive: allSourcesOn) { picker.selectKeepAllSources() }
                     } else {
-                        Button("Keep all \(merged.sourceCount) RAWs") { picker.selectKeepAllSources() }
+                        presetButton("Keep all \(merged.sourceCount) RAWs", isActive: allSourcesOn) {
+                            picker.selectKeepAllSources()
+                        }
                     }
                 }
-                .buttonStyle(CullFooterStyle(isPrimary: false))
                 Button(picker.keepLabel) { session.keepPicked() }
                     .buttonStyle(CullFooterStyle(isPrimary: true))
             } else {
@@ -68,6 +72,27 @@ struct CullPickerView: View {
         .padding(.bottom, 8)
         // The labels grow with the text size, but not so far that the row breaks.
         .dynamicTypeSize(...DynamicTypeSize.accessibility2)
+    }
+
+    private func presetButton(_ title: String, isActive: Bool, action: @escaping () -> Void) -> some View {
+        Button {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            action()
+        } label: {
+            Text(title)
+        }
+        .buttonStyle(CullFooterStyle(isPrimary: false))
+        .overlay {
+            if isActive {
+                RoundedRectangle(cornerRadius: 14)
+                    .fill(Color.green.opacity(0.16))
+                    .allowsHitTesting(false)
+                RoundedRectangle(cornerRadius: 14)
+                    .strokeBorder(Color.green, lineWidth: 2)
+                    .allowsHitTesting(false)
+            }
+        }
+        .accessibilityAddTraits(isActive ? .isSelected : [])
     }
 }
 
@@ -145,14 +170,7 @@ private struct CullStripPicker: View {
                         }
                     }
                     .overlay(alignment: .bottom) {
-                        if let mergeLabel {
-                            Text(mergeLabel)
-                                .font(.caption2.bold())
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 5)
-                                .background(.black.opacity(0.8), in: Capsule())
-                                .padding(.bottom, 4)
-                        } else if evLabel == nil && item.isSharpest {
+                        if mergeLabel == nil && evLabel == nil && item.isSharpest {
                             Circle().fill(Color.yellow).frame(width: 5, height: 5).offset(y: 10)
                         }
                     }
@@ -188,7 +206,10 @@ private struct CullStripPicker: View {
     private var stars: some View {
         HStack(spacing: 6) {
             ForEach(1...5, id: \.self) { stars in
-                Button { picker.rate(stars: stars) } label: {
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    picker.rate(stars: stars)
+                } label: {
                     Image(systemName: "star.fill")
                         .font(.body)
                         .foregroundStyle(stars <= picker.viewedStars ? Color.yellow : Color.secondary)
@@ -215,7 +236,10 @@ private struct CullStripPicker: View {
         do { try await Task.sleep(for: .milliseconds(80)) } catch { return }
         let client = services.client, loader = services.loader
         for index in [picker.viewIndex + 1, picker.viewIndex - 1] where picker.frames.indices.contains(index) {
-            let url = client.imageURL(id: picker.frames[index].id, size: .view, pano: index == 0 ? picker.stack.merged?.pano?.revision : nil)
+            let url = client.imageURL(
+                id: picker.frames[index].id, size: .view,
+                hdr: picker.hdrKey(for: index),
+                pano: index == 0 ? picker.stack.merged?.pano?.revision : nil)
             _ = await ImagePipeline.load(url, maxPixel: ImagePixels.view, loader: loader)
         }
     }
@@ -225,6 +249,7 @@ private struct CullStripPicker: View {
 /// focus, the tick at the corner to keep it.
 private struct CullStripMain: View {
     @Environment(AppServices.self) private var services
+    @Environment(CullRouter.self) private var router
     let session: CullSessionModel
     let picker: CullPickerModel
     /// The photo the (i) sheet is open for: the frame on the big picture when the button was tapped.
@@ -237,17 +262,27 @@ private struct CullStripMain: View {
             // A new page for each frame, so the one before is never seen under the next one's marks.
             CullStripPhoto(
                 session: session, picker: picker, frame: item.frame,
-                viewURL: services.client.imageURL(id: item.id, size: .view, pano: item.index == 0 ? picker.stack.merged?.pano?.revision : nil),
-                thumbURL: services.client.imageURL(id: item.id, size: .thumb, pano: item.index == 0 ? picker.stack.merged?.pano?.revision : nil)
+                viewURL: services.client.imageURL(
+                    id: item.id, size: .view,
+                    hdr: picker.hdrKey(for: item.index),
+                    pano: item.index == 0 ? picker.stack.merged?.pano?.revision : nil),
+                thumbURL: services.client.imageURL(
+                    id: item.id, size: .thumb,
+                    pano: item.index == 0 ? picker.stack.merged?.pano?.revision : nil)
             ).id(item.id)
             overlays(item)
         }
         .clipped()
         .sheet(item: $detailsFor) { PhotoInfoSheet(target: $0) }
+        .onChange(of: router.dismissModalsToken) { _, _ in detailsFor = nil }
     }
 
     private func overlays(_ item: CullPickerFrame) -> some View {
         ZStack {
+            LinearGradient(colors: [.clear, .black.opacity(0.75)], startPoint: .top, endPoint: .bottom)
+                .frame(height: 68)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                .allowsHitTesting(false)
             // The badges and the label let touches through to the photo; only the (i) button beside
             // the label takes one.
             VStack(alignment: .leading, spacing: 4) {
@@ -257,10 +292,10 @@ private struct CullStripMain: View {
                 HStack(spacing: 0) {
                     Text(CullFormat.stem(item.frame.file) + (item.frame.evLabel.map { " · \($0)" } ?? "") + " · \(item.index + 1)/\(picker.frames.count)")
                         .font(.system(.caption2, design: .monospaced))
-                        .foregroundStyle(Color.white.opacity(0.85))
+                        .foregroundStyle(Color.white.opacity(0.92))
                         .allowsHitTesting(false)
                     PhotoInfoButton { detailsFor = PhotoInfoTarget(id: item.id, file: item.frame.file) }
-                        .foregroundStyle(Color.white.opacity(0.85))
+                        .foregroundStyle(Color.white.opacity(0.92))
                 }
                 // The button's 44 pt would lift the label; this keeps the label where it was.
                 .padding(.vertical, -14)
@@ -282,7 +317,10 @@ private struct CullStripMain: View {
 
     private func tick(_ item: CullPickerFrame) -> some View {
         let on = picker.isTicked(item.id)
-        return Button { picker.tick() } label: {
+        return Button {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            picker.tick()
+        } label: {
             Image(systemName: "checkmark")
                 .font(.system(size: 22, weight: .heavy))
                 .foregroundStyle(on ? Color.black : Color.clear)
@@ -308,6 +346,7 @@ private struct CullStripPhoto: View {
     let thumbURL: URL
     @State private var image: UIImage?
     @State private var loadFailed = false
+    @State private var dragOffset: CGFloat = 0
 
     init(session: CullSessionModel, picker: CullPickerModel, frame: Frame, viewURL: URL, thumbURL: URL) {
         self.session = session
@@ -340,6 +379,7 @@ private struct CullStripPhoto: View {
                 }
             }
             .frame(width: geometry.size.width, height: geometry.size.height)
+            .offset(x: dragOffset)
             .contentShape(Rectangle())
             .gesture(
                 SpatialTapGesture(count: 2).onEnded { value in
@@ -348,6 +388,7 @@ private struct CullStripPhoto: View {
             )
             .simultaneousGesture(swipe)
         }
+        .onChange(of: picker.viewIndex) { _, _ in dragOffset = 0 }
         .task { await load() }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(frame.file + ", \(picker.viewIndex + 1) of \(picker.frames.count)")
@@ -362,13 +403,30 @@ private struct CullStripPhoto: View {
         }
     }
 
-    /// A sideways swipe of 50 pt or more looks at the next frame (left) or the one before (right).
+    /// Smooth horizontal swipe tracking with edge resistance to step between frames.
     private var swipe: some Gesture {
-        DragGesture(minimumDistance: 20)
+        DragGesture(minimumDistance: 12)
+            .onChanged { value in
+                let dx = value.translation.width, dy = value.translation.height
+                guard abs(dx) > abs(dy) else { return }
+                let atStart = picker.viewIndex == 0 && dx > 0
+                let atEnd = picker.viewIndex == picker.frames.count - 1 && dx < 0
+                dragOffset = (atStart || atEnd) ? dx * 0.25 : dx * 0.8
+            }
             .onEnded { value in
                 let dx = value.translation.width, dy = value.translation.height
-                guard abs(dx) > 50, abs(dx) > abs(dy) else { return }
-                picker.step(dx < 0 ? 1 : -1)
+                let predicted = value.predictedEndTranslation.width
+                if abs(dx) > abs(dy), (abs(dx) > 45 || abs(predicted) > 120) {
+                    let delta = dx < 0 ? 1 : -1
+                    if picker.frames.indices.contains(picker.viewIndex + delta) {
+                        withAnimation(.easeOut(duration: 0.14)) {
+                            picker.step(delta)
+                        }
+                        dragOffset = 0
+                        return
+                    }
+                }
+                withAnimation(.spring(duration: 0.22)) { dragOffset = 0 }
             }
     }
 

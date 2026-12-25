@@ -179,6 +179,10 @@ enum CullPreferences {
     /// Settings (Danny found the yellow box distracting). The 1:1 focus check still opens at the
     /// AF point either way.
     static let showAFPoint = "cullShowAFPoint"
+    /// Which years are expanded in `CullDaysView`.
+    static let openYears = "cullOpenYears"
+    /// Date vs. Place grouping in `CullDaysView`.
+    static let daysGrouping = "cullDaysGrouping"
 }
 
 /// The AF button at the top right of a card, as on the web: shows or hides the AF box. Yellow

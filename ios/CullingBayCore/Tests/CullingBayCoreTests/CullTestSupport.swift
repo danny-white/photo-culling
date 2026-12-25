@@ -120,6 +120,8 @@ final class CullServer: Sendable {
             key = "PUT progress"
         } else if path.hasSuffix("/send") {
             key = "POST send"
+        } else if path.hasSuffix("/reset") {
+            key = "POST reset"
         } else {
             key = method + " " + path
         }
@@ -138,6 +140,8 @@ final class CullServer: Sendable {
             reply = Reply(body: day)
         } else if key == "POST send" {
             reply = Reply(body: #"{"ok":true,"queued":0,"file_rows":0}"#)
+        } else if key == "POST reset" {
+            reply = Reply(body: #"{"ok":true,"cleared":0,"withdrawn":0}"#)
         } else if key == "GET /m/api/warm" {
             reply = Reply(status: 204, body: "")
         } else {

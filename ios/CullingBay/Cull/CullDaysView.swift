@@ -6,13 +6,19 @@ import SwiftUI
 struct CullDaysView: View {
     @Environment(AppServices.self) private var services
     @Environment(CullRouter.self) private var router
-    @Environment(\.openURL) private var openURL
 
     private var model: CullDaysModel { services.cullDays }
+    @AppStorage(CullPreferences.daysGrouping) private var groupingRaw = CullDaysModel.Grouping.date.rawValue
     @State private var sendAll: CullSendAllLaunch?
     @State private var openingSendAll = false
     /// The row a day was opened from, so the list can come back to it (see `scrollBack`).
     @State private var openedFrom: OpenedFrom?
+    @State private var openPlaces: Set<String> = []
+    @State private var initializedPlaces = false
+
+    private var grouping: CullDaysModel.Grouping {
+        CullDaysModel.Grouping(rawValue: groupingRaw) ?? .date
+    }
 
     private struct OpenedFrom {
         let day: String
@@ -23,6 +29,10 @@ struct CullDaysView: View {
     private struct RowID: Hashable {
         let section: CullDaysModel.ListSection?
         let day: String
+    }
+
+    private struct YearHeaderID: Hashable {
+        let year: String
     }
 
     private static let topID = "days-top"
@@ -38,7 +48,7 @@ struct CullDaysView: View {
                     if showsUnreachable {
                         UnreachableBanner(hasSavedDays: OfflinePreferences.isEnabled)
                     }
-                    content
+                    content(proxy: proxy)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 12)
@@ -51,6 +61,10 @@ struct CullDaysView: View {
             }
             .task {
                 await days.load()
+                if !initializedPlaces && !days.places.isEmpty {
+                    openPlaces = Set(days.places.prefix(3).map(\.name))
+                    initializedPlaces = true
+                }
                 await scrollBack(proxy)
                 if LaunchOptions.openSendAll && sendAll == nil { openSendAll() }
             }
@@ -72,10 +86,21 @@ struct CullDaysView: View {
                 }
             }
             ToolbarItem(placement: .topBarTrailing) {
-                // The web version stays reachable (decision N6).
-                Button { openURL(services.serverURL.appending(path: "m/")) } label: {
-                    Label("Open in Safari", systemImage: "safari")
+                Picker("Group by", selection: $groupingRaw) {
+                    Text("Date").tag(CullDaysModel.Grouping.date.rawValue)
+                    Text("Place").tag(CullDaysModel.Grouping.place.rawValue)
                 }
+                .pickerStyle(.segmented)
+                .frame(width: 128)
+            }
+        }
+        .onChange(of: router.dismissModalsToken) { _, _ in
+            sendAll = nil
+        }
+        .onChange(of: days.places.count) { _, _ in
+            if !initializedPlaces && !days.places.isEmpty {
+                openPlaces = Set(days.places.prefix(3).map(\.name))
+                initializedPlaces = true
             }
         }
         .sheet(item: $sendAll) { launch in
@@ -163,7 +188,7 @@ struct CullDaysView: View {
     // MARK: Phases
 
     @ViewBuilder
-    private var content: some View {
+    private func content(proxy: ScrollViewProxy) -> some View {
         switch model.phase {
         case .idle, .loading:
             ProgressView("Loading…")
@@ -181,36 +206,109 @@ struct CullDaysView: View {
             if model.isShowingSearch {
                 searchResults
             } else {
-                loaded
+                loaded(proxy: proxy)
             }
         }
     }
 
     @ViewBuilder
-    private var loaded: some View {
+    private func loaded(proxy: ScrollViewProxy) -> some View {
         if let problem = model.refreshError {
             Text(problem)
                 .font(.footnote)
                 .foregroundStyle(.secondary)
                 .padding(.vertical, 6)
         }
+        if grouping == .date && model.years.count > 1 {
+            yearJumpBar(proxy: proxy)
+        }
         sendAllRow
         if !model.inProgress.isEmpty {
             sectionLabel("In progress")
             rows(model.inProgress, in: .inProgress)
         }
-        if !model.onThisDay.isEmpty {
-            sectionLabel("On this day · earlier years")
-            rows(model.onThisDay, in: .onThisDay)
+        if grouping == .date {
+            if !model.onThisDay.isEmpty {
+                sectionLabel("On this day · earlier years")
+                rows(model.onThisDay, in: .onThisDay)
+            }
+            ForEach(model.years) { year in
+                yearSection(year)
+            }
+        } else {
+            ForEach(model.places) { group in
+                placeSection(group)
+            }
         }
-        ForEach(model.years) { year in
-            yearSection(year)
-        }
-        if model.inProgress.isEmpty && model.onThisDay.isEmpty && model.years.isEmpty {
+        if model.inProgress.isEmpty && model.onThisDay.isEmpty && model.years.isEmpty && model.places.isEmpty {
             Text("No days found.")
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity)
                 .padding(.top, 60)
+        }
+    }
+
+    private func yearJumpBar(proxy: ScrollViewProxy) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(model.years) { year in
+                    let isOpen = model.isYearOpen(year.year)
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.25)) {
+                            model.openYear(year.year)
+                            proxy.scrollTo(YearHeaderID(year: year.year), anchor: .top)
+                        }
+                    } label: {
+                        Text(year.year)
+                            .font(.caption.weight(.semibold))
+                            .monospacedDigit()
+                            .foregroundStyle(isOpen ? Color.white : Color.primary)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(
+                                isOpen ? Color.accentColor : Color(.secondarySystemBackground),
+                                in: Capsule()
+                            )
+                            .frame(minHeight: 36)
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Jump to \(year.year)")
+                }
+            }
+            .padding(.vertical, 6)
+        }
+    }
+
+    private func placeSection(_ group: CullPlaceGroup) -> some View {
+        let open = openPlaces.contains(group.name)
+        return VStack(alignment: .leading, spacing: 0) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    if !openPlaces.insert(group.name).inserted { openPlaces.remove(group.name) }
+                }
+            } label: {
+                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                    Text(group.name)
+                        .font(.title3.weight(.bold))
+                        .lineLimit(1)
+                    Text(group.subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
+                    Image(systemName: open ? "minus" : "plus").foregroundStyle(.secondary)
+                }
+                .padding(.vertical, 10)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityValue(open ? "Open" : "Closed")
+            Divider()
+            if open {
+                Color.clear.frame(height: 8)
+                rows(group.rows, in: .place(group.name))
+            }
         }
     }
 
@@ -270,6 +368,7 @@ struct CullDaysView: View {
             }
             .buttonStyle(.plain)
             .accessibilityValue(open ? "Open" : "Closed")
+            .id(YearHeaderID(year: year.year))
             Divider()
             if open {
                 ForEach(year.months) { month in

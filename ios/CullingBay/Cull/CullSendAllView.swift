@@ -44,8 +44,10 @@ struct CullSendAllView: View {
             .navigationTitle("Send to Lightroom")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button(model.didSend ? "Done" : "Cancel") { dismiss() }
+                if !model.didSend {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Cancel") { dismiss() }
+                    }
                 }
                 if !model.isEmpty && !model.didSend {
                     ToolbarItem(placement: .primaryAction) {

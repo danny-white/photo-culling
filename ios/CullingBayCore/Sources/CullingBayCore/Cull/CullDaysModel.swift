@@ -90,6 +90,17 @@ public struct CullYear: Sendable, Hashable, Identifiable {
     public var id: String { year }
 }
 
+/// One place group in the Place view of the day list.
+public struct CullPlaceGroup: Sendable, Hashable, Identifiable {
+    /// Place name (such as `greenwood, washington`) or `No location`.
+    public let name: String
+    /// `5 days · 1,234 frames · 2 done`.
+    public let subtitle: String
+    public let rows: [CullDayRow]
+
+    public var id: String { name }
+}
+
 /// The days a search found, in the order the server ranked them.
 public struct CullSearchResult: Sendable, Hashable {
     /// The trimmed query this answers.
@@ -114,6 +125,11 @@ public final class CullDaysModel {
         case failed(String)
     }
 
+    public enum Grouping: String, CaseIterable, Sendable, Hashable {
+        case date
+        case place
+    }
+
     public private(set) var phase: Phase = .idle
     /// Days started but not finished, newest first.
     public private(set) var inProgress: [CullDayRow] = []
@@ -121,6 +137,8 @@ public final class CullDaysModel {
     public private(set) var onThisDay: [CullDayRow] = []
     /// The rest, by year and then month, in the order the server lists them.
     public private(set) var years: [CullYear] = []
+    /// The rest, grouped by place (most days first, `No location` last).
+    public private(set) var places: [CullPlaceGroup] = []
     /// Years that are open. The newest starts open; keep it between launches if you like.
     public private(set) var openYears: Set<String>
     /// Why the last `refresh()` failed while an earlier result is still on screen; nil otherwise.
@@ -136,6 +154,7 @@ public final class CullDaysModel {
 
     @ObservationIgnored private let client: CullingBayClient
     @ObservationIgnored private let savedDecisions: @MainActor (String) -> Set<Int>?
+    @ObservationIgnored private let onOpenYearsChanged: (@MainActor (Set<String>) -> Void)?
     /// What the saved copy of each day says is decided, read once per days list.
     @ObservationIgnored private var savedDecided: [String: Set<Int>?] = [:]
     @ObservationIgnored private let now: () -> Date
@@ -160,10 +179,12 @@ public final class CullDaysModel {
         client: CullingBayClient, openYears: Set<String>? = nil,
         now: @escaping () -> Date = { Date() }, timeZone: TimeZone = .current,
         sleep: @escaping CullSleep = CullClock.system,
-        savedDecisions: @escaping @MainActor (String) -> Set<Int>? = { _ in nil }
+        savedDecisions: @escaping @MainActor (String) -> Set<Int>? = { _ in nil },
+        onOpenYearsChanged: (@MainActor (Set<String>) -> Void)? = nil
     ) {
         self.client = client
         self.savedDecisions = savedDecisions
+        self.onOpenYearsChanged = onOpenYearsChanged
         self.now = now
         self.timeZone = timeZone
         self.sleep = sleep
@@ -205,6 +226,14 @@ public final class CullDaysModel {
     public func toggleYear(_ year: String) {
         if !openYears.insert(year).inserted { openYears.remove(year) }
         hasOpenState = true
+        onOpenYearsChanged?(openYears)
+    }
+
+    /// Opens `year` if it is currently closed (used by the year jump pills bar).
+    public func openYear(_ year: String) {
+        let changed = openYears.insert(year).inserted
+        hasOpenState = true
+        if changed { onOpenYearsChanged?(openYears) }
     }
 
     // MARK: Coming back from a day
@@ -215,6 +244,8 @@ public final class CullDaysModel {
         case onThisDay
         /// The months of one year (`2026`).
         case year(String)
+        /// One place group (`greenwood, washington` or `No location`).
+        case place(String)
     }
 
     /// What the list should do when it comes back from a day.
@@ -244,6 +275,8 @@ public final class CullDaysModel {
         case .onThisDay: onThisDay.contains { $0.day.day == day }
         case .year(let year):
             years.first { $0.year == year }?.months.contains { $0.rows.contains { $0.day.day == day } } ?? false
+        case .place(let name):
+            places.first { $0.name == name }?.rows.contains { $0.day.day == day } ?? false
         }
     }
 
@@ -278,6 +311,7 @@ public final class CullDaysModel {
         let rest = list.filter { !($0.decided > 0 && !$0.finished) }
         onThisDay = earlierYears().map { row($0) }
         years = group(rest)
+        places = groupByPlace(rest)
         if !hasOpenState, let newest = years.first {
             openYears = [newest.year]
             hasOpenState = true
@@ -317,6 +351,38 @@ public final class CullDaysModel {
                     id: year + "/" + name)
             }
             return CullYear(year: year, subtitle: subtitle, months: months)
+        }
+    }
+
+    public static let noLocationName = "No location"
+
+    /// Groups days by place (first two comma-separated parts), sorted by most days first then
+    /// newest day first, with `No location` last.
+    private func groupByPlace(_ list: [Day]) -> [CullPlaceGroup] {
+        var buckets: [String: [Day]] = [:]
+        for day in list {
+            let key = day.place.flatMap(Self.placeLine) ?? Self.noLocationName
+            buckets[key, default: []].append(day)
+        }
+        let ordered = buckets.keys.sorted { lhs, rhs in
+            if lhs == Self.noLocationName { return false }
+            if rhs == Self.noLocationName { return true }
+            let leftDays = buckets[lhs] ?? []
+            let rightDays = buckets[rhs] ?? []
+            if leftDays.count != rightDays.count { return leftDays.count > rightDays.count }
+            let leftNewest = leftDays.map(\.lastTs).max() ?? 0
+            let rightNewest = rightDays.map(\.lastTs).max() ?? 0
+            if leftNewest != rightNewest { return leftNewest > rightNewest }
+            return lhs < rhs
+        }
+        return ordered.map { name in
+            let groupDays = buckets[name] ?? []
+            let frames = groupDays.reduce(0) { $0 + $1.frames }
+            let done = groupDays.filter { $0.finished || lightroomCulled($0) }.count
+            var subtitle = "\(groupDays.count) day" + (groupDays.count > 1 ? "s" : "")
+                + " · \(CullFormat.grouped(frames)) frames"
+            if done > 0 { subtitle += " · \(done) done" }
+            return CullPlaceGroup(name: name, subtitle: subtitle, rows: groupDays.map { row($0) })
         }
     }
 

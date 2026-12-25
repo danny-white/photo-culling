@@ -246,9 +246,16 @@ final class AppServices {
         let client = CullingBayClient(baseURL: url, transport: transport)
         // A day saved on the phone says which frames the PC had decided, so a tap that only
         // changes one of them is not counted twice in the Days list's bar.
-        let cullDays = CullDaysModel(client: client, savedDecisions: { day in
-            OfflinePreferences.isEnabled ? offlineStore.decidedFrames(in: day) : nil
-        })
+        let savedOpenYears = UserDefaults.standard.stringArray(forKey: CullPreferences.openYears).map(Set.init)
+        let cullDays = CullDaysModel(
+            client: client,
+            openYears: savedOpenYears,
+            savedDecisions: { day in
+                OfflinePreferences.isEnabled ? offlineStore.decidedFrames(in: day) : nil
+            },
+            onOpenYearsChanged: { years in
+                UserDefaults.standard.set(Array(years).sorted(), forKey: CullPreferences.openYears)
+            })
         let queue = CullWriteQueue(
             client: client, store: FileCullWriteStore(directory: cullStoreDirectory(for: url)),
             onSaved: { write, ack in

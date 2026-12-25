@@ -407,4 +407,26 @@ struct CullPickerModelTests {
         model.reject()
         #expect(try #require(model.card).keepLabel == "Keep")
     }
+
+    @Test func hdrKeyAppliesOnlyToMergedDNGAndBaseFrame() async throws {
+        let json = """
+        {"verdict":"worth","summary":"Check merge","base_id":2,
+         "inspection":{"key":"rev-hdr","recovered_pct":3.6,"shadow_pct":48.1,
+          "shadow_stops":2.6,"protected_pct":6.2,"remaining_pct":0,"excluded_count":0}}
+        """
+        let hv = try JSONDecoder().decode(CullHDRValue.self, from: Data(json.utf8))
+        let merged = CullMerged(
+            id: 99, file: "A-HDR.dng", kind: "hdr", staged: true, status: "ok", sourceCount: 3, hdrValue: hv)
+        let stack = Stack(
+            id: 0, kind: .bracket, lead: 99,
+            frames: [Frame(id: 99, file: "A-HDR.dng", isMerged: true), cullFrame(1), cullFrame(2), cullFrame(3)],
+            merged: merged)
+        let (model, _) = await open(cullDay([stack]))
+        model.openPicker()
+        let p = try picker(model)
+        #expect(p.hdrKey(for: 0) == "rev-hdr")
+        #expect(p.hdrKey(for: 1) == nil)
+        #expect(p.hdrKey(for: 2) == "rev-hdr")
+        #expect(p.hdrKey(for: 3) == nil)
+    }
 }

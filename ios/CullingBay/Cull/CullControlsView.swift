@@ -100,6 +100,8 @@ struct CullControlsView: View {
         }
     }
 
+    /// Fixed four-slot layout across single, burst, and merged cards so Reject stays pinned on the
+    /// far left and Keep / Choose stays pinned on the far right without shifting thumb muscle memory.
     @ViewBuilder
     private var controlButtons: some View {
         CullControlButton(
@@ -118,6 +120,11 @@ struct CullControlsView: View {
                 title: card.keepAllLabel, systemImage: "rectangle.stack", tint: .accentColor,
                 isOn: card.pressed.keepAll, isSuggested: card.suggestsKeepAll
             ) { session.tapKeepAll() }
+        } else {
+            CullControlButton(title: "1:1", systemImage: "magnifyingglass", tint: .secondary, isOn: false) {
+                session.openFocus()
+            }
+            .accessibilityLabel("Check focus at 1:1")
         }
         CullControlButton(
             title: card.keepLabel, systemImage: card.isBurst ? "rectangle.stack" : "checkmark", tint: .green,

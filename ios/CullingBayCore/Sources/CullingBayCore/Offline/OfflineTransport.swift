@@ -44,6 +44,19 @@ public struct OfflineTransport: HTTPTransport {
                 ]))
             }
             return try await base.send(request)
+        case .hdrImage(let kind, let id):
+            var attempt = request
+            attempt.timeoutInterval = Self.networkTimeout
+            do {
+                return try await base.send(attempt)
+            } catch {
+                if Task.isCancelled || error is CancellationError { throw error }
+                guard let data = store.readImage(kind, id: id) else { throw error }
+                return (data, try Self.response(for: request, headers: [
+                    "Content-Type": "image/jpeg", "Content-Length": String(data.count),
+                    Self.offlineHeader: "1",
+                ]))
+            }
         case .days:
             let revision = store.daysRevision
             return try await networkFirst(
@@ -97,6 +110,7 @@ public struct OfflineTransport: HTTPTransport {
         case days
         case day(String)
         case image(OfflineImageKind, Int)
+        case hdrImage(OfflineImageKind, Int)
 
         init?(_ url: URL) {
             let path = url.path
@@ -105,14 +119,19 @@ public struct OfflineTransport: HTTPTransport {
             if rest == "days" {
                 self = .days
             } else if rest.hasPrefix("img/") {
-                // Saved previews are ordinary camera renders, never a revision-matched pair.
-                if URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.contains(where: { $0.name == "hdr" }) == true { return nil }
+                let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+                // EV-shifted inspection previews are never interchangeable with the 0 EV cached copy.
+                if items.contains(where: { $0.name == "ev" }) { return nil }
                 guard let id = Int(rest.dropFirst("img/".count)),
-                      let size = URLComponents(url: url, resolvingAgainstBaseURL: false)?
-                          .queryItems?.first(where: { $0.name == "s" })?.value,
+                      let size = items.first(where: { $0.name == "s" })?.value,
                       let kind = OfflineImageKind(rawValue: size), kind != .af
                 else { return nil }
-                self = .image(kind, id)
+                // Revision-matched HDR previews try the PC first and fall back to the saved copy offline.
+                if items.contains(where: { $0.name == "hdr" }) {
+                    self = .hdrImage(kind, id)
+                } else {
+                    self = .image(kind, id)
+                }
             } else if rest.hasPrefix("day/"), rest.count > "day/".count {
                 self = .day(String(rest.dropFirst("day/".count)))
             } else {

@@ -15,6 +15,7 @@ struct CullFocusView: View {
     /// being left can still be read for linked zoom as it steps.
     @State private var zoom = ViewerZoomModel()
     @State private var showSeams = false
+    @State private var seamIndex = -1
     private var pano: PanoramaReview? {
         guard let merged = session.currentStack?.merged, focus.frame.id == merged.id else { return nil }
         return merged.pano
@@ -25,6 +26,11 @@ struct CullFocusView: View {
     @State private var launchSteps = LaunchOptions.focusSteps
     /// Exposure shift in stops for 1:1 RAW highlight/shadow inspection (`-2`, `0`, `+2.5`).
     @State private var evShift: Double
+    /// Dedicated Hold Base press-and-hold state so 1-finger 1:1 panning never misfires compare.
+    @GestureState private var isHoldingBaseGesture = false
+    @State private var toggleCompareForAccessibility = false
+
+    private var isHoldingCompare: Bool { isHoldingBaseGesture || toggleCompareForAccessibility }
 
     init(session: CullSessionModel, focus: CullFocusModel) {
         self.session = session
@@ -33,45 +39,171 @@ struct CullFocusView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            CullDayHeader(title: focus.title, backTitle: "Back", onBack: { session.closeFocus() }) {
-                Text(pano == nil ? focus.subtitle : "Panorama · Drag to pan, pinch to zoom")
-                    .lineLimit(2)
-                    .multilineTextAlignment(.center)
-            }
-            CullOfflineBanner(queue: session.queue)
-            if let mark = focus.mark {
-                markLine(mark)
-            }
-            CullFocusPage(
-                focus: focus, frame: focus.frame, zoom: zoom, placed: $placed,
-                pano: pano, showSeams: showSeams,
-                evShift: evShift, compareBaseID: focus.compareBaseID,
-                viewURL: services.client.imageURL(id: focus.frame.id, size: .view, hdr: focus.isMergedHDR ? focus.inspection?.key : nil, pano: pano?.revision),
-                thumbURL: services.client.imageURL(id: focus.frame.id, size: .thumb, pano: pano?.revision),
-                onStep: step, onClose: { session.closeFocus() }
-            )
-            .id(focus.frame.id)
-            if let pano {
-                PanoramaNavigator(pano: pano, id: focus.frame.id, zoom: zoom, showSeams: $showSeams)
-                if focus.returnScreen == .cards, let note = session.panoramaNote {
-                    Text(note).font(.caption).foregroundStyle(.secondary)
+        GeometryReader { geometry in
+            let isLandscapePano = pano != nil && geometry.size.width > geometry.size.height
+            ZStack {
+                VStack(spacing: 0) {
+                    if !isLandscapePano {
+                        CullDayHeader(title: focus.title, backTitle: "Back", onBack: { session.closeFocus() }) {
+                            Text(pano == nil ? focus.subtitle : "Panorama · Drag to pan, pinch to zoom")
+                                .lineLimit(2)
+                                .multilineTextAlignment(.center)
+                        }
+                        CullOfflineBanner(queue: session.queue)
+                        if let mark = focus.mark {
+                            markLine(mark)
+                        }
+                    }
+                    CullFocusPage(
+                        focus: focus, frame: focus.frame, zoom: zoom, placed: $placed,
+                        pano: pano, showSeams: showSeams,
+                        evShift: evShift, compareBaseID: focus.compareBaseID,
+                        isHoldingCompare: isHoldingCompare,
+                        viewURL: services.client.imageURL(id: focus.frame.id, size: .view, hdr: focus.isMergedHDR ? focus.inspection?.key : nil, pano: pano?.revision),
+                        thumbURL: services.client.imageURL(id: focus.frame.id, size: .thumb, pano: pano?.revision),
+                        onStep: step, onClose: { session.closeFocus() }
+                    )
+                    .id(focus.frame.id)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    if !isLandscapePano {
+                        if let pano {
+                            PanoramaNavigator(
+                                pano: pano, id: focus.frame.id, zoom: zoom,
+                                showSeams: $showSeams, seamIndex: $seamIndex)
+                            if focus.returnScreen == .cards, let note = session.panoramaNote {
+                                Text(note).font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                        Text(focus.isMergedHDR
+                            ? "Hold Base to compare · Double-tap to go back."
+                            : "Double-tap the photo to go back.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .padding(.vertical, 6)
+                        controls
+                    }
+                }
+                if isLandscapePano, let pano {
+                    landscapePanoOverlays(pano: pano)
                 }
             }
-            Text(focus.isMergedHDR
-                ? "Hold photo for base · Double-tap to go back."
-                : "Double-tap the photo to go back.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .padding(.vertical, 6)
-            controls
+            .frame(width: geometry.size.width, height: geometry.size.height)
+            .background(Color.black.ignoresSafeArea())
         }
-        .background(Color.black.ignoresSafeArea())
+        .onChange(of: isHoldingBaseGesture) { _, holding in
+            UIImpactFeedbackGenerator(style: holding ? .light : .soft).impactOccurred()
+        }
         .onChange(of: placed) { _, isPlaced in
             if isPlaced, launchSteps > 0, focus.canStep {
                 launchSteps -= 1
                 step(1)
             }
+        }
+    }
+
+    /// Floating chrome for landscape panorama focus so the panorama fills the viewport edge-to-edge
+    /// instead of being crushed by stacked portrait controls.
+    private func landscapePanoOverlays(pano: PanoramaReview) -> some View {
+        ZStack {
+            VStack(spacing: 4) {
+                HStack(spacing: 8) {
+                    Button { session.closeFocus() } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "chevron.left").font(.caption.weight(.bold))
+                            Text("Back").font(.caption.weight(.semibold))
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 38)
+                        .background(Color.black.opacity(0.72), in: Capsule())
+                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.2), lineWidth: 1))
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    if let mark = focus.mark {
+                        CullMarkPill(mark: mark)
+                    }
+                    Spacer(minLength: 0)
+                    if focus.canStep {
+                        compactStepPills
+                    }
+                    if focus.returnScreen == .cards {
+                        compactDecidePills
+                    }
+                }
+                CullOfflineBanner(queue: session.queue)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .padding(.horizontal, 12)
+            .padding(.top, 8)
+
+            PanoramaMinimap(pano: pano, id: focus.frame.id, zoom: zoom, maxWidth: 168, maxHeight: 52)
+                .padding(5)
+                .background(Color.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.white.opacity(0.2), lineWidth: 1))
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+                .padding(.leading, 12)
+                .padding(.bottom, 8)
+
+            PanoramaActionPills(
+                pano: pano, zoom: zoom, showSeams: $showSeams, seamIndex: $seamIndex, floating: true)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                .padding(.trailing, 12)
+                .padding(.bottom, 8)
+        }
+        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+    }
+
+    private var compactStepPills: some View {
+        HStack(spacing: 4) {
+            Button { step(-1) } label: {
+                Image(systemName: "chevron.left").frame(width: 34, height: 38)
+            }
+            .disabled(focus.index == 0)
+            Text(focus.counter)
+                .font(.caption.monospaced().weight(.semibold))
+            Button { step(1) } label: {
+                Image(systemName: "chevron.right").frame(width: 34, height: 38)
+            }
+            .disabled(focus.index == focus.frames.count - 1)
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(.white)
+        .padding(.horizontal, 6)
+        .background(Color.black.opacity(0.72), in: Capsule())
+        .overlay(Capsule().strokeBorder(Color.white.opacity(0.2), lineWidth: 1))
+    }
+
+    private var compactDecidePills: some View {
+        let card = session.card
+        let rejectOn = card?.pressed.reject == true
+        let isBurst = card?.isBurst == true
+        let keepOn = card?.pressed.keep == true
+        return HStack(spacing: 6) {
+            Button { session.rejectFromFocus() } label: {
+                Label(rejectOn ? "Rejected" : "Reject", systemImage: rejectOn ? "checkmark.circle.fill" : "xmark")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(rejectOn ? Color.white : Color.red)
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 38)
+                    .background(rejectOn ? Color.red : Color.black.opacity(0.72), in: Capsule())
+                    .overlay(Capsule().strokeBorder(Color.red.opacity(0.7), lineWidth: 1.2))
+            }
+            .buttonStyle(.plain)
+            .accessibilityAddTraits(rejectOn ? .isSelected : [])
+            Button { session.keepFromFocus() } label: {
+                Label(
+                    isBurst ? "Choose" : (keepOn ? "Kept" : "Keep"),
+                    systemImage: isBurst ? "rectangle.stack" : (keepOn ? "checkmark.circle.fill" : "checkmark"))
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(keepOn ? Color.black : Color.green)
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 38)
+                    .background(keepOn ? Color.green : Color.black.opacity(0.72), in: Capsule())
+                    .overlay(Capsule().strokeBorder(Color.green.opacity(0.7), lineWidth: 1.2))
+            }
+            .buttonStyle(.plain)
+            .accessibilityAddTraits(keepOn ? .isSelected : [])
         }
     }
 
@@ -115,9 +247,11 @@ struct CullFocusView: View {
                     Text(choice.label)
                         .font(.caption.weight(.bold))
                         .monospacedDigit()
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
                         .foregroundStyle(active ? Color.black : choice.tint.opacity(0.9))
                         .frame(maxWidth: .infinity)
-                        .frame(minHeight: 36)
+                        .frame(minHeight: 44)
                         .background(
                             active ? choice.tint : Color.white.opacity(0.10),
                             in: Capsule()
@@ -128,12 +262,47 @@ struct CullFocusView: View {
                                 lineWidth: 1
                             )
                         )
+                        .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
                 .accessibilityAddTraits(active ? .isSelected : [])
                 .accessibilityLabel("Inspect at \(choice.label)")
             }
+            holdBaseControl
         }
+    }
+
+    private var holdBaseControl: some View {
+        Text("Hold Base")
+            .font(.caption.weight(.bold))
+            .lineLimit(1)
+            .minimumScaleFactor(0.8)
+            .foregroundStyle(isHoldingCompare ? Color.black : Color.yellow)
+            .padding(.horizontal, 12)
+            .frame(minHeight: 44)
+            .background(
+                isHoldingCompare ? Color.yellow : Color.yellow.opacity(0.14),
+                in: Capsule()
+            )
+            .overlay(
+                Capsule().strokeBorder(
+                    isHoldingCompare ? Color.clear : Color.yellow.opacity(0.55),
+                    lineWidth: 1
+                )
+            )
+            .contentShape(Capsule())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .updating($isHoldingBaseGesture) { _, state, _ in
+                        state = true
+                    }
+            )
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Hold Base")
+            .accessibilityValue(isHoldingCompare ? "Showing 0 EV base" : "Showing HDR")
+            .accessibilityHint("Press and hold to compare with the 0 EV base photo")
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction { toggleCompareForAccessibility.toggle() }
     }
 
     /// Back and forward through the burst, and the Linked switch.
@@ -175,12 +344,61 @@ struct CullFocusView: View {
     }
 
     private var decideRow: some View {
-        HStack(spacing: 8) {
-            Button(session.focusRejectLabel) { session.rejectFromFocus() }
-                .buttonStyle(CullFooterStyle(isPrimary: false))
-            Button("Keep") { session.keepFromFocus() }
-                .buttonStyle(CullFooterStyle(isPrimary: true))
+        let card = session.card
+        let rejectOn = card?.pressed.reject == true
+        let isBurst = card?.isBurst == true
+        let keepOn = card?.pressed.keep == true
+        let rejectTitle = rejectOn ? "Rejected" : session.focusRejectLabel
+        let keepTitle = isBurst ? "Choose" : (keepOn ? "Kept" : "Keep")
+        return HStack(spacing: 8) {
+            focusDecisionButton(
+                title: rejectTitle,
+                systemImage: rejectOn ? "checkmark.circle.fill" : "xmark",
+                tint: .red,
+                isOn: rejectOn,
+                hint: rejectOn ? "Untags this stack" : "Rejects this stack"
+            ) {
+                session.rejectFromFocus()
+            }
+            focusDecisionButton(
+                title: keepTitle,
+                systemImage: isBurst ? "rectangle.stack" : (keepOn ? "checkmark.circle.fill" : "checkmark"),
+                tint: .green,
+                isOn: keepOn,
+                hint: (!isBurst && keepOn) ? "Untags this photo"
+                    : (isBurst ? "Opens the burst picker" : "Keeps this photo")
+            ) {
+                session.keepFromFocus()
+            }
         }
+    }
+
+    private func focusDecisionButton(
+        title: String, systemImage: String, tint: Color, isOn: Bool, hint: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 14)
+        return Button(action: action) {
+            HStack(spacing: 6) {
+                Image(systemName: systemImage)
+                    .font(.subheadline.weight(.bold))
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
+            .foregroundStyle(tint)
+            .frame(maxWidth: .infinity, minHeight: 50)
+            .padding(.horizontal, 10)
+            .background(isOn ? tint.opacity(0.24) : CullStyle.panel, in: shape)
+            .overlay {
+                if isOn { shape.strokeBorder(tint, lineWidth: 1.5) }
+            }
+            .contentShape(shape)
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(isOn ? .isSelected : [])
+        .accessibilityHint(hint)
     }
 
     // MARK: Stepping
@@ -196,6 +414,8 @@ struct CullFocusView: View {
         zoom = next
         placed = false
         evShift = 0
+        toggleCompareForAccessibility = false
+        seamIndex = -1
     }
 }
 
@@ -219,6 +439,7 @@ private struct CullFocusPage: View {
     @Binding var placed: Bool
     let evShift: Double
     let compareBaseID: Int?
+    let isHoldingCompare: Bool
     let onStep: (Int) -> Void
     let onClose: () -> Void
     @AppStorage(CullPreferences.showAFPoint) private var showAF = false
@@ -238,11 +459,11 @@ private struct CullFocusPage: View {
     /// The 1:1 crop the phone saved at the AF point, shown when the PC cannot make one now.
     @State private var savedCrop: UIImage?
     @State private var isDragging = false
-    @GestureState private var isHoldingCompare = false
 
     init(
         focus: CullFocusModel, frame: Frame, zoom: ViewerZoomModel, placed: Binding<Bool>,
         pano: PanoramaReview?, showSeams: Bool, evShift: Double, compareBaseID: Int?,
+        isHoldingCompare: Bool,
         viewURL: URL, thumbURL: URL, onStep: @escaping (Int) -> Void, onClose: @escaping () -> Void
     ) {
         self.focus = focus
@@ -253,6 +474,7 @@ private struct CullFocusPage: View {
         _placed = placed
         self.evShift = evShift
         self.compareBaseID = compareBaseID
+        self.isHoldingCompare = isHoldingCompare
         self.viewURL = viewURL
         self.thumbURL = thumbURL
         self.onStep = onStep
@@ -300,7 +522,6 @@ private struct CullFocusPage: View {
             .contentShape(Rectangle())
             .gesture(TapGesture(count: 2).onEnded { onClose() })
             .gesture(drag.simultaneously(with: magnify))
-            .simultaneousGesture(holdCompare)
             // The saved crop has its own gestures; these would move a picture that is not shown.
             .allowsHitTesting(savedCrop == nil)
             .onAppear { resize(geometry.size) }
@@ -460,23 +681,10 @@ private struct CullFocusPage: View {
 
     // MARK: Gestures
 
-    /// Press and hold anywhere on a zoomed merged HDR to flip to the 0 EV original at the same spot.
-    private var holdCompare: some Gesture {
-        LongPressGesture(minimumDuration: 0.22, maximumDistance: 12)
-            .sequenced(before: DragGesture(minimumDistance: 0))
-            .updating($isHoldingCompare) { value, state, _ in
-                guard compareBaseID != nil else { return }
-                if case .second(true, _) = value {
-                    state = true
-                }
-            }
-    }
-
     /// One finger pans; a sideways swipe with the frame at fit size steps to the next one.
     private var drag: some Gesture {
         DragGesture(minimumDistance: 10, coordinateSpace: .global)
             .onChanged { value in
-                guard !isHoldingCompare else { return }
                 if !isDragging {
                     isDragging = true
                     zoom.beginDrag()

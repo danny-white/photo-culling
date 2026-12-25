@@ -622,6 +622,67 @@ struct CullSessionModelTests {
         #expect(model.feedback?.kind == .undone && model.feedback?.id == 4)
         model.go(1)
         #expect(model.feedback?.id == 4)                                       // browsing is not an action
+        model.tapKeep()
+        model.go(-1)
+        model.tapKeep()
+        #expect(model.feedback?.kind == .untagged)
+    }
+
+    @Test func dropFromReviewAndRescueStayOnReviewAndUndoCleanly() async throws {
+        let day = cullDay([
+            cullStack(0, .single, [cullFrame(100, decision: draft(.pick))]),
+            cullStack(1, .single, [cullFrame(101, decision: draft(.pick))]),
+            cullStack(2, .single, [cullFrame(102, decision: draft(.reject))]),
+        ], budget: 1)
+        let (model, rig) = await open(day)
+        #expect(model.screen == .summary && model.summary.overBudget == 1)
+
+        model.dropFromReview(stackAt: 1)
+        #expect(model.screen == .summary)
+        #expect(model.decisions[101]?.flag == .reject)
+        #expect(model.summary.overBudget == 0)
+        #expect(model.toast?.offersUndo == true)
+
+        model.undo()
+        #expect(model.screen == .summary)
+        #expect(model.decisions[101]?.flag == .pick)
+
+        model.rescue(frameID: 102)
+        #expect(model.screen == .summary)
+        #expect(model.decisions[102]?.flag == .pick)
+        await rig.settle()
+        let lastDecide = try #require(decided(rig).last)
+        #expect(sentChanges(lastDecide).first?["via"] as? String == "rescue")
+
+        model.undo()
+        #expect(model.screen == .summary)
+        #expect(model.decisions[102]?.flag == .reject)
+    }
+
+    @Test func resetDayClearsDecisionsAndReturnsToFirstCard() async {
+        let day = cullDay([
+            cullStack(0, .single, [cullFrame(100, decision: draft(.pick))]),
+            cullStack(1, .single, [cullFrame(101, decision: draft(.reject))]),
+        ])
+        let (model, rig) = await open(day)
+        rig.server.on("POST reset") { _ in Reply(body: #"{"ok":true,"cleared":2,"withdrawn":0}"#) }
+        #expect(model.screen == .summary)
+        let ok = await model.resetDay()
+        #expect(ok)
+        #expect(model.decisions.isEmpty && !model.canUndo)
+        #expect(model.screen == .cards && model.cursor == 0)
+        #expect(model.toast?.text == "Started over · cleared 2 decisions")
+        #expect(rig.server.calls("/reset").count == 1)
+    }
+
+    @Test func dismissOverlaysForDeepLinkClosesFocusAndPicker() async {
+        let day = cullDay([cullStack(0, .burst, [cullFrame(1), cullFrame(2)])])
+        let (model, _) = await open(day)
+        model.openPicker()
+        model.openFocus()
+        #expect(model.screen == .focus)
+        model.dismissOverlaysForDeepLink()
+        #expect(model.screen == .cards && model.focus == nil && model.picker == nil)
     }
 
     @Test func eachToastIsNewEvenWithTheSameWords() async {

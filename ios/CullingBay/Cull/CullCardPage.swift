@@ -50,6 +50,8 @@ struct CullCardPage: View {
     @State private var hdrOverlay: HDROverlay = .none
     @State private var hdrDetailExpanded = false
     @GestureState private var isHoldingCompare = false
+    /// Prevents a slight thumb drift during 0 EV hold compare from committing a card swipe.
+    @State private var suppressDragUntilRelease = false
 
     @GestureState private var isTouching = false
     @State private var dragOffset = CGSize.zero
@@ -101,9 +103,50 @@ struct CullCardPage: View {
             .gesture(drag(stage: geometry.size))
             .simultaneousGesture(holdCompareGesture)
         }
+        .onChange(of: isHoldingCompare) { _, holding in
+            if holding {
+                suppressDragUntilRelease = true
+                lockedAxis = nil
+                dragOffset = .zero
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            } else {
+                UIImpactFeedbackGenerator(style: .soft).impactOccurred()
+                Task { @MainActor in
+                    if !isTouching && !isHoldingCompare { suppressDragUntilRelease = false }
+                }
+            }
+        }
         .onChange(of: isTouching) { _, touching in
             // A drag the system cut short never calls `onEnded`; the card still has to come back.
-            if !touching && flying == nil && !sliding { settle() }
+            if !touching {
+                if !isHoldingCompare { suppressDragUntilRelease = false }
+                if flying == nil && !sliding { settle() }
+            }
+        }
+        .onChange(of: services.link.state) { _, newState in
+            guard newState == .online else { return }
+            if !hasFullSize {
+                loadFailed = false
+                Task { await loadFullSize() }
+            }
+            if compareBaseID != nil && baseImage == nil {
+                baseFailed = false
+                Task { await loadCompareBase() }
+            }
+            if overlayFailed, hdrOverlay != .none {
+                overlayFailed = false
+                Task {
+                    switch hdrOverlay {
+                    case .map: await loadHDRMap()
+                    case .clipped: await loadHDRClipped()
+                    case .none: break
+                    }
+                    if !Task.isCancelled {
+                        overlayFailed = (hdrOverlay == .map && hdrMapImage == nil) ||
+                            (hdrOverlay == .clipped && hdrClipImage == nil)
+                    }
+                }
+            }
         }
         .task(id: viewURL) { await loadFullSize() }
         .task(id: thumbURL) { await loadThumb() }
@@ -138,11 +181,11 @@ struct CullCardPage: View {
             onDecide(card.isBurst ? .choose : .keep)
         }
         .accessibilityAction(named: "Reject") { onDecide(.reject) }
-        // Outside the photo's gestures and its combined VoiceOver element so the pill
-        // has its own tap target, even on a very wide panorama.
+        // Outside the photo's gestures and its combined VoiceOver element so the merge pills
+        // keep their own tap targets and stack cleanly above any card badges with no overlap.
         .overlay(alignment: .topLeading) {
-            if chrome, let merged = card.stack.merged, merged.pano == nil {
-                Group {
+            if chrome, showsMergeTopControls, let merged = card.stack.merged {
+                VStack(alignment: .leading, spacing: 6) {
                     if merged.kind == "hdr" {
                         hdrControls(merged)
                     } else {
@@ -159,14 +202,24 @@ struct CullCardPage: View {
                         .buttonStyle(.plain)
                         .accessibilityHint("Review the merged photo and its source RAWs")
                     }
+                    if !card.badges.isEmpty && !hdrDetailExpanded {
+                        CullBadgesView(badges: card.badges)
+                            .allowsHitTesting(false)
+                    }
                 }
                 .padding(.leading, 8)
                 .padding(.top, 4)
+                .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
                 .offset(dragOffset)
                 .opacity(flightFade)
                 .disabled(flying != nil || sliding)
             }
         }
+    }
+
+    private var showsMergeTopControls: Bool {
+        guard let merged = card.stack.merged else { return false }
+        return merged.pano == nil
     }
 
     // MARK: Drawing
@@ -230,9 +283,36 @@ struct CullCardPage: View {
                         .allowsHitTesting(false)
                 }
                 overlays
+                topTrailingPills
             }
             .frame(width: fit.width, height: fit.height)
             .clipped()
+        }
+    }
+
+    /// Top-trailing status pills kept in a single vertical stack so `"Base · 0 EV"` and
+    /// `"On this phone"` never overlap. The compare pill stays visible even when chrome is hidden.
+    @ViewBuilder
+    private var topTrailingPills: some View {
+        let showsPhone = isOnlyOnPhone && chrome
+        if isHoldingCompare || showsPhone {
+            VStack(alignment: .trailing, spacing: 4) {
+                if isHoldingCompare {
+                    Text(baseImage == nil ? (baseFailed ? "Base unavailable" : "Loading base…") : "Base · 0 EV")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.black)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color.yellow, in: Capsule())
+                }
+                if showsPhone {
+                    CullPhonePill()
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+            .padding(8)
+            .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+            .allowsHitTesting(false)
         }
     }
 
@@ -243,42 +323,42 @@ struct CullCardPage: View {
                 CullStatusLineView(line: line)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
             }
-            if !card.badges.isEmpty {
+            if !card.badges.isEmpty && !showsMergeTopControls {
                 CullBadgesView(badges: card.badges)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                    .padding(8)
-                    .padding(.top, card.stack.merged == nil ? 0 : 40)
-            }
-            if isOnlyOnPhone {
-                CullPhonePill()
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
-                    .padding(8)
-            }
-            if isHoldingCompare {
-                Text(baseImage == nil ? (baseFailed ? "Base unavailable" : "Loading base…") : "Base · 0 EV")
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(.black)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(Color.yellow, in: Capsule())
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
                     .padding(8)
             }
             if let af = card.frame.afPoint {
                 CullAFBoxView(point: af)
             }
-            if let chip = card.chip {
-                CullChipView(chip: chip)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
-                    // Over the status line when there is one.
-                    .padding(.bottom, card.statusLine == nil ? 8 : 40)
-                    .padding(.trailing, 8)
+            if card.chip != nil || showsCompareCue {
+                VStack(alignment: .trailing, spacing: 4) {
+                    if showsCompareCue {
+                        Label("Hold for 0 EV", systemImage: "circle.lefthalf.filled")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(Color.white.opacity(0.82))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(Color.black.opacity(0.58), in: Capsule())
+                    }
+                    if let chip = card.chip {
+                        CullChipView(chip: chip)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                // Over the status line when there is one.
+                .padding(.bottom, card.statusLine == nil ? 8 : 40)
+                .padding(.trailing, 8)
             }
         }
         // Labels on a photo stay a size that leaves the photo to look at.
         .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
         .opacity(chrome ? 1 : 0)
         .allowsHitTesting(false)
+    }
+
+    private var showsCompareCue: Bool {
+        compareBaseID != nil && !isHoldingCompare && hdrOverlay == .none && !hdrDetailExpanded
     }
 
     /// Some frame of this stack has a decision the PC does not have yet.
@@ -332,7 +412,7 @@ struct CullCardPage: View {
         DragGesture(minimumDistance: 8)
             .updating($isTouching) { _, state, _ in state = true }
             .onChanged { value in
-                guard flying == nil, !sliding else { return }
+                guard flying == nil, !sliding, !isHoldingCompare, !suppressDragUntilRelease else { return }
                 let dx = value.translation.width, dy = value.translation.height
                 if lockedAxis == nil {
                     lockedAxis = abs(dx) > abs(dy) ? .horizontal : .vertical
@@ -343,6 +423,11 @@ struct CullCardPage: View {
             }
             .onEnded { value in
                 guard flying == nil, !sliding else { return }
+                if isHoldingCompare || suppressDragUntilRelease {
+                    suppressDragUntilRelease = false
+                    settle()
+                    return
+                }
                 let dx = value.translation.width, dy = value.translation.height
                 let axis = lockedAxis
                 lockedAxis = nil
@@ -363,12 +448,13 @@ struct CullCardPage: View {
             }
     }
 
-    /// A single tap hides or shows the controls; a double tap opens the focus check, where the
-    /// camera focused or, with no AF point, where you tapped (`photo` is where the picture is).
+    /// A single tap dismisses an expanded HDR detail panel first, retries when no image loaded, or
+    /// toggles the controls; a double tap opens the focus check, where the camera focused or, with
+    /// no AF point, where you tapped (`photo` is where the picture is).
     private func taps(photo: CGRect) -> some Gesture {
         SpatialTapGesture(count: 2)
             .onEnded { value in
-                guard flying == nil, !sliding else { return }
+                guard flying == nil, !sliding, !isHoldingCompare else { return }
                 let rect = Rect(
                     x: Double(photo.minX), y: Double(photo.minY), width: Double(photo.width), height: Double(photo.height))
                 let point = CullFocusModel.imagePoint(x: Double(value.location.x), y: Double(value.location.y), in: rect)
@@ -377,8 +463,16 @@ struct CullCardPage: View {
                 } else { onFocus(point) }
             }
             .exclusively(before: TapGesture().onEnded {
-                guard flying == nil, !sliding else { return }
-                if loadFailed { retry() } else { onToggleChrome() }
+                guard flying == nil, !sliding, !isHoldingCompare else { return }
+                if hdrDetailExpanded {
+                    withAnimation(reduceMotion ? nil : .spring(duration: 0.28, bounce: 0.14)) {
+                        hdrDetailExpanded = false
+                    }
+                } else if loadFailed && image == nil {
+                    retry()
+                } else {
+                    onToggleChrome()
+                }
             })
     }
 
@@ -487,6 +581,7 @@ struct CullCardPage: View {
 
     private func loadCompareBase() async {
         guard let baseID = compareBaseID else { baseImage = nil; return }
+        baseFailed = false
         let url = services.client.imageURL(id: baseID, size: .view, hdr: card.stack.merged?.hdrValue?.inspection?.key)
         if let cached = DecodedImageCache.shared.image(for: url, maxPixel: ImagePixels.view) {
             baseImage = cached

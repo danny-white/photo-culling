@@ -263,6 +263,39 @@ struct CullCardTests {
         #expect(session.cursor == 4)
     }
 
+    @Test func tappingASubFrameOnReviewOpensPickerFocusedOnThatFrameAndReturnsToReview() async throws {
+        let session = await open(reviewDay())
+        // Stack 2 is burst [110 (rejected), 111 (kept)]; shown frame is 111.
+        session.open(stackAt: 2, frameID: 110)
+        #expect(session.screen == .picker && session.cursor == 2 && session.pickerReturnsToReview)
+        #expect(try #require(session.picker).viewed.id == 110)
+        session.closePicker()
+        #expect(session.screen == .summary && !session.pickerReturnsToReview && session.reviewFrameID == 110)
+
+        // Tapping the shown frame itself still opens the card.
+        session.open(stackAt: 2, frameID: 111)
+        #expect(session.screen == .cards && session.picker == nil && !session.pickerReturnsToReview)
+    }
+
+    @Test func gridFiltersCountsAndJumpWorkAcrossTheDay() async throws {
+        let session = await open(reviewDay())
+        let counts = session.gridCounts()
+        #expect(counts.all == 8)
+        #expect(counts.picks == 5)
+        #expect(counts.rejects == 2)
+        #expect(counts.unflagged == 1)
+        #expect(session.gridItems(filter: .unflagged).map(\.stackIndex) == [5])
+        #expect(session.gridItems(filter: .rejects).map(\.stackIndex) == [3, 7])
+
+        session.jump(toStackAt: 2)
+        #expect(session.screen == .cards && session.cursor == 2)
+        #expect(session.shownFrame(at: 2)?.id == 111)
+        #expect(session.stackVerdict(at: 3) == .reject)
+
+        session.openReview()
+        #expect(session.screen == .summary)
+    }
+
     @Test func unflaggedFramesAreTheOnesTheTileCounts() async {
         let summary = await open(reviewDay()).summary
         #expect(summary.unflaggedFrames.map(\.id) == [140] && !summary.isFinished)

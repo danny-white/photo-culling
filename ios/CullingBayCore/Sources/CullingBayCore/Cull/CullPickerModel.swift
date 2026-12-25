@@ -46,9 +46,12 @@ public final class CullPickerModel {
 
     /// `openPicker`. A card's Choose and a swipe up open on the sharpest frame (`fromStart`;
     /// the strip below shows the rest of the burst); the strip under the card opens on the frame
-    /// the card shows. Coming back to a decided burst, the strip starts with its kept frames
-    /// ticked, and their stars.
-    init(stack: Stack, board: CullBoard, fromStart: Bool, warmer: CullWarmer? = nil) {
+    /// the card shows; a review tap on a specific sub-frame passes `initialFrameID`. Coming back
+    /// to a decided burst, the strip starts with its kept frames ticked, and their stars.
+    init(
+        stack: Stack, board: CullBoard, fromStart: Bool, initialFrameID: Int? = nil,
+        warmer: CullWarmer? = nil
+    ) {
         self.stack = stack
         self.warmer = warmer
         let picked = stack.frames.filter {
@@ -78,10 +81,18 @@ public final class CullPickerModel {
         rates = Dictionary(uniqueKeysWithValues: picked.compactMap { frame in
             board.frameMark(frame).map { $0.stars }.flatMap { $0 > 0 ? (frame.id, $0) : nil }
         })
-        let opening = fromStart ? stack.lead : board.shown(stack).id
+        let opening = initialFrameID ?? (fromStart ? stack.lead : board.shown(stack).id)
         viewIndex = stack.frames.firstIndex { $0.id == opening } ?? 0
         if stack.merged != nil && !board.status(stack).isDone { selectMergedOnly() }
         warm()
+    }
+
+    /// Revision-matched HDR inspection key for the merged DNG (index 0) and its 0 EV base frame.
+    public func hdrKey(for index: Int) -> String? {
+        guard let merged = stack.merged, merged.kind == "hdr",
+              let key = merged.hdrValue?.inspection?.key
+        else { return nil }
+        return (index == 0 || index == baseIndex) ? key : nil
     }
 
     // MARK: Strip

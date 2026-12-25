@@ -1,3 +1,4 @@
+import CullingBayCore
 import SwiftUI
 import UIKit
 
@@ -27,9 +28,17 @@ struct CullTabView: View {
         .onChange(of: linkedDay, initial: true) { _, day in
             guard let day else { return }
             linkedDay = nil
-            guard router.path.last?.session.dayID != day else { return }
+            router.dismissModalsToken += 1
+            if let current = router.path.last?.session, current.dayID == day {
+                current.dismissOverlaysForDeepLink()
+                return
+            }
             router.path.removeAll()
-            router.open(day, services: services)
+            // Allow presented sheets/modals on the previous screen to begin dismissing before pushing.
+            Task { @MainActor in
+                await Task.yield()
+                router.open(day, services: services)
+            }
         }
         .onAppear {
             updateScreenAwake()

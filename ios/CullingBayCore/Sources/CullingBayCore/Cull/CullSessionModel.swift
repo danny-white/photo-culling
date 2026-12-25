@@ -55,11 +55,39 @@ public final class CullSessionModel {
     /// The last thing the user did, for a haptic: watch `id` and play one per change.
     public struct Feedback: Sendable, Hashable, Identifiable {
         public enum Kind: Sendable, Hashable {
-            case kept, hero, rejected, undone
+            case kept, hero, rejected, undone, untagged
         }
 
         public let id: Int
         public let kind: Kind
+    }
+
+    /// Filter for the day contact-sheet grid.
+    public enum GridFilter: String, CaseIterable, Sendable, Hashable, Identifiable {
+        case all, picks, rejects, unflagged
+
+        public var id: String { rawValue }
+
+        public var label: String {
+            switch self {
+            case .all: "All"
+            case .picks: "Picks"
+            case .rejects: "Rejects"
+            case .unflagged: "Unflagged"
+            }
+        }
+    }
+
+    /// One stack tile in the day contact-sheet grid.
+    public struct GridTile: Sendable, Hashable, Identifiable {
+        public let stackIndex: Int
+        public let stack: Stack
+        public let frame: Frame
+        public let status: StackStatus
+        public let stars: Int
+        public let isCurrent: Bool
+
+        public var id: Int { stack.id }
     }
 
     /// Stacks that matched a search, which were moved to the front.
@@ -86,6 +114,9 @@ public final class CullSessionModel {
     /// Whether the cards were opened by tapping a photo on the review, so Back returns there
     /// instead of to the days.
     public private(set) var openedFromReview = false
+    /// Whether the burst/sources picker was opened directly from a review sub-frame tap, so its
+    /// back button returns straight to the review.
+    public private(set) var pickerReturnsToReview = false
     /// The photo last tapped on the review, for the view to scroll back to.
     public private(set) var reviewFrameID: Int?
     /// The pass the server records; always 2.
@@ -94,6 +125,7 @@ public final class CullSessionModel {
     public private(set) var toast: Toast?
     public private(set) var feedback: Feedback?
     public private(set) var isSending = false
+    public private(set) var isResetting = false
 
     private var board = CullBoard()
     private var history: [HistoryEntry] = []
@@ -119,6 +151,7 @@ public final class CullSessionModel {
         let changes: [CullChange]
         let cursor: Int
         let pass: Int
+        let returnScreen: Screen
     }
 
     /// `match` is the search hit the day was opened from: its stacks go first. `keepsDaysOffline`
@@ -252,6 +285,7 @@ public final class CullSessionModel {
         let queuedPosition = layQueued(queue.queuedWrites, over: &decisions, day: body.day, stacks: arranged.stacks)
         board = CullBoard(stacks: arranged.stacks, decisions: decisions, budget: body.budget.stacks)
         openedFromReview = false
+        pickerReturnsToReview = false
         reviewFrameID = nil
         matches = arranged.matches
         picker = nil
@@ -297,7 +331,7 @@ public final class CullSessionModel {
                 history.append(HistoryEntry(
                     actionID: actionID, label: label,
                     before: changes.map { .init(id: $0.id, decision: decisions[$0.id]) },
-                    changes: changes, cursor: cursor, pass: 2))
+                    changes: changes, cursor: cursor, pass: 2, returnScreen: .cards))
                 for change in changes { decisions[change.id] = change.decision }
             case .undo(let actionID, let context):
                 let entry = history.firstIndex { $0.actionID == actionID }.map { history.remove(at: $0) }
@@ -328,6 +362,7 @@ public final class CullSessionModel {
         if screen == .picker || screen == .focus {
             picker = nil
             focus = nil
+            pickerReturnsToReview = false
             screen = board.stacks.isEmpty ? .summary : .cards
         }
         warmCards()
@@ -595,14 +630,112 @@ public final class CullSessionModel {
 
     /// From the review, the cards at one stack (a kept one, or the one a reject is in), to look
     /// again or change it. Nothing is decided or saved; browsing on from there saves as usual.
-    /// `frameID` is the photo that was tapped.
+    /// `frameID` is the photo that was tapped: when it names a sub-frame of a multi-frame stack
+    /// other than the card's shown frame (such as a rejected burst frame, merge source, or
+    /// unflagged sub-frame), opens the picker directly on that frame.
     public func open(stackAt index: Int, frameID: Int? = nil) {
         guard board.stacks.indices.contains(index) else { return }
         cursor = index
         openedFromReview = true
         reviewFrameID = frameID
+        focus = nil
+        let stack = board.stacks[index]
+        if let frameID, stack.frames.count > 1, frameID != board.shown(stack).id,
+           stack.frames.contains(where: { $0.id == frameID }) {
+            picker = CullPickerModel(
+                stack: stack, board: board, fromStart: false, initialFrameID: frameID, warmer: warmer)
+            pickerReturnsToReview = true
+            screen = .picker
+            return
+        }
+        picker = nil
+        pickerReturnsToReview = false
         screen = .cards
         warmCards()
+    }
+
+    /// Jumps directly to stack `index` from the day grid or filmstrip scrubber. When `frameID`
+    /// names a sub-frame other than the card's shown frame on a multi-frame stack, opens the
+    /// picker focused on that frame.
+    public func jump(toStackAt index: Int, frameID: Int? = nil) {
+        guard board.stacks.indices.contains(index) else { return }
+        cursor = index
+        pickerReturnsToReview = false
+        focus = nil
+        let stack = board.stacks[index]
+        if let frameID, stack.frames.count > 1, frameID != board.shown(stack).id,
+           stack.frames.contains(where: { $0.id == frameID }) {
+            picker = CullPickerModel(
+                stack: stack, board: board, fromStart: false, initialFrameID: frameID, warmer: warmer)
+            screen = .picker
+            saveProgress(browsing: true)
+            return
+        }
+        picker = nil
+        screen = .cards
+        saveProgress(browsing: true)
+        warmCards()
+    }
+
+    /// Opens the day review from the cards at any time (mid-day review).
+    public func openReview() {
+        guard screen == .cards else { return }
+        picker = nil
+        focus = nil
+        pickerReturnsToReview = false
+        screen = .summary
+    }
+
+    /// Closes transient focus/picker overlays when a deep link re-targets the currently open day.
+    public func dismissOverlaysForDeepLink() {
+        if screen == .focus { closeFocus() }
+        if screen == .picker { closePicker() }
+    }
+
+    /// Verdict of stack `index` for lightweight scrubber rendering.
+    public func stackVerdict(at index: Int) -> StackStatus.Verdict? {
+        guard board.stacks.indices.contains(index) else { return nil }
+        return board.status(board.stacks[index]).verdict
+    }
+
+    /// Shown frame of stack `index` for lightweight scrubber previews.
+    public func shownFrame(at index: Int) -> Frame? {
+        guard board.stacks.indices.contains(index) else { return nil }
+        return board.shown(board.stacks[index])
+    }
+
+    /// Stacks for the day contact-sheet grid under `filter`.
+    public func gridItems(filter: GridFilter = .all) -> [GridTile] {
+        board.stacks.enumerated().compactMap { index, stack in
+            let st = board.status(stack)
+            switch filter {
+            case .all: break
+            case .picks: guard st.isDone, st.verdict != .reject else { return nil }
+            case .rejects: guard st.verdict == .reject else { return nil }
+            case .unflagged: guard !st.isDone else { return nil }
+            }
+            let frame = board.shown(stack)
+            let stars = st.isDone && st.verdict != .reject ? board.frameMark(frame)?.stars ?? 0 : 0
+            return GridTile(
+                stackIndex: index, stack: stack, frame: frame, status: st, stars: stars,
+                isCurrent: index == cursor)
+        }
+    }
+
+    /// Counts for each filter chip of the day contact-sheet grid.
+    public func gridCounts() -> (all: Int, picks: Int, rejects: Int, unflagged: Int) {
+        var picks = 0, rejects = 0, unflagged = 0
+        for stack in board.stacks {
+            let st = board.status(stack)
+            if !st.isDone {
+                unflagged += 1
+            } else if st.verdict == .reject {
+                rejects += 1
+            } else {
+                picks += 1
+            }
+        }
+        return (board.stacks.count, picks, rejects, unflagged)
     }
 
     /// The position of the stack a frame is in, for a review thumbnail of a reject.
@@ -613,6 +746,7 @@ public final class CullSessionModel {
     /// `back-cull`: from the review back to the cards, on the first stack still open.
     public func backToCards() {
         openedFromReview = false
+        pickerReturnsToReview = false
         reviewFrameID = nil
         if let i = board.firstOpen(from: cursor) { cursor = i }
         screen = .cards
@@ -641,6 +775,7 @@ public final class CullSessionModel {
     public func reject() {
         guard screen == .cards || screen == .picker, let stack = currentStack else { return }
         picker = nil
+        pickerReturnsToReview = false
         let label = stack.frames.count > 1
             ? "Rejected all \(stack.frames.count)" : "Rejected " + CullFormat.stem(stack.frames[0].file)
         commit(
@@ -676,6 +811,7 @@ public final class CullSessionModel {
         act(label, stack.frames.map { CullChange(id: $0.id, flag: .clear, note: "", via: .card) })
         saveProgress()
         showToast(label, offersUndo: true)
+        signal(.untagged)
         return true
     }
 
@@ -725,18 +861,27 @@ public final class CullSessionModel {
     /// `openPicker`: the burst picker for the stack on the card. A swipe up and Choose open it
     /// on the first frame; the strip under the card, on the frame the card shows
     /// (`fromStart: false`). Nothing is decided or saved by opening it. A single does not open.
-    public func openPicker(fromStart: Bool = true) {
+    public func openPicker(fromStart: Bool = true, initialFrameID: Int? = nil) {
         guard screen == .cards, let stack = currentStack, stack.frames.count > 1 else { return }
-        picker = CullPickerModel(stack: stack, board: board, fromStart: fromStart, warmer: warmer)
+        picker = CullPickerModel(
+            stack: stack, board: board, fromStart: fromStart, initialFrameID: initialFrameID, warmer: warmer)
+        pickerReturnsToReview = false
         screen = .picker
     }
 
-    /// `close-picker`: back to the card with nothing decided.
+    /// `close-picker`: back to the card (or straight to the review when opened directly from a
+    /// review sub-frame tap) with nothing decided.
     public func closePicker() {
         guard screen == .picker else { return }
+        let returnToReview = pickerReturnsToReview
+        pickerReturnsToReview = false
         picker = nil
-        screen = .cards
-        warmCards()
+        if returnToReview {
+            screen = .summary
+        } else {
+            screen = .cards
+            warmCards()
+        }
     }
 
     /// Commit the whole selection as one action. Only a source tray can confirm an empty selection.
@@ -747,6 +892,7 @@ public final class CullSessionModel {
             return
         }
         self.picker = nil
+        pickerReturnsToReview = false
         keepFrames(of: stack, picker.keeps, rates: picker.keepRates, via: .burst)
     }
 
@@ -881,12 +1027,91 @@ public final class CullSessionModel {
         advance()
     }
 
+    /// Drops a kept stack from the end-of-day review (trimming over budget): rejects every frame
+    /// in the stack as one undoable action and stays on the review.
+    public func dropFromReview(stackAt index: Int) {
+        guard screen == .summary, board.stacks.indices.contains(index) else { return }
+        let stack = board.stacks[index]
+        let changes = stack.frames.map { CullChange(id: $0.id, flag: .reject, note: "", via: .card) }
+        let label = stack.frames.count > 1
+            ? "Dropped all \(stack.frames.count)"
+            : "Dropped " + CullFormat.stem(stack.frames[0].file)
+        act(label, changes, cursor: index)
+        showToast(
+            label + CullBoard.clashNote(board.lrClashes(changes), board.lrRatedRejects(changes)),
+            offersUndo: true)
+        signal(.rejected)
+        saveProgress(finished: board.firstOpen() == nil)
+    }
+
+    /// Pulls a rejected frame back from the reject pile as a pick (`via: .rescue`) and stays on
+    /// the review so you can keep stepping through rejects.
+    public func rescue(frameID: Int) {
+        guard board.decisions[frameID]?.flag == .reject,
+              let index = stackIndex(of: frameID), let frame = board.frame(id: frameID)
+        else { return }
+        let label = "Rescued " + CullFormat.stem(frame.file)
+        let change = CullChange(id: frame.id, flag: .pick, note: "", via: .rescue)
+        act(label, [change], cursor: index)
+        showToast(
+            label + CullBoard.clashNote(board.lrClashes([change]), board.lrRatedRejects([change]))
+                + board.overNote,
+            offersUndo: true)
+        signal(.kept)
+        saveProgress(finished: board.firstOpen() == nil)
+    }
+
+    /// Starts this day over on the phone: drains pending taps, calls `POST /m/api/day/<day>/reset`,
+    /// clears local decisions and history, and returns to the first open card.
+    @discardableResult
+    public func resetDay() async -> Bool {
+        guard let day, !isResetting, !isSending else { return false }
+        guard !workingOffline() else {
+            showToast("Turn off Work offline to start over.")
+            return false
+        }
+        isResetting = true
+        defer { isResetting = false }
+        guard await queue.drain(timeout: Self.drainTimeout, day: day.day) else {
+            let pending = queue.pendingTaps(for: day.day)
+            if let refusal = queue.refusal, !queue.isOffline {
+                showToast("PC refused: " + refusal)
+            } else {
+                showToast("Still offline: \(pending) taps waiting to save. Try again once they are in.")
+            }
+            return false
+        }
+        do {
+            let result = try await client.reset(day: day.day)
+            edits += 1
+            board.decisions = [:]
+            history = []
+            openedFromReview = false
+            pickerReturnsToReview = false
+            reviewFrameID = nil
+            picker = nil
+            focus = nil
+            cursor = board.firstOpen() ?? 0
+            screen = board.stacks.isEmpty ? .summary : .cards
+            warmCards()
+            showToast(
+                result.cleared > 0
+                    ? "Started over · cleared \(result.cleared) decision\(result.cleared == 1 ? "" : "s")"
+                    : "Started over")
+            return true
+        } catch {
+            showToast("Couldn’t start over: " + CullFormat.errorText(error))
+            return false
+        }
+    }
+
     /// `act`: one tap. The decisions change at once; the write goes to the queue.
-    private func act(_ label: String, _ changes: [CullChange]) {
+    private func act(_ label: String, _ changes: [CullChange], cursor entryCursor: Int? = nil) {
+        let returnScreen: Screen = screen == .summary ? .summary : .cards
         history.append(HistoryEntry(
             actionID: newActionID(), label: label,
             before: changes.map { .init(id: $0.id, decision: board.decisions[$0.id]) }, changes: changes,
-            cursor: cursor, pass: pass))
+            cursor: entryCursor ?? cursor, pass: pass, returnScreen: returnScreen))
         apply(changes)
         queue.enqueue(.decide(
             actionID: history[history.count - 1].actionID, day: day?.day ?? dayID, label: label,
@@ -929,8 +1154,9 @@ public final class CullSessionModel {
         cursor = max(0, min(entry.cursor, board.stacks.count - 1))
         picker = nil
         focus = nil
-        screen = .cards
-        saveProgress()
+        pickerReturnsToReview = false
+        screen = entry.returnScreen
+        saveProgress(finished: entry.returnScreen == .summary && board.firstOpen() == nil)
         warmCards()
     }
 

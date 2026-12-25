@@ -138,6 +138,34 @@ struct CullDaysModelTests {
         #expect(model.openYears.isEmpty)
     }
 
+    @Test func openYearAndToggleNotifyPersistenceAndPlaceGroupingSortsCleanly() async {
+        var persisted: [Set<String>] = []
+        let days = [
+            listDay("2026-10-10", place: "seattle, washington, us", lastTs: 300),
+            listDay("2026-10-08", place: "seattle, washington, us", lastTs: 200),
+            listDay("2025-06-01", place: "victoria, british columbia, ca", lastTs: 100),
+            listDay("2024-01-01", place: nil, lastTs: 50),
+        ]
+        let list = daysJSON(days)
+        let transport = FakeTransport { request, _ in jsonResponse(list, for: request) }
+        let model = CullDaysModel(
+            client: CullingBayClient(baseURL: testBaseURL, transport: transport),
+            now: { today }, timeZone: pacific,
+            onOpenYearsChanged: { persisted.append($0) })
+        await model.load()
+        #expect(model.places.map(\.name) == ["seattle, washington", "victoria, british columbia", "No location"])
+        #expect(model.places[0].rows.count == 2)
+        #expect(model.returnTarget(for: "2026/2026-10-10", openedFrom: .place("seattle, washington")) == .stay)
+
+        model.openYear("2025")
+        #expect(model.isYearOpen("2025"))
+        #expect(persisted.last == ["2026", "2025"])
+        model.openYear("2025") // already open: no duplicate write
+        #expect(persisted.count == 1)
+        model.toggleYear("2025")
+        #expect(persisted.last == ["2026"])
+    }
+
     @Test func onThisDayListsUnculledEarlierYearsWithinThreeDays() async {
         let days = [
             listDay("2026-10-15"),                                   // this year
