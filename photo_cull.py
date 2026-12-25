@@ -48,6 +48,7 @@ import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from uuid import uuid4
 from xml.sax.saxutils import escape as xml_escape
 
 import numpy as np
@@ -70,12 +71,13 @@ DB_DEFAULT = "trial_out/trial.db"   # the one canonical cull DB (review/server.p
 CSV_DEFAULT = "trial_out/report.csv"   # beside the DB; ops/watch_ingest.sh writes the same file
 
 MODEL_PRIMARY = "qwen3.5:9b"      # best quality; fits 8 GB once the image is downscaled
-MODEL_FALLBACK = "qwen3.5:4b"     # faster / smaller; used by --fast and as an OOM fallback
+MODEL_FALLBACK = MODEL_PRIMARY    # 4B was removed (DAN-489); --fast and OOM downshift image size on 9B
 
 EMBED_MODEL = "nomic-embed-text"  # text embedding model for semantic search (see `embed` subcommand)
 
 MAX_EDGE = 1536                   # long-edge px sent to the VLM (controls VRAM + speed)
-MAX_EDGE_OOM = 1024              # smaller retry if the primary size OOMs
+MAX_EDGE_OOM = 1024               # smaller retry if the primary size OOMs (also used by --fast)
+MAX_EDGE_OOM_MIN = 768            # final smaller retry when the fallback model is the same as primary
 JPEG_QUALITY = 85
 NUM_CTX = 4096
 KEEP_ALIVE = "60m"               # keep the model resident between images
@@ -822,15 +824,17 @@ def _caption_profile(model: str) -> str:
 
 def analyze_vlm(client, work: Image.Image, fast: bool, prompt: "str | None" = None,
                 model: "str | None" = None, parent_workflow: "str | None" = None) -> tuple[dict, str]:
-    """Run the VLM with an OOM ladder: primary@1536 -> primary@1024 -> fallback@1024.
+    """Run the VLM with an OOM ladder: primary@1536 -> primary@1024 (and fallback@1024 if distinct).
     Returns (coerced_fields, model_used). `prompt` and `model` (the primary) default to VLM_PROMPT
     and MODEL_PRIMARY; only eval/run_qwen.py passes them."""
     prompt = VLM_PROMPT if prompt is None else prompt
     primary = model or MODEL_PRIMARY
     if fast:
-        ladder = [(MODEL_FALLBACK, MAX_EDGE), (MODEL_FALLBACK, MAX_EDGE_OOM)]
-    else:
+        ladder = [(MODEL_FALLBACK, MAX_EDGE_OOM), (MODEL_FALLBACK, MAX_EDGE_OOM_MIN)]
+    elif MODEL_FALLBACK != primary:
         ladder = [(primary, MAX_EDGE), (primary, MAX_EDGE_OOM), (MODEL_FALLBACK, MAX_EDGE_OOM)]
+    else:
+        ladder = [(primary, MAX_EDGE), (primary, MAX_EDGE_OOM)]
 
     last_err = None
     for model, edge in ladder:
@@ -1918,8 +1922,8 @@ def cmd_run(args):
 
         total_all = conn.execute("SELECT COUNT(*) c FROM images").fetchone()["c"]
         print(f"Library: {total_all} images tracked ({newly} newly queued). "
-              f"Processing {len(todo)} now with {'4b (fast)' if args.fast else '9b'} "
-              f"at {MAX_EDGE}px.")
+              f"Processing {len(todo)} now with {MODEL_FALLBACK if args.fast else MODEL_PRIMARY} "
+              f"at {MAX_EDGE_OOM if args.fast else MAX_EDGE}px{' (fast)' if args.fast else ''}.")
         if pidfile:
             print(f"PID {os.getpid()} written to {pidfile}  (stop with: kill -INT $(cat {pidfile}))")
         print()
@@ -2571,58 +2575,74 @@ def cmd_embed(args):
     processed = 0
     try:
         with gpu_queue.Workflow("photo-ingest", priority="background", total=len(rows)) as wf:
-            idx = 0
-            while idx < len(rows):
-                wf.wait_if_paused()
-                batch = rows[idx:idx + embed_chunk]
-                with gpu_queue.lease(
-                    "photo-ingest",
-                    "photo-embed.v1",
-                    priority="background",
-                    parent=wf.id,
-                    timeout=gpu_queue.INGEST_ACQUIRE_TIMEOUT,
-                    total=len(batch),
-                ) as lease:
-                    lease.check_active()
-                    lease.progress("run", 0)
-                    batch_done = 0
-                    yielded = False
-                    for r in batch:
-                        idx += 1
-                        processed += 1
-                        path = r["path"]
-                        text = build_embed_text(r)
-                        if not text:
-                            skipped += 1
-                            batch_done += 1
+            for start in range(0, len(rows), embed_chunk):
+                batch = rows[start:start + embed_chunk]
+                # Reuse one step key across mid-batch checkpoints so the scheduler resumes the
+                # existing queued/paused step instead of leaving an orphan step behind (DAN-489).
+                step_key = str(uuid4())
+                batch_done = 0
+                while batch_done < len(batch):
+                    wf.wait_if_paused()
+                    try:
+                        with gpu_queue.lease(
+                            "photo-ingest",
+                            "photo-embed.v1",
+                            priority="background",
+                            parent=wf.id,
+                            timeout=gpu_queue.INGEST_ACQUIRE_TIMEOUT,
+                            total=len(batch),
+                            key=step_key,
+                        ) as lease:
+                            lease.check_active()
                             lease.progress("run", batch_done)
-                            continue  # nothing to embed (e.g. blank caption) -- leave unindexed, not an error
-                        try:
-                            vec = infer_embed(args.base_url, api_key, EMBED_MODEL, text)
-                            conn.execute(
-                                "INSERT OR REPLACE INTO embeddings(path, embed_version, model, dims, vector, created_at) "
-                                "VALUES(?,?,?,?,?,?)",
-                                (path, EMBED_VERSION, EMBED_MODEL, len(vec), pack_vector(vec),
-                                 datetime.now(timezone.utc).isoformat(timespec="seconds")))
-                            conn.commit()
-                            done += 1
-                        except Exception as e:  # noqa: BLE001
-                            errs += 1
-                            print(f"[{processed}/{len(rows)}] {Path(path).name:24s} -> ERROR {_exc_text(e)[:70]}")
-                        batch_done += 1
-                        lease.progress("run", batch_done)
-                        if processed % 200 == 0 or processed == len(rows):
-                            elapsed = time.time() - t0
-                            eta = (elapsed / processed) * (len(rows) - processed)
-                            print(f"[{processed}/{len(rows)}] embedded  ({elapsed/processed*1000:.0f}ms/img, ETA {_fmt_eta(eta)})")
-                        if lease.should_yield and batch_done < len(batch):
-                            yielded = True
-                            break
-                    if yielded:
-                        lease.finish("checkpoint", "response_end", batch_done)
-                    else:
-                        lease.finish("ok", "response_end", batch_done)
-                    wf.advance(processed)
+                            yielded = False
+                            cancelled = False
+                            while batch_done < len(batch):
+                                r = batch[batch_done]
+                                processed += 1
+                                path = r["path"]
+                                text = build_embed_text(r)
+                                if not text:
+                                    skipped += 1
+                                else:
+                                    try:
+                                        vec = infer_embed(args.base_url, api_key, EMBED_MODEL, text)
+                                        conn.execute(
+                                            "INSERT OR REPLACE INTO embeddings(path, embed_version, model, dims, vector, created_at) "
+                                            "VALUES(?,?,?,?,?,?)",
+                                            (path, EMBED_VERSION, EMBED_MODEL, len(vec), pack_vector(vec),
+                                             datetime.now(timezone.utc).isoformat(timespec="seconds")))
+                                        conn.commit()
+                                        done += 1
+                                    except Exception as e:  # noqa: BLE001
+                                        errs += 1
+                                        print(f"[{processed}/{len(rows)}] {Path(path).name:24s} -> ERROR {_exc_text(e)[:70]}")
+                                batch_done += 1
+                                lease.progress("run", batch_done)
+                                if processed % 200 == 0 or processed == len(rows):
+                                    elapsed = time.time() - t0
+                                    eta = (elapsed / processed) * (len(rows) - processed)
+                                    print(f"[{processed}/{len(rows)}] embedded  ({elapsed/processed*1000:.0f}ms/img, ETA {_fmt_eta(eta)})")
+                                if lease.should_yield and batch_done < len(batch):
+                                    if lease.cancelled:
+                                        cancelled = True
+                                    else:
+                                        yielded = True
+                                    break
+                            if cancelled:
+                                lease.finish("cancelled", "response_end", batch_done)
+                            elif yielded:
+                                lease.finish("checkpoint", "response_end", batch_done)
+                            else:
+                                lease.finish("ok", "response_end", batch_done)
+                            wf.advance(processed)
+                            if cancelled:
+                                raise gpu_queue.QueueCancelled("step_cancelled")
+                    except Exception as err:
+                        if gpu_queue.is_paused_error(err):
+                            gpu_queue.wait_while_paused("photo-ingest", err.job["id"])
+                            continue
+                        raise
             if errs:
                 wf.mark_failed()
     except (KeyboardInterrupt, gpu_queue.QueueCancelled):
@@ -3548,7 +3568,8 @@ def build_parser() -> argparse.ArgumentParser:
     r = sub.add_parser("run", help="Process one or more folders (resumable).")
     r.add_argument("folder", type=Path, nargs="+", help="One or more folders to scan recursively.")
     r.add_argument("--db", type=Path, default=Path(DB_DEFAULT))
-    r.add_argument("--fast", action="store_true", help=f"Use {MODEL_FALLBACK} instead of {MODEL_PRIMARY}.")
+    r.add_argument("--fast", action="store_true",
+                   help=f"Run {MODEL_FALLBACK} at {MAX_EDGE_OOM}px instead of {MAX_EDGE}px for faster captioning.")
     r.add_argument("--limit", type=int, help="Process at most N images this run.")
     r.add_argument("--ext", nargs="+", metavar="EXT",
                    help="Only queue these file extensions (e.g. --ext arw). Default: all supported types.")

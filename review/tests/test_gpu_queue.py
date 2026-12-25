@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 import os
 import sqlite3
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -27,6 +29,7 @@ import gpu_queue  # noqa: E402
 import photo_cull as pc  # noqa: E402
 from review import gpu_export, search  # noqa: E402
 
+import gpu_scheduler.client as gs_client  # noqa: E402
 from gpu_scheduler.client import Client, ConflictError, LeaseLostError, TransportError  # noqa: E402
 
 
@@ -119,27 +122,53 @@ class ScheduledPhotoCullingTests(HTTPFixture, unittest.TestCase):
                 "SELECT sample_profile, outcome, proof, end_done FROM leases ORDER BY fence"
             ).fetchall()]
 
-    def test_analyze_vlm_leases_caption9_with_keep_alive_zero_and_oom_fallback_to_caption4(self):
+    def test_analyze_vlm_leases_caption9_with_keep_alive_zero_and_oom_downshifts_on_9b(self):
         calls = []
 
         class FakeOllama:
             def chat(self, **kwargs):
                 calls.append(kwargs)
-                if len(calls) < 3:
+                if len(calls) == 1:
                     raise RuntimeError("CUDA out of memory")
                 return {"message": {"content": _make_vlm_json()}}
 
-        img = Image.new("RGB", (64, 64), (120, 140, 160))
+        img = Image.new("RGB", (2000, 1000), (120, 140, 160))
         fields, model_used = pc.analyze_vlm(FakeOllama(), img, fast=False)
-        self.assertEqual(model_used, pc.MODEL_FALLBACK)
+        self.assertEqual(model_used, pc.MODEL_PRIMARY)
+        self.assertEqual(pc.MODEL_FALLBACK, pc.MODEL_PRIMARY)
         self.assertEqual(fields["subject"], "dog")
-        self.assertEqual([c["keep_alive"] for c in calls], [0, 0, 0])
+        self.assertEqual([c["model"] for c in calls], [pc.MODEL_PRIMARY, pc.MODEL_PRIMARY])
+        self.assertEqual([c["keep_alive"] for c in calls], [0, 0])
+        edges = [max(Image.open(io.BytesIO(c["messages"][0]["images"][0])).size) for c in calls]
+        self.assertEqual(edges, [2000, pc.MAX_EDGE_OOM])
 
         leases = self._leases()
         self.assertEqual([l["sample_profile"] for l in leases],
-                         ["photo-caption9.v1", "photo-caption9.v1", "photo-caption4.v1"])
-        self.assertEqual([l["outcome"] for l in leases], ["oom", "oom", "ok"])
-        self.assertEqual([l["proof"] for l in leases], ["response_end", "response_end", "response_end"])
+                         ["photo-caption9.v1", "photo-caption9.v1"])
+        self.assertEqual([l["outcome"] for l in leases], ["oom", "ok"])
+        self.assertEqual([l["proof"] for l in leases], ["response_end", "response_end"])
+
+    def test_analyze_vlm_fast_uses_installed_9b_at_smaller_edge(self):
+        calls = []
+
+        class FakeOllama:
+            def chat(self, **kwargs):
+                calls.append(kwargs)
+                if len(calls) == 1:
+                    raise RuntimeError("CUDA out of memory")
+                return {"message": {"content": _make_vlm_json()}}
+
+        img = Image.new("RGB", (2000, 1000), (120, 140, 160))
+        fields, model_used = pc.analyze_vlm(FakeOllama(), img, fast=True)
+        self.assertEqual(model_used, pc.MODEL_PRIMARY)
+        self.assertEqual(fields["subject"], "dog")
+        self.assertEqual([c["model"] for c in calls], [pc.MODEL_PRIMARY, pc.MODEL_PRIMARY])
+        edges = [max(Image.open(io.BytesIO(c["messages"][0]["images"][0])).size) for c in calls]
+        self.assertEqual(edges, [pc.MAX_EDGE_OOM, pc.MAX_EDGE_OOM_MIN])
+
+        leases = self._leases()
+        self.assertEqual([l["sample_profile"] for l in leases], ["photo-caption9.v1", "photo-caption9.v1"])
+        self.assertEqual([l["outcome"] for l in leases], ["oom", "ok"])
 
     def test_a_caption_that_runs_out_its_turn_is_a_lost_turn_and_is_not_tried_twice(self):
         chats = []
@@ -226,6 +255,104 @@ class ScheduledPhotoCullingTests(HTTPFixture, unittest.TestCase):
             self.assertEqual(steps[0]["profile"], "photo-embed.v1")
             self.assertEqual(steps[0]["parent"], workflows[0]["id"])
             self.assertEqual(steps[0]["state"], "succeeded")
+
+    def _run_embed_mid_batch_pause_test(self, *, pause_target: str):
+        self.registry.create("op", "operator")
+        op = Client(self.url, self.registry.directory / "op.token", mode="queue")
+        orig_sleep = time.sleep
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "test.db"
+            conn = pc.connect(db_path)
+            for i in range(5):
+                conn.execute(
+                    "INSERT INTO images(path, filename, status, caption) VALUES(?,?,?,?)",
+                    (f"/tmp/p{i}.jpg", f"p{i}.jpg", "ok", f"Caption number {i}"),
+                )
+            conn.commit()
+            conn.close()
+
+            seen_texts = []
+            saw_paused = threading.Event()
+            resumer_err = []
+
+            def resume_once_paused(target_id: str, expect_step_id: str):
+                try:
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline:
+                        jobs = {j["id"]: j for j in self._jobs()}
+                        target = jobs.get(target_id)
+                        step = jobs.get(expect_step_id)
+                        if target and step and target["state"] == "paused" and step["state"] == "paused" and step["done"] == 2:
+                            saw_paused.set()
+                            st = op.status(target_id)
+                            op.control(target_id, st["rev"], "resume")
+                            return
+                        orig_sleep(0.02)
+                    resumer_err.append(f"Timed out waiting for paused state: {self._jobs()}")
+                except Exception as exc:  # noqa: BLE001
+                    resumer_err.append(repr(exc))
+
+            resumer_thread = None
+
+            def fake_embed(base_url, api_key, model, text):
+                nonlocal resumer_thread
+                seen_texts.append(text)
+                if len(seen_texts) == 2:
+                    jobs = self._jobs()
+                    wf = next(j for j in jobs if j["kind"] == "workflow")
+                    step = next(j for j in jobs if j["kind"] == "step")
+                    target_id = wf["id"] if pause_target == "workflow" else step["id"]
+                    st = op.status(target_id)
+                    op.control(target_id, st["rev"], "pause")
+                    # Wait long enough for the fast heartbeat to receive pause_requested.
+                    orig_sleep(0.15)
+                    resumer_thread = threading.Thread(
+                        target=resume_once_paused, args=(target_id, step["id"]), daemon=True
+                    )
+                    resumer_thread.start()
+                return [0.1, 0.2, 0.3]
+
+            args = SimpleNamespace(
+                db=db_path, folder=None, api_key=None, force=False, limit=None,
+                base_url="http://localhost:11434/v1",
+            )
+            with mock.patch.object(gs_client, "HEARTBEAT_INTERVAL", 0.03), \
+                 mock.patch.object(gpu_queue.time, "sleep", side_effect=lambda s: orig_sleep(min(s, 0.02))), \
+                 mock.patch.object(pc, "infer_embed", side_effect=fake_embed):
+                pc.cmd_embed(args)
+
+            if resumer_thread is not None:
+                resumer_thread.join(timeout=5.0)
+            self.assertEqual(resumer_err, [])
+            self.assertTrue(saw_paused.is_set(), f"Never observed paused checkpoint: {self._jobs()}")
+            self.assertEqual(len(seen_texts), 5)
+
+            conn = pc.connect(db_path)
+            embedded_count = conn.execute("SELECT COUNT(*) FROM embeddings").fetchone()[0]
+            conn.close()
+            self.assertEqual(embedded_count, 5)
+
+            jobs = self._jobs()
+            workflows = [j for j in jobs if j["kind"] == "workflow"]
+            steps = [j for j in jobs if j["kind"] == "step"]
+            self.assertEqual(len(workflows), 1)
+            self.assertEqual(workflows[0]["state"], "succeeded")
+            self.assertEqual(workflows[0]["done"], 5)
+            self.assertEqual(len(steps), 1, f"Expected single resumed step, got {steps}")
+            self.assertEqual(steps[0]["state"], "succeeded")
+            self.assertEqual(steps[0]["done"], 5)
+            self.assertEqual(steps[0]["total"], 5)
+            self.assertEqual([j for j in steps if j["state"] in ("queued", "paused")], [])
+
+            leases = self._leases()
+            self.assertEqual([l["outcome"] for l in leases], ["checkpoint", "ok"])
+            self.assertEqual([l["end_done"] for l in leases], [2, 5])
+
+    def test_cmd_embed_pause_and_resume_workflow_mid_batch_finishes_cleanly(self):
+        self._run_embed_mid_batch_pause_test(pause_target="workflow")
+
+    def test_cmd_embed_pause_and_resume_step_mid_batch_finishes_cleanly(self):
+        self._run_embed_mid_batch_pause_test(pause_target="step")
 
     def test_cmd_pets_spawns_bounded_child_with_queue_off_and_child_exit_proof(self):
         with tempfile.TemporaryDirectory() as td:

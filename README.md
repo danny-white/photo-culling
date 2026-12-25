@@ -61,8 +61,7 @@ audit the AI. Both feed prompt/threshold refinements back into stage 1.
 
 ```bash
 ./venv/bin/pip install -r requirements.txt
-ollama pull qwen3.5:9b       # primary (best quality)
-ollama pull qwen3.5:4b       # fallback / --fast
+ollama pull qwen3.5:9b       # vision model (primary, --fast uses 1024px)
 sudo apt-get install -y libimage-exiftool-perl   # optional: EXIF for CR3 / other non-TIFF raws
 ```
 
@@ -90,8 +89,8 @@ sudo apt-get install -y libimage-exiftool-perl   # optional: EXIF for CR3 / othe
 ./venv/bin/python photo_cull.py export --xmp
 ```
 
-`run` accepts **multiple folders** (`run /lib/2024 /lib/2025`). Useful flags: `--fast` (4B
-model), `--limit N` (stop after N — good for a trial), `--ext arw` (only these extensions),
+`run` accepts **multiple folders** (`run /lib/2024 /lib/2025`). Useful flags: `--fast` (1024 px
+resize on 9B), `--limit N` (stop after N — good for a trial), `--ext arw` (only these extensions),
 `--force` (reprocess done), `--no-recursive`, `--pidfile` (defaults to `<db>.pid`, so you can
 `kill -INT $(cat <db>.pid)`).
 

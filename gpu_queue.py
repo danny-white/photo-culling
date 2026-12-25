@@ -75,6 +75,8 @@ class _LeaseHandle:
     def __init__(self, raw):
         self._raw = raw
         self._finished = False
+        job = getattr(raw, "job", None)
+        self._done = int(job["done"]) if isinstance(job, dict) and "done" in job else 0
 
     @property
     def id(self) -> str:
@@ -92,6 +94,7 @@ class _LeaseHandle:
         self._raw.check_active()
 
     def progress(self, phase: str, done: int) -> None:
+        self._done = max(self._done, int(done))
         try:
             self._raw.progress(phase, done)
         except Exception:  # noqa: BLE001 - best-effort progress update
@@ -181,6 +184,26 @@ def is_scheduler_error(err: BaseException) -> bool:
     return is_enabled() and isinstance(err, _import_client_module().ClientError)
 
 
+def is_paused_error(err: BaseException) -> bool:
+    """True when acquiring a step fails because the job is currently paused in the scheduler."""
+    return is_enabled() and isinstance(err, _import_client_module().PausedJobError)
+
+
+def wait_while_paused(app: str, job_id: str, poll_interval: float = 1.0) -> None:
+    """Block until a paused workflow or step is resumed; raise QueueCancelled if cancelled."""
+    if not is_enabled():
+        return
+    client = get_client(app)
+    while True:
+        st = client.status(job_id)
+        state = st["state"]
+        if state == "cancelled":
+            raise QueueCancelled("job_cancelled")
+        if state != "paused":
+            return
+        time.sleep(poll_interval)
+
+
 @contextmanager
 def lease(
     app: str,
@@ -190,6 +213,7 @@ def lease(
     parent: str | None = None,
     timeout: float | None = None,
     total: int = 1,
+    key: str | None = None,
     on_unavailable: str = "raise",
 ):
     """Acquire a GPU scheduler lease for one atomic unit of work.
@@ -239,11 +263,11 @@ def lease(
             return
         raise
 
-    key = str(uuid4())
+    step_key = key or str(uuid4())
     effective_priority = None if parent is not None else priority
     cm = client.lease(
         profile,
-        key=key,
+        key=step_key,
         parent=parent,
         priority=effective_priority,
         timeout=timeout,
@@ -257,7 +281,7 @@ def lease(
             try:
                 stale = client.submit(
                     profile,
-                    key=key,
+                    key=step_key,
                     parent=parent,
                     priority=effective_priority,
                     total=total,
@@ -294,7 +318,7 @@ def lease(
             else:
                 outcome = "error"
             try:
-                handle.finish(outcome=outcome, proof="unknown", done=0)
+                handle.finish(outcome=outcome, proof="unknown", done=handle._done)
             except Exception:  # noqa: BLE001
                 pass
         raise
