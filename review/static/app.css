@@ -1,28 +1,36 @@
 :root{
-  --bg:#0d1012; --panel:#15191c; --panel-2:#1b2125; --panel-3:#212a2f;
-  --line:#283037; --line-2:#333d44;
-  --ink:#e9edf0; --ink-2:#9aa4ab; --ink-3:#606c73;
-  --accent:#46b1c9; --accent-dim:#2b6f80; --accent-ink:#06171c;
-  --keep:#57b981; --review:#e2a93f; --reject:#d65750;
-  --radius:11px; --radius-sm:7px; --radius-xs:5px;
+  --bg:#0C0D0E; --panel:#15171A; --panel-2:#1A1C1F; --panel-3:#22262B;
+  --line:#2B2F36; --line-2:#383E47;
+  --ink:#F2F3F4; --ink-2:#9BA1A8; --ink-3:#6F7782;
+  --accent:#93B4FF; --accent-dim:#5B7BC4; --accent-ink:#0B1020;
+  --keep:#41D18A; --review:#F3C04B; --reject:#FF5D52;
+  --radius:6px; --radius-sm:6px; --radius-xs:5px;
   --mono:ui-monospace,"SF Mono","JetBrains Mono",Menlo,Consolas,monospace;
-  --sans:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",sans-serif;
-  --shadow:0 6px 24px -8px rgba(0,0,0,.6);
+  --sans:system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",sans-serif;
+  --shadow:0 4px 16px -6px rgba(0,0,0,.55);
 }
 *{box-sizing:border-box}
 html,body{margin:0}
-body{background:radial-gradient(1200px 600px at 80% -10%, #12181c 0%, transparent 60%),var(--bg);
-  color:var(--ink); font-family:var(--sans); font-size:14px; line-height:1.5; -webkit-font-smoothing:antialiased}
+body{background:var(--bg);
+  color:var(--ink); font-family:var(--sans); font-size:14px; line-height:1.5; -webkit-font-smoothing:antialiased; padding-top:40px}
 a{color:var(--accent)}
-.app{max-width:1500px; margin:0 auto; min-height:100vh; padding:14px; display:flex; flex-direction:column; gap:12px}
+.cb-studio-bar{position:fixed;top:0;left:0;right:0;height:40px;z-index:25;display:flex;align-items:center;gap:16px;padding:0 16px;
+  background:#141619;border-bottom:1px solid var(--line);font:500 13px/1 var(--sans);color:var(--ink);user-select:none}
+.cb-studio-brand{display:flex;align-items:center;gap:8px;font-weight:700;color:var(--ink);text-decoration:none;white-space:nowrap}
+.cb-studio-dot{width:8px;height:8px;border-radius:2px;background:var(--accent);flex:none}
+.cb-studio-mods{display:flex;align-items:stretch;height:100%;gap:2px}
+.cb-studio-mods a{display:flex;align-items:center;padding:0 12px;color:var(--ink-2);text-decoration:none;font-weight:600;font-size:12.5px;position:relative;white-space:nowrap}
+.cb-studio-mods a:hover,.cb-studio-mods a.on{color:var(--ink)}
+.cb-studio-mods a.on::after{content:"";position:absolute;left:8px;right:8px;bottom:0;height:2px;background:var(--accent)}
+.app{max-width:1500px; margin:0 auto; min-height:calc(100vh - 40px); padding:14px; display:flex; flex-direction:column; gap:12px}
 button{font-family:var(--sans)}
 
 /* topbar */
 .topbar{display:flex; align-items:center; gap:14px; flex-wrap:wrap;
-  background:linear-gradient(180deg,var(--panel-2),var(--panel)); border:1px solid var(--line);
-  border-radius:var(--radius); padding:10px 14px; box-shadow:var(--shadow)}
+  background:var(--panel); border:1px solid var(--line);
+  border-radius:var(--radius); padding:10px 14px}
 .brand{display:flex; align-items:center; gap:10px; font-weight:650}
-.brand .dot{width:10px;height:10px;border-radius:50%;background:var(--accent);box-shadow:0 0 12px var(--accent)}
+.brand .dot{width:8px;height:8px;border-radius:2px;background:var(--accent)}
 .brand small{color:var(--ink-3); font-weight:500; letter-spacing:.4px; text-transform:uppercase; font-size:10.5px}
 .applink{font-size:12.5px; color:var(--ink-2); text-decoration:none; padding:6px 11px;
   border:1px solid var(--line); border-radius:var(--radius-xs)}

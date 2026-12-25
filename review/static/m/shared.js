@@ -384,6 +384,7 @@ function paintImport() {
     if (el.textContent !== (line ? line[0] : '')) el.textContent = line ? line[0] : '';
   }
   for (const el of document.querySelectorAll('[data-cb-last-import]')) el.textContent = lastImport();
+  paintSyncChip();
 }
 async function pollImport() {
   clearTimeout(impT);
@@ -393,8 +394,149 @@ async function pollImport() {
   clearTimeout(impT);
   impT = setTimeout(pollImport, imp && imp.state === 'running' ? 10000 : 60000);
 }
-document.addEventListener('visibilitychange', () => { if (!document.hidden) pollImport(); });
-if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', pollImport); else pollImport();
 
-return { esc, api, plural, faceImg, facePic, dialog, ask, askName, toast, pickPerson, assign, details, detailsOpen: () => !!D, paintImport };
+/* ---------------------------------------------------------------- unified studio bar & sync popover (DAN-518, DAN-524) */
+let syncData = null, syncOpen = false, syncTrigger = null, syncPop = null, unsentAction = null;
+const isPublicHost = () => location.hostname === 'photos.dannywhite.co';
+
+function activeModule() {
+  const p = location.pathname;
+  if (p.endsWith('/practice.html')) return 'practice';
+  if (p.endsWith('/gallery.html')) return location.hash.startsWith('#/people') || location.hash.startsWith('#/person/') || location.hash.startsWith('#/group/') || location.hash.startsWith('#/faces/') || location.hash.startsWith('#/review/') ? 'people' : 'gallery';
+  if (p === '/' || p === '/index.html') return 'monitor';
+  return 'cull';
+}
+function paintStudioActive() {
+  const mod = activeModule();
+  for (const a of document.querySelectorAll('.cb-studio-mods a')) {
+    const on = a.dataset.mod === mod;
+    a.classList.toggle('on', on);
+    if (on) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
+  }
+}
+function paintSyncChip() {
+  if (!syncTrigger) return;
+  const unsentDays = syncData?.unsent_days?.length || 0;
+  const queued = syncData?.queued_lr || 0;
+  const failed = syncData?.failed_total || 0;
+  const ing = importLine();
+  let cls = 'ok', text = 'Synced';
+  const parts = [];
+  if (ing) parts.push(ing[1] ? 'Ingest stalled' : 'Importing…');
+  if (unsentDays) parts.push(unsentDays + ' unsent');
+  if (failed) parts.push(failed + ' merge ' + (failed === 1 ? 'issue' : 'issues'));
+  if (!parts.length && queued) parts.push(queued + ' waiting for LR');
+  if (parts.length) {
+    text = parts.join(' · ');
+    cls = (ing && ing[1]) || failed ? 'warn' : unsentDays ? 'warn' : 'info';
+  }
+  syncTrigger.innerHTML = '<span class="cb-dot ' + cls + '" aria-hidden="true"></span><span class="cb-num">' + esc(text) + '</span>';
+  if (syncOpen && syncPop) renderSyncPop();
+}
+function renderSyncPop() {
+  if (!syncPop) return;
+  const d = syncData || { unsent_days: [], unsent_decisions: 0, queued_lr: 0, failed_total: 0, failed_merges: [] };
+  const unsentN = d.unsent_days.length;
+  const ing = importLine();
+  const last = lastImport();
+  const unsentHtml = unsentN
+    ? '<div class="cb-sync-row"><span><b>' + plural(unsentN, 'day') + ' unsent</b><small>' + plural(d.unsent_decisions, 'decision') + ' ready for Lightroom</small></span>' +
+      '<button type="button" class="cb-btn pri" data-sync="send">Send</button></div>'
+    : '<p class="cb-muted">All local cull decisions have been sent.</p>';
+  const lrHtml = d.queued_lr
+    ? '<div class="cb-sync-row"><span><b>' + plural(d.queued_lr, 'decision') + ' queued for Lightroom</b><small>Waiting for Lightroom Classic sync on Mac</small></span></div>'
+    : '<p class="cb-muted">No pending decisions waiting for Lightroom.</p>';
+  const ingHtml = ing
+    ? '<p class="' + (ing[1] ? 'cb-warn' : 'cb-muted') + '">' + esc(ing[0]) + '</p>'
+    : '<p class="cb-muted">' + esc(last || 'Ingest watcher idle.') + '</p>';
+  const failHtml = d.failed_total
+    ? d.failed_merges.slice(0, 6).map(m =>
+        '<div class="cb-sync-row"><span><b>' + esc(m.file || m.kind.toUpperCase()) + ' · ' + esc(m.day.split('/').pop()) + '</b><small>' +
+        esc(m.error || m.status) + (m.sources ? ' · ' + m.sources + ' RAWs kept intact' : '') + '</small></span>' +
+        '<a class="cb-btn" href="/m/#/day/' + m.day.split('/').map(encodeURIComponent).join('/') + '">Open</a></div>').join('') +
+      (d.failed_total > 6 ? '<p class="cb-muted">Showing 6 of ' + d.failed_total + ' failed/refused merges.</p>' : '')
+    : '<p class="cb-muted">No failed or refused merges.</p>';
+  syncPop.innerHTML =
+    '<div class="cb-sync-sec"><h5>Unsent culls <span class="cb-num">' + unsentN + '</span></h5>' + unsentHtml + '</div>' +
+    '<div class="cb-sync-sec"><h5>Lightroom sync</h5>' + lrHtml + '</div>' +
+    '<div class="cb-sync-sec"><h5>Ingest pipeline</h5>' + ingHtml + '</div>' +
+    (!isPublicHost() ? '<div class="cb-sync-sec"><h5>Failed / refused merges <span class="cb-num' + (d.failed_total ? ' warn' : '') + '">' + d.failed_total + '</span></h5>' + failHtml + '</div>' : '');
+}
+async function refreshSync() {
+  if (isPublicHost()) { paintSyncChip(); return; }
+  try { syncData = await api('/m/api/sync-summary'); } catch { /* leave previous */ }
+  paintSyncChip();
+}
+function mountStudioBar() {
+  if (!document.documentElement.classList.contains('wide') || document.querySelector('.cb-studio-bar')) return;
+  const pub = isPublicHost();
+  const bar = document.createElement('nav');
+  bar.className = 'cb-studio-bar';
+  bar.setAttribute('aria-label', 'Culling Bay modules');
+  bar.innerHTML =
+    '<a class="cb-studio-brand" href="/m/"><span class="cb-studio-dot" aria-hidden="true"></span><span>Culling Bay</span></a>' +
+    '<div class="cb-studio-mods">' +
+      '<a href="/m/" data-mod="cull">Cull</a>' +
+      '<a href="/m/gallery.html" class="glink" data-mod="gallery">Gallery</a>' +
+      (pub ? '' : '<a href="/m/gallery.html#/people" class="people-link" data-mod="people">People</a>') +
+      '<a href="/m/practice.html" class="plink" data-mod="practice">Practice</a>' +
+      '<a href="/" class="monitor-link" data-mod="monitor">' + (pub ? 'Photography' : 'Monitor') + '</a>' +
+    '</div>' +
+    '<div class="cb-studio-right">' +
+      '<button type="button" class="cb-sync-btn" aria-expanded="false" aria-haspopup="dialog"><span class="cb-dot ok"></span><span>Synced</span></button>' +
+      '<div class="cb-sync-pop" role="dialog" aria-label="Sync and pipeline status" hidden></div>' +
+    '</div>';
+  document.documentElement.classList.add('has-studio');
+  document.body.prepend(bar);
+  syncTrigger = bar.querySelector('.cb-sync-btn');
+  syncPop = bar.querySelector('.cb-sync-pop');
+  paintStudioActive();
+  window.addEventListener('hashchange', paintStudioActive);
+  syncTrigger.addEventListener('click', e => {
+    e.stopPropagation();
+    syncOpen = !syncOpen;
+    syncPop.hidden = !syncOpen;
+    syncTrigger.setAttribute('aria-expanded', String(syncOpen));
+    if (syncOpen) { renderSyncPop(); refreshSync(); }
+  });
+  syncPop.addEventListener('click', e => {
+    const b = e.target.closest('[data-sync="send"]');
+    if (b) {
+      syncOpen = false; syncPop.hidden = true; syncTrigger.setAttribute('aria-expanded', 'false');
+      if (unsentAction) unsentAction(); else location.href = '/m/#send-all';
+      return;
+    }
+    if (e.target.closest('a[href]')) {
+      syncOpen = false; syncPop.hidden = true; syncTrigger.setAttribute('aria-expanded', 'false');
+    }
+  });
+  document.addEventListener('click', e => {
+    if (syncOpen && !bar.contains(e.target)) {
+      syncOpen = false; syncPop.hidden = true; syncTrigger.setAttribute('aria-expanded', 'false');
+    }
+  });
+  document.addEventListener('keydown', e => {
+    if (syncOpen && e.key === 'Escape') {
+      syncOpen = false; syncPop.hidden = true; syncTrigger.setAttribute('aria-expanded', 'false');
+      syncTrigger.focus();
+    }
+  });
+  refreshSync();
+}
+function setSyncHooks({ unsentDays, onSendAll } = {}) {
+  if (onSendAll) unsentAction = onSendAll;
+  if (Array.isArray(unsentDays)) {
+    syncData = Object.assign({ queued_lr: 0, failed_total: 0, failed_merges: [] }, syncData || {}, {
+      unsent_days: unsentDays.map(d => ({ day: d.day, count: d.unsent || 0 })),
+      unsent_decisions: unsentDays.reduce((t, d) => t + (d.unsent || 0), 0),
+    });
+    paintSyncChip();
+  }
+}
+
+document.addEventListener('visibilitychange', () => { if (!document.hidden) pollImport(); });
+if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', () => { mountStudioBar(); pollImport(); });
+else { mountStudioBar(); pollImport(); }
+
+return { esc, api, plural, faceImg, facePic, dialog, ask, askName, toast, pickPerson, assign, details, detailsOpen: () => !!D, paintImport, refreshSync, setSyncHooks, fmt };
 })();

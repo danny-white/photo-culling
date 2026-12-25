@@ -531,9 +531,8 @@ function detailHTML(s, f) {
   const body = lines.map(l => '<p class="sh-why">' + esc(l) + '</p>').join('') +
     (d && d.note ? '<p class="sh-why">Lightroom note: ' + esc(d.note) + '</p>' : '') +
     (f.caption ? '<p class="sh-cap">“' + esc(f.caption) + '”</p>' : '') +
-    (f.caption ? '<p class="sh-muted">The AI’s caption.</p>' : '') +
-    '<button class="pb2" data-act="details" data-id="' + f.id + '">Camera details, people, Find in Lightroom (I)</button>' +
-    '<button class="pb2" data-act="like" data-id="' + f.id + '" data-name="' + esc(stem(f.file)) + '">More like this: days with similar photos</button>';
+    '<button class="pb2 rail-action" data-act="details" data-id="' + f.id + '">Camera details, people, Find in Lightroom (I)</button>' +
+    '<button class="pb2 rail-action" data-act="like" data-id="' + f.id + '" data-name="' + esc(stem(f.file)) + '">More like this: days with similar photos</button>';
   return { head, body };
 }
 $('#sheet').addEventListener('click', e => { if (e.target.id === 'sheet') closeSheet(); });
@@ -598,7 +597,12 @@ function bindPhotos(root, perfT) {
         cbPerf.mark('card_photo', ms, { name: img(id, 'view'), detail: waited ? 'waited' : 'prefetched' });
         if (S.perfDay !== undefined) { cbPerf.mark('day_open', performance.now() - S.perfDay, { detail: S.day && S.day.day }); S.perfDay = undefined; }
       }
-      if (timed && S.screen === 'cull') schedulePrefetch(true);
+      if (timed && S.screen === 'cull') {
+        schedulePrefetch(true);
+        paintDarkroomAnalysis(im, p);
+      } else if (S.screen === 'picker' && p.closest('#pk-main')) {
+        paintDarkroomAnalysis(im, p);
+      }
     };
     const preloaded = im.complete && im.naturalWidth;
     if (preloaded) ready(); else { im.addEventListener('load', ready, { once: true }); fitPhoto(p); }
@@ -669,6 +673,14 @@ S.dayView = recall('cbm-dayview', 'date');
 // The camera's AF point as a box on the photo: off unless you turn it on (the AF button on a card).
 S.showAF = recall('cbm-show-af', false);
 document.documentElement.classList.toggle('hide-af', !S.showAF);
+S.hudMode = recall('cbm-hud', 'compact');   // 'off' | 'compact' | 'full'
+S.showBlinkies = false;
+S.wipeOn = false;
+S.wipePct = 50;
+S.loupeFace = null;
+const EXIF_CACHE = new Map();
+const FACES_CACHE = new Map();
+let exifTimer = 0;
 S.daySearch = '';
 S.yearsOpen = null;   // set of open years; the newest starts open
 const yearOf = d => d.day.slice(0, 4);
@@ -939,10 +951,10 @@ function panoKeepers(s) {
   return s.frames.slice(1).filter(f => ['hero','keep'].includes(frameMark(f)?.v));
 }
 function panoNote(s) {
-  const n = s.frames.length-1, k = panoKeepers(s).length;
+  const n = s.frames.length - 1, k = panoKeepers(s).length, left = n - k;
   return '<div class="pano-note">Keep or rate saves the panorama' +
-    (k ? ' and ' + k + ' selected RAW' + (k===1?'':'s') : '') +
-    (k<n ? ' · Rejects ' + (n-k) + ' RAW' + (n-k===1?'':'s') : '') + '</div>';
+    (k ? ' and ' + k + ' selected RAW' + (k === 1 ? '' : 's') : '') +
+    (left ? ' · Saves ' + left + (k ? ' other' : '') + ' source RAW' + (left === 1 ? '' : 's') + ', unflagged' : '') + '</div>';
 }
 function panoActions(s) {
   const p = s.merged.pano, busy = ['queued','running'].includes(p.job);
@@ -1076,15 +1088,27 @@ function preHeader(cards) {
     '<button data-act="pre-cards" aria-pressed="' + cards + '"' + (!n && !cards ? ' disabled' : '') + '>Cards</button></div>');
 }
 const frameLink = s => s.merged ? 'Open sources' : 'Open burst · ' + s.frames.length;
+function preRationale(s) {
+  const f = shown(s), parts = [];
+  const total = S.day?.stacks?.length || 0;
+  if (s.rank != null && total > 1) {
+    const pct = Math.max(1, Math.round((1 - s.rank / total) * 100));
+    parts.push('Rank ' + (s.rank + 1) + '/' + total + (pct <= 20 ? ' · Bottom ' + pct + '%' : ''));
+  }
+  if (f.badges?.length) parts.push(f.badges.join(' · '));
+  if (f.sharpness != null && f.sharpness < 45) parts.push('Soft (' + Math.round(f.sharpness) + ')');
+  return parts.join(' · ');
+}
 function preTile(s, side = '') {
   const f = shown(s), st = status(s), on = !side && marked(s), multi = s.frames.length > 1;
   const label = st.done ? st.v === 'reject' ? 'Rejected' : 'Kept' : '';
   const open = ' data-id="' + s.id + '"';
   const toggle = side || st.done ? 'data-act="pre-inspect"' : 'data-act="pre-mark" aria-pressed="' + on + '"';
   const action = side || st.done ? 'Open' : on ? 'Spare' : 'Mark';
+  const why = preRationale(s);
   return '<div class="pc-tile' + (side ? ' outside' : '') + (st.done ? ' st-' + st.v : '') + '">' +
-    '<button class="pc-pic" ' + toggle + open + ' aria-label="' + esc(action + ' ' + f.file + (side ? ', ' + side : '')) + '">' +
-    thumb(f) + (on ? '<b>' + IC.x + '</b>' : '') + '</button>' +
+    '<button class="pc-pic" ' + toggle + open + (why ? ' title="' + esc(why) + '"' : '') + ' aria-label="' + esc(action + ' ' + f.file + (side ? ', ' + side : '')) + '">' +
+    thumb(f) + (on ? '<b>' + IC.x + '</b>' : '') + (why && !side ? '<span class="pc-why">' + esc(why) + '</span>' : '') + '</button>' +
     '<div class="pc-caption"><span>' + esc([side, label, stem(f.file)].filter(Boolean).join(' · ')) + '</span>' +
     (!side && !st.done ? '<button class="pc-link" data-act="' + (multi ? 'pre-picker' : 'pre-open') + '"' + open + '>' +
       (multi ? frameLink(s) : 'Open') + '</button>' : '') + '</div></div>';
@@ -1132,23 +1156,30 @@ function vPreGrid() {
     (pending().length ? '' : '<p>No likely rejects left. <button class="pc-link" data-act="pre-exit">' +
       (firstOpen() < 0 ? 'Review the day' : 'Continue culling') + '</button></p>') + preRows().map(preRow).join('') + '</div>';
 }
-function preFigure(s, label, current = false) {
+function preFigure(s, label, current = false, emptyText = 'No photo') {
   const f = s && shown(s), st = s && status(s);
-  return '<figure' + (current ? ' class="pc-current"' : '') + '><figcaption><strong>' + label + '</strong>' +
+  const why = current && s ? preRationale(s) : '';
+  return '<figure class="' + (current ? 'pc-current' : !f ? 'pc-empty' : '') + '"><figcaption><strong>' + label + '</strong>' +
     (f ? ' · ' + esc(stem(f.file)) + (st.done ? st.v === 'reject' ? ' · Rejected' : ' · Kept' : '') : '') + '</figcaption>' +
-    (f ? '<button class="pc-image" data-act="pre-inspect" data-id="' + s.id + '"><img src="' + viewImage(f) + '" alt="' + esc(f.file) + '"></button>'
-      : '<div class="pc-image">No photo</div>') + '</figure>';
+    (f ? '<button class="pc-image" data-act="pre-inspect" data-id="' + s.id + '"><img src="' + viewImage(f) + '" alt="' + esc(f.file) + '">' +
+      (why ? '<span class="pc-reason">' + esc(why) + '</span>' : '') + '</button>'
+      : '<div class="pc-image pc-image-empty">' + esc(emptyText) + '</div>') + '</figure>';
 }
 function vPreCard() {
   const day = S.day.stacks, s = S.stacks[S.cursor], i = s.id, near = closest(s);
   const extra = near && Math.abs(near.id - i) > 1, multi = s.frames.length > 1;
   const off = status(s).done ? ' disabled' : '';
+  const leftList = pending(), posIdx = leftList.indexOf(s);
+  const posText = posIdx >= 0 ? (posIdx + 1) + ' of ' + leftList.length + ' left' : leftList.length + ' left';
   return preHeader(true) + '<div class="pc-trio' + (extra ? ' four' : '') + '">' +
-    preFigure(day[i - 1], 'Before') + preFigure(s, marked(s) ? 'Likely reject' : 'This stack', true) +
-    preFigure(day[i + 1], 'After') + (extra ? preFigure(near, 'Closest look-alike') : '') + '</div>' +
+    preFigure(day[i - 1], 'Before', false, 'Start of shoot') + preFigure(s, marked(s) ? 'Likely reject' : 'This stack', true) +
+    preFigure(day[i + 1], 'After', false, 'End of shoot') + (extra ? preFigure(near, 'Closest look-alike') : '') + '</div>' +
     '<div class="pc-controls"><div class="pc-nav"><button class="pc-btn" data-act="pre-prev" aria-label="Previous flagged stack">←</button>' +
+    '<span class="pc-counter">' + esc(posText) + '</span>' +
     '<button class="pc-btn" data-act="pre-next" aria-label="Next flagged stack">→</button>' +
     (multi ? '<button class="pc-link" data-act="pre-picker" data-id="' + i + '">' + frameLink(s) + '</button>' : '') +
+    (near ? '<button class="pc-link" data-act="compare-near">Compare (C)</button>' : '') +
+    '<span class="pc-keys">X reject · P / 1–5 keep · Z focus · Space not sure · I details</span>' +
     '</div><div class="pc-actions"><button class="pc-btn reject" data-act="pre-reject"' + off + '>Reject' + (multi ? ' all ' + s.frames.length : '') + '</button>' +
     '<button class="pc-btn" data-act="undo"' + (S.hist.length ? '' : ' disabled') + '>Undo</button>' +
     '<button class="pc-btn" data-act="pre-skip"' + (marked(s) ? '' : ' disabled') + '>Not sure</button>' +
@@ -1232,21 +1263,22 @@ function preAction(a, data = {}) {
       return decide(a === 'pre-keep' ? 'keep' : 'reject');
   }
 }
-// Read-only inspection for context (including bursts outside the row) and normal comparisons.
+// Synchronized Compare (C) & Survey (N) modes (DAN-521) + actionable side-by-side compare (DAN-520)
 function inspectStacks(s, other) {
+  if (other) return openCompare({ mode: 'stacks', leftStack: s, rightStack: other });
   const dialog = document.createElement('dialog');
   dialog.className = 'pc-dialog';
-  dialog.setAttribute('aria-label', other ? 'Side by side' : 'Inspect frames');
+  dialog.setAttribute('aria-label', 'Inspect frames');
   const frames = s.frames;
   let i = frames.indexOf(shown(s));
   const image = f => '<figure><img src="' + viewImage(f) + '" alt="' + esc(f.file) + '"><figcaption>' + esc(f.file) + '</figcaption></figure>';
-  dialog.innerHTML = '<header><strong>' + (other ? 'Side by side' : 'Inspect frames') + '</strong><button class="pc-btn">Close</button></header>' +
+  dialog.innerHTML = '<header><strong>Inspect frames</strong><button class="pc-btn">Close</button></header>' +
     '<div class="pc-pair"></div><div class="pc-nav"></div>';
   $('header button', dialog).onclick = () => dialog.close();
   const nav = $('.pc-nav', dialog);
   function render() {
-    $('.pc-pair', dialog).innerHTML = image(frames[i]) + (other ? image(shown(other)) : '');
-    if (!other && frames.length > 1) {
+    $('.pc-pair', dialog).innerHTML = image(frames[i]);
+    if (frames.length > 1) {
       nav.innerHTML = '<button class="pc-btn">Previous</button>' + (i + 1) + ' of ' + frames.length + '<button class="pc-btn">Next</button>';
       nav.firstChild.onclick = () => step(-1);
       nav.lastChild.onclick = () => step(1);
@@ -1254,12 +1286,259 @@ function inspectStacks(s, other) {
   }
   function step(d) { i = (i + frames.length + d) % frames.length; render(); }
   dialog.onkeydown = e => {
-    if (!other && ['ArrowLeft', 'ArrowRight'].includes(e.key)) { e.preventDefault(); step(e.key === 'ArrowLeft' ? -1 : 1); }
+    if (['ArrowLeft', 'ArrowRight'].includes(e.key)) { e.preventDefault(); step(e.key === 'ArrowLeft' ? -1 : 1); }
   };
   dialog.onclose = () => dialog.remove();
   render();
   document.body.append(dialog);
   dialog.showModal();
+}
+
+function defaultCompareConfig() {
+  const s = S.stacks[S.cursor];
+  if (!s) return null;
+  if (s.merged?.kind === 'hdr') {
+    const baseId = s.merged.hdr_value?.base_id || s.frames[1]?.id;
+    const baseFrame = s.frames.find(x => x.id === baseId);
+    if (baseFrame) return { mode: 'hdr', stack: s, leftFrame: s.frames[0], rightFrame: baseFrame };
+  }
+  if (s.frames.length > 1 && !s.merged) {
+    const lead = shown(s), cand = s.frames.find(x => x.id !== lead.id) || s.frames[1];
+    return { mode: 'burst', stack: s, leftFrame: lead, rightFrame: cand };
+  }
+  const near = closest(s) || S.stacks[S.cursor + 1] || S.stacks[S.cursor - 1];
+  if (near) return { mode: 'stacks', leftStack: s, rightStack: near };
+  return null;
+}
+
+function openCompare(cfg) {
+  if (!cfg) return toast('Nothing to compare alongside this frame');
+  const d = document.createElement('dialog');
+  d.className = 'cs-modal pc-dialog';
+  d.setAttribute('aria-label', 'Compare side by side');
+  let left = cfg.mode === 'stacks' ? shown(cfg.leftStack) : cfg.leftFrame;
+  let right = cfg.mode === 'stacks' ? shown(cfg.rightStack) : cfg.rightFrame;
+  let leftStack = cfg.leftStack || cfg.stack, rightStack = cfg.rightStack || cfg.stack;
+  let zoom = 1, panX = 0, panY = 0, locked = true;
+  let panR = { x: 0, y: 0 };
+
+  const sharpText = (f, other) => {
+    if (f.sharpness == null) return '';
+    const best = other.sharpness != null && f.sharpness >= other.sharpness;
+    const delta = other.sharpness > 0 && !best ? ' (' + Math.round((f.sharpness - other.sharpness) / other.sharpness * 100) + '%)' : best && other.sharpness != null ? ' · Best' : '';
+    return '<span class="cs-badge' + (best ? ' best' : '') + '">Sharp ' + Math.round(f.sharpness) + delta + '</span>';
+  };
+  const applyTransform = () => {
+    const lImg = $('.cs-l img', d), rImg = $('.cs-r img', d);
+    if (lImg) lImg.style.transform = 'translate(' + panX + 'px,' + panY + 'px) scale(' + zoom + ')';
+    if (rImg) rImg.style.transform = 'translate(' + (locked ? panX : panR.x) + 'px,' + (locked ? panY : panR.y) + 'px) scale(' + zoom + ')';
+    const lbl = $('.cs-zlbl', d);
+    if (lbl) lbl.textContent = zoom <= 1.02 ? 'Fit' : Math.round(zoom * 100) + '%';
+    const rng = $('.cs-zrange', d);
+    if (rng) rng.value = String(Math.round(zoom * 100));
+  };
+  const render = () => {
+    const burstNav = cfg.mode === 'burst' && cfg.stack.frames.length > 2
+      ? '<button type="button" class="pc-btn" data-c="prev-r">‹ Cand</button><button type="button" class="pc-btn" data-c="next-r">Cand ›</button>' : '';
+    d.innerHTML =
+      '<header class="cs-head"><strong>Compare (C)</strong>' +
+      '<div class="cs-ctrl"><label class="cs-zoom">Zoom <input class="cs-zrange" type="range" min="100" max="320" value="' + Math.round(zoom * 100) + '"><span class="cs-zlbl">' + (zoom <= 1.02 ? 'Fit' : Math.round(zoom * 100) + '%') + '</span></label>' +
+      '<button type="button" class="pc-btn" data-c="lock" aria-pressed="' + locked + '">' + (locked ? 'Pan locked' : 'Pan unlocked') + '</button>' +
+      '<button type="button" class="pc-btn" data-c="swap">Swap (S)</button>' + burstNav +
+      '<button type="button" class="pc-btn" data-c="close">Close</button></div></header>' +
+      '<div class="cs-pair">' +
+        '<div class="cs-card cs-l"><div class="cs-vp"><img src="' + viewImage(left) + '" alt="' + esc(left.file) + '" draggable="false"></div>' +
+          '<div class="cs-meta"><span><b>Select · ' + esc(stem(left.file)) + '</b>' + (left.badges?.length ? ' · ' + esc(left.badges.join(', ')) : '') + '</span>' + sharpText(left, right) + '</div>' +
+          '<div class="cs-acts"><button type="button" class="pc-btn keep" data-c="pick-l">✓ Pick Left (1)</button><button type="button" class="pc-btn reject" data-c="rej-l">✕ Reject</button></div></div>' +
+        '<div class="cs-card cs-r"><div class="cs-vp"><img src="' + viewImage(right) + '" alt="' + esc(right.file) + '" draggable="false"></div>' +
+          '<div class="cs-meta"><span><b>Candidate · ' + esc(stem(right.file)) + '</b>' + (right.badges?.length ? ' · ' + esc(right.badges.join(', ')) : '') + '</span>' + sharpText(right, left) + '</div>' +
+          '<div class="cs-acts"><button type="button" class="pc-btn keep" data-c="pick-r">✓ Pick Right (2)</button><button type="button" class="pc-btn reject" data-c="rej-r">✕ Reject (X)</button></div></div>' +
+      '</div>';
+    applyTransform();
+  };
+  const stepCandidate = dir => {
+    if (cfg.mode !== 'burst') return;
+    const pool = cfg.stack.frames.filter(f => f.id !== left.id);
+    if (!pool.length) return;
+    const idx = Math.max(0, pool.findIndex(f => f.id === right.id));
+    right = pool[(idx + pool.length + dir) % pool.length];
+    render();
+  };
+  const commitPick = side => {
+    const winF = side === 'l' ? left : right, loseF = side === 'l' ? right : left;
+    const winS = side === 'l' ? leftStack : rightStack, loseS = side === 'l' ? rightStack : leftStack;
+    d.close();
+    if (cfg.mode === 'burst') {
+      keepFrames(cfg.stack, [winF], {}, 'compare');
+    } else if (cfg.mode === 'hdr') {
+      if (winF.id === cfg.stack.frames[0].id) decide('keep');
+      else commitMerged(cfg.stack, new Set([winF.id]), {}, 'compare');
+    } else {
+      const changes = [
+        ...winS.frames.map(x => ({ id: x.id, flag: x.id === winF.id ? 'pick' : 'reject', note: '', via: 'compare' })),
+        ...loseS.frames.map(x => ({ id: x.id, flag: 'reject', note: NOTE_PREFIX + stem(winF.file), via: 'compare' })),
+      ];
+      act('Kept ' + stem(winF.file) + ' over ' + stem(loseF.file), changes);
+      toast('Kept ' + stem(winF.file) + ' · rejected ' + stem(loseF.file), true);
+      if (S.screen === 'pre-card') preStep(1); else draw();
+    }
+  };
+  const commitReject = side => {
+    const f = side === 'l' ? left : right, st = side === 'l' ? leftStack : rightStack;
+    if (cfg.mode === 'burst') {
+      act('Rejected ' + stem(f.file), [{ id: f.id, flag: 'reject', note: '', via: 'compare' }]);
+      toast('Rejected ' + stem(f.file), true);
+      stepCandidate(1);
+    } else {
+      act('Rejected ' + stem(f.file), st.frames.map(x => ({ id: x.id, flag: 'reject', note: '', via: 'compare' })));
+      toast('Rejected ' + stem(f.file), true);
+      d.close();
+      if (S.screen === 'pre-card') preStep(1); else draw();
+    }
+  };
+  d.addEventListener('input', e => {
+    if (!e.target.classList.contains('cs-zrange')) return;
+    zoom = Number(e.target.value) / 100;
+    if (zoom <= 1.02) { zoom = 1; panX = panY = panR.x = panR.y = 0; }
+    applyTransform();
+  });
+  d.addEventListener('wheel', e => {
+    if (!e.target.closest('.cs-vp')) return;
+    e.preventDefault();
+    zoom = Math.max(1, Math.min(3.5, zoom * Math.exp(-e.deltaY * 0.002)));
+    if (zoom <= 1.02) { zoom = 1; panX = panY = panR.x = panR.y = 0; }
+    applyTransform();
+  }, { passive: false });
+  let drag = null;
+  d.addEventListener('pointerdown', e => {
+    const vp = e.target.closest('.cs-vp');
+    if (!vp || e.button !== 0 || zoom <= 1.02) return;
+    vp.setPointerCapture(e.pointerId);
+    const isRight = !!vp.closest('.cs-r') && !locked;
+    drag = { x: e.clientX, y: e.clientY, bx: isRight ? panR.x : panX, by: isRight ? panR.y : panY, isRight };
+  });
+  d.addEventListener('pointermove', e => {
+    if (!drag) return;
+    const nx = drag.bx + (e.clientX - drag.x), ny = drag.by + (e.clientY - drag.y);
+    if (drag.isRight) { panR.x = nx; panR.y = ny; } else { panX = nx; panY = ny; }
+    applyTransform();
+  });
+  d.addEventListener('pointerup', () => { drag = null; });
+  d.addEventListener('pointercancel', () => { drag = null; });
+  d.addEventListener('click', e => {
+    const b = e.target.closest('[data-c]');
+    if (!b) return;
+    const actName = b.dataset.c;
+    if (actName === 'close') { d.close(); d.remove(); return; }
+    if (actName === 'lock') { locked = !locked; if (locked) { panR.x = panX; panR.y = panY; } return render(); }
+    if (actName === 'swap') { [left, right] = [right, left]; [leftStack, rightStack] = [rightStack, leftStack]; return render(); }
+    if (actName === 'prev-r') return stepCandidate(-1);
+    if (actName === 'next-r') return stepCandidate(1);
+    if (actName === 'pick-l') return commitPick('l');
+    if (actName === 'pick-r') return commitPick('r');
+    if (actName === 'rej-l') return commitReject('l');
+    if (actName === 'rej-r') return commitReject('r');
+  });
+  d.addEventListener('keydown', e => {
+    const k = e.key.toLowerCase();
+    if (k === 's') { e.preventDefault(); [left, right] = [right, left]; [leftStack, rightStack] = [rightStack, leftStack]; render(); }
+    else if (k === '1') { e.preventDefault(); commitPick('l'); }
+    else if (k === '2') { e.preventDefault(); commitPick('r'); }
+    else if (k === 'x') { e.preventDefault(); commitReject('r'); }
+    else if (e.key === 'ArrowLeft') { e.preventDefault(); stepCandidate(-1); }
+    else if (e.key === 'ArrowRight') { e.preventDefault(); stepCandidate(1); }
+  });
+  d.onclose = () => d.remove();
+  render();
+  document.body.append(d);
+  d.showModal();
+}
+
+function openSurvey() {
+  const s = S.stacks[S.cursor];
+  if (!s) return;
+  let items, burstMode = false;
+  if (s.frames.length > 1 && !s.merged) {
+    burstMode = true;
+    items = s.frames.slice(0, 6).map(f => ({ id: f.id, frame: f, stack: s }));
+  } else {
+    const sameScene = S.stacks.filter(x => x.scene != null && x.scene === s.scene);
+    const group = sameScene.length >= 2 ? sameScene.slice(0, 6) : S.stacks.slice(S.cursor, S.cursor + 4);
+    if (group.length < 2) return toast('Need at least 2 frames for Survey');
+    items = group.map(st => ({ id: shown(st).id, frame: shown(st), stack: st }));
+  }
+  const d = document.createElement('dialog');
+  d.className = 'cs-modal cs-survey pc-dialog';
+  d.setAttribute('aria-label', 'Survey culling');
+  let alive = items.map(x => x.id), selIdx = 0;
+  const maxSharp = Math.max(0, ...items.map(x => x.frame.sharpness || 0));
+  const render = () => {
+    const shownItems = items.filter(x => alive.includes(x.id));
+    selIdx = Math.max(0, Math.min(shownItems.length - 1, selIdx));
+    const dropped = items.length - shownItems.length;
+    d.innerHTML =
+      '<header class="cs-head"><strong>Survey (N) · ' + shownItems.length + ' of ' + items.length + '</strong>' +
+      '<div class="cs-ctrl"><span class="cs-hint">Click × or press X to dismiss losers · Enter to save</span>' +
+      '<button type="button" class="pc-btn" data-sv="reset"' + (dropped ? '' : ' disabled') + '>Reset</button>' +
+      '<button type="button" class="pc-btn pri" data-sv="commit">' + (dropped ? 'Keep ' + shownItems.length + ' · Reject ' + dropped : 'Keep all ' + shownItems.length) + '</button>' +
+      '<button type="button" class="pc-btn" data-sv="close">Cancel</button></div></header>' +
+      '<div class="sv-grid count-' + Math.min(4, shownItems.length) + '">' +
+      shownItems.map((it, idx) =>
+        '<div class="sv-card' + (idx === selIdx ? ' sel' : '') + (shownItems.length === 1 ? ' winner' : '') + '" data-sv-idx="' + idx + '">' +
+        '<img src="' + viewImage(it.frame) + '" alt="' + esc(it.frame.file) + '">' +
+        (shownItems.length > 1 ? '<button type="button" class="sv-x" data-sv="drop" data-id="' + it.id + '" aria-label="Dismiss ' + esc(it.frame.file) + '">×</button>' : '') +
+        '<span class="sv-cap">' + esc(stem(it.frame.file)) +
+        (it.frame.sharpness != null ? ' · Sharp ' + Math.round(it.frame.sharpness) + (it.frame.sharpness === maxSharp ? ' (Best)' : '') : '') +
+        (shownItems.length === 1 ? ' · WINNER' : '') + '</span></div>'
+      ).join('') + '</div>';
+  };
+  const dropId = id => {
+    if (alive.length <= 1) return;
+    alive = alive.filter(x => x !== id);
+    render();
+  };
+  const commit = () => {
+    const keepSet = new Set(alive);
+    d.close();
+    if (burstMode) {
+      const keepers = s.frames.filter(f => keepSet.has(f.id));
+      keepFrames(s, keepers, {}, 'survey');
+    } else {
+      const changes = [];
+      for (const it of items) {
+        const keep = keepSet.has(it.id);
+        for (const f of it.stack.frames) {
+          changes.push({ id: f.id, flag: keep && f.id === it.id ? 'pick' : 'reject', note: '', via: 'survey' });
+        }
+      }
+      const k = keepSet.size, r = items.length - k;
+      act('Survey: kept ' + k + (r ? ', rejected ' + r : ''), changes);
+      toast('Kept ' + k + (r ? ' · rejected ' + r : ''), true);
+      draw();
+    }
+  };
+  d.addEventListener('click', e => {
+    const b = e.target.closest('[data-sv]');
+    if (b) {
+      if (b.dataset.sv === 'close') { d.close(); d.remove(); return; }
+      if (b.dataset.sv === 'reset') { alive = items.map(x => x.id); return render(); }
+      if (b.dataset.sv === 'drop') return dropId(+b.dataset.id);
+      if (b.dataset.sv === 'commit') return commit();
+    }
+    const card = e.target.closest('[data-sv-idx]');
+    if (card) { selIdx = +card.dataset.svIdx; render(); }
+  });
+  d.addEventListener('keydown', e => {
+    const shownItems = items.filter(x => alive.includes(x.id));
+    if (e.key === 'ArrowRight') { e.preventDefault(); selIdx = (selIdx + 1) % shownItems.length; render(); }
+    else if (e.key === 'ArrowLeft') { e.preventDefault(); selIdx = (selIdx + shownItems.length - 1) % shownItems.length; render(); }
+    else if (e.key.toLowerCase() === 'x') { e.preventDefault(); if (shownItems[selIdx]) dropId(shownItems[selIdx].id); }
+    else if (e.key === 'Enter') { e.preventDefault(); commit(); }
+  });
+  d.onclose = () => d.remove();
+  render();
+  document.body.append(d);
+  d.showModal();
 }
 
 function vCull() {
@@ -1291,12 +1570,21 @@ function vCull() {
   // loadBand() fills it in.
   const band = '<div class="band" id="band"><img alt="" draggable="false"><span class="bd">1:1 at ' +
     (f.af ? 'the AF point' : 'the centre') + '</span><span class="band-load">Decoding the RAW…</span></div>';
-  return top(backBtn('days', 'Days'), dayTitle(S.day), S.matches ? '' : togo,
-      '<div class="tools"><button class="ico af-tgl" data-act="toggle-af" aria-pressed="' + S.showAF + '" aria-label="Show the camera’s AF point">AF</button><button class="ico" data-act="grid" aria-label="Show every photo in a grid">' + IC.grid + '</button></div>',
+  const hudSub = formatHudSub(f, EXIF_CACHE.get(f.id));
+  const hudHtml = '<div class="loupe-hud" id="loupe-hud"' + (S.hudMode === 'off' ? ' hidden' : '') + '><strong>' + esc(f.file) + '</strong><small>' + esc(hudSub) + '</small></div>';
+  const deskTools = document.documentElement.classList.contains('wide')
+    ? (compareId ? '<button class="tchip" data-act="toggle-wipe" aria-pressed="' + S.wipeOn + '" title="Toggle HDR split-wipe (\\)">\\ Wipe</button>' : '') +
+      '<button class="tchip' + (S.showBlinkies ? ' warn' : '') + '" data-act="toggle-blinkies" aria-pressed="' + S.showBlinkies + '" title="Toggle clipping blinkies (J)">J Clip</button>' +
+      '<button class="tchip" data-act="cycle-hud" aria-pressed="' + (S.hudMode !== 'off') + '" title="Cycle Loupe Info HUD (Shift+I)">HUD</button>' +
+      '<button class="tchip" data-act="open-compare" title="Compare side by side (C)">Compare</button>' +
+      (burst || S.stacks.length > 1 ? '<button class="tchip" data-act="open-survey" title="Survey burst or scene (N)">Survey</button>' : '')
+    : '';
+  return top(S.returnToReview ? backBtn('back-review', 'Review') : backBtn('days', 'Days'), dayTitle(S.day), S.matches ? '' : togo,
+      '<div class="tools">' + deskTools + '<button class="ico af-tgl" data-act="toggle-af" aria-pressed="' + S.showAF + '" aria-label="Show the camera’s AF point">AF</button><button class="ico" data-act="grid" aria-label="Show every photo in a grid">' + IC.grid + '</button></div>',
       S.matches ? '<button class="mchip" data-act="matches">' + S.matches.n + ' match' + (S.matches.n === 1 ? '' : 'es') + ' first</button> · ' + left + ' to go' : '') +
     preTools() + '<div class="prog"><i style="width:' + (doneCount() / n * 100).toFixed(1) + '%"></i></div>' + budgetBar() +
     '<div class="stage" id="stage"><div class="' + cls + '">' +
-      photo(f, afBox(f) + stLine(s, st) + '<div class="badges">' + badges + '</div>') + '</div>' + band + '</div>' +
+      photo(f, afBox(f) + hudHtml + stLine(s, st) + '<div class="badges">' + badges + '</div>') + '</div>' + band + '</div>' +
     (s.merged?.pano ? panoActions(s) : '') +
     '<div class="rcol">' + (s.merged?.kind==='pano' ? panoNote(s) : '') + (burst ? '' : starRow(st.done && st.v !== 'reject' ? (frameMark(f) || {}).stars || 0 : 0)) +
     '<div class="bar"><button class="pb pb-rej' + on('reject') + '" data-act="reject">' + IC.x + '<span>Reject</span></button>' +
@@ -1305,7 +1593,7 @@ function vCull() {
         : burst ? '<button class="pb pb-all' + (sugg && !st.done ? ' sugg' : '') + on('keep-all') + '" data-act="keep-all">' + IC.stack + '<span>Keep all ' + s.frames.length + '</span></button>' : '') +
       (burst ? '<button class="pb pb-keep' + on('keep') + '" data-act="choose">' + IC.stack + '<span>Choose</span></button></div>'
         : '<button class="pb pb-keep' + on('keep') + on('hero') + '" data-act="keep">' + IC.check + '<span>'+(s.merged?.kind==='pano'?'Keep pano':'Keep')+'</span></button></div>') + '</div>' +
-    '<div class="hint">' + (burst ? 'P choose · A keep all' : 'P keep · 1–5 stars') + (s.merged ? ' · B sources' : '') + ' · X reject · ← → browse · Z focus</div>';
+    '<div class="hint">' + (burst ? 'P choose · A keep all' : 'P keep · 1–5 stars') + (s.merged ? ' · B sources' : '') + ' · X reject · C compare · N survey · J clip · Z focus</div>';
 }
 
 function sourceFooter(fr, sel, baseId) {
@@ -1345,7 +1633,9 @@ function vStrip() {
       '<div class="pk-bd">' + (s.merged?.pano?.weak.includes(f.id) ? '<span class="bd bd-dot">Weak alignment</span>' : '') + (f.id === s.lead ? '<span class="bd bd-dot">' + leadTag + '</span>' : '') + f.badges.map(b => '<span class="bd">' + esc(b) + '</span>').join('') + lrBadge + '</div>' +
       (m ? '<span class="pk-flag ' + m.v + '">' + esc(m.text) + (m.stars ? ' ' + starText(m.stars) : '') + '</span>' : '') +
       '<button class="pk-tick' + (on ? ' on' : '') + '" data-act="tick" aria-pressed="' + on + '" aria-label="Keep ' + esc(f.file) + '">' + IC.check + '</button>' +
-      '<span class="pk-id">' + esc(stem(f.file)) + (f.ev_label ? ' · ' + esc(f.ev_label) : '') + ' · ' + (pk.view + 1) + '/' + fr.length + '</span></div>' +
+      '<span class="pk-id">' + esc(stem(f.file)) + (f.ev_label ? ' · ' + esc(f.ev_label) : '') + ' · ' +
+        (s.merged ? (pk.view === 0 ? mergeName(s) + ' · ' + (fr.length - 1) + ' source RAW' + (fr.length === 2 ? '' : 's')
+          : 'RAW ' + pk.view + ' of ' + (fr.length - 1)) : (pk.view + 1) + '/' + fr.length) + '</span></div>' +
     '<div class="pk-strip">' + strip + '</div>' +
     starRow(pk.rate[f.id] || 0, 'Rate this frame') +
     '<p class="pk-note">← → browse · 1–5 rate · ' + (s.merged ? 'Space toggle' : 'P keep · X leave out') + ' · Z focus · Enter save</p>' +
@@ -1362,9 +1652,21 @@ function imagePoint(el, cx, cy) {
   const sc = Math.min(r.width / nw, r.height / nh), dw = nw * sc, dh = nh * sc;
   return { u: clamp01((cx - r.left - (r.width - dw) / 2) / dw), v: clamp01((cy - r.top - (r.height - dh) / 2) / dh) };
 }
-function openFocus(id, u, v, ev = 0) {
-  S.focus = { id, u, v, ev, ret: S.screen };
+function openFocus(id, u, v, ev = 0, scale = 1) {
+  S.focus = { id, u, v, ev, scale, ret: S.screen };
   S.screen = 'focus';
+  draw();
+}
+function focusStep(d) {
+  if (!S.focus || S.screen !== 'focus') return;
+  const s = S.stacks[S.cursor];
+  if (!s || s.frames.length < 2) return;
+  const i = s.frames.findIndex(x => x.id === S.focus.id);
+  if (i < 0) return;
+  const next = Math.max(0, Math.min(s.frames.length - 1, i + d));
+  if (next === i) return;
+  S.focus.id = s.frames[next].id;
+  if (S.focus.ret === 'picker' && S.picker) S.picker.view = next;
   draw();
 }
 // From a card: Reject rejects the stack (all of a burst's frames). On a burst, Keep opens the
@@ -1374,14 +1676,18 @@ function vFocus() {
   const s = S.stacks[S.cursor], p = s?.merged?.pano;
   if (p?.width && p.height && f.id===s.lead) return panoFocus(s,p);
   const atAF = f.af && Math.abs(f.af[0] - S.focus.u) < 1e-3 && Math.abs(f.af[1] - S.focus.v) < 1e-3;
-  return top(backBtn('close-focus', 'Back'), 'Focus · ' + stem(f.file), (f.hdr_key ? 'Matched HDR and base · 1:1' : atAF ? 'At the camera’s AF point' : '1:1 from the RAW') + ' · drag to look around') +
+  const idx = s && s.frames.length > 1 ? s.frames.findIndex(x => x.id === f.id) : -1;
+  const stepCtrl = idx >= 0 ? '<div class="tools"><button class="ico" data-act="focus-step" data-d="-1"' + (idx === 0 ? ' disabled' : '') + ' aria-label="Previous frame">‹</button>' +
+    '<button class="ico" data-act="focus-step" data-d="1"' + (idx === s.frames.length - 1 ? ' disabled' : '') + ' aria-label="Next frame">›</button></div>' : '';
+  const frameTag = idx >= 0 ? (s.merged ? (idx === 0 ? mergeName(s) : 'RAW ' + idx + ' of ' + (s.frames.length - 1)) : 'Frame ' + (idx + 1) + ' of ' + s.frames.length) + ' · ' : '';
+  return top(backBtn('close-focus', 'Back'), 'Focus · ' + stem(f.file), frameTag + (f.hdr_key ? 'Matched HDR and base · 1:1' : atAF ? 'At the camera’s AF point' : '1:1 from the RAW') + ' · drag to look around', stepCtrl) +
     (m ? '<div class="fz-st ' + m.v + '">' + (m.v === 'reject' ? '✕ ' : '✓ ') + esc(m.text) + (m.stars ? ' ' + starText(m.stars) : '') + '</div>' : '') +
     '<div class="fz" id="fz"><img alt="" draggable="false"><div class="fz-load">Loading detail…</div></div>' +
     (f.hdr_key ? '<div class="hdr-tools">' + [-2, 0, 2.5].map(ev =>
       '<button class="merge-pill" data-act="hdr-shift" data-ev="' + ev + '" aria-pressed="' + (S.focus.ev === ev) + '">' +
       (ev > 0 ? '+' : '') + ev + ' EV</button>').join('') +
       '<button class="merge-pill compare-crop" disabled>Hold for base</button></div>' : '') +
-    '<div class="fz-cap">' + (document.documentElement.classList.contains('wide') ? 'Wheel to zoom · drag to pan · Esc to go back' : 'Drag to pan') + '</div>' +
+    '<div class="fz-cap">' + (document.documentElement.classList.contains('wide') ? (idx >= 0 ? '← → step frames · ' : '') + 'Wheel to zoom · drag to pan · Esc to go back' : 'Drag to pan') + '</div>' +
     (fromCard ? '<div class="foot"><button class="pb2' + (m && m.v === 'reject' ? ' on-rej' : '') + '" data-act="reject">' +
       (S.stacks[S.cursor].frames.length > 1 ? 'Reject all ' + S.stacks[S.cursor].frames.length : 'Reject') + '</button>' +
       '<button class="pb2 pri' + (m && m.v !== 'reject' ? ' on-keep' : '') + '" data-act="keep">Keep</button></div>' : '');
@@ -1399,13 +1705,13 @@ function loadFocus() {
   const w = Math.min(2400, Math.round(r.width * dpr * 1.6)), h = Math.min(2400, Math.round(r.height * dpr * 1.6));
   const { id, u, v } = S.focus;
   let preview = false;
-  let pos = { x: 0, y: 0 }, cw = 0, scale = 1;
+  let pos = { x: 0, y: 0 }, cw = 0, scale = S.focus.scale || 1;
   const place = () => { im.style.transform = 'translate(' + pos.x + 'px,' + pos.y + 'px) scale(' + scale + ')'; };
   im.onload = () => {
     cw = im.naturalWidth / dpr; const ch = im.naturalHeight / dpr;      // one image pixel per device pixel
     im.style.width = cw + 'px'; im.style.height = ch + 'px';
-    pos = { x: (r.width - cw) / 2, y: (r.height - ch) / 2 };
-    if (preview) pos = { x: r.width / 2 - u * cw, y: r.height / 2 - v * ch };
+    pos = { x: (r.width - cw * scale) / 2, y: (r.height - ch * scale) / 2 };
+    if (preview) pos = { x: r.width / 2 - u * cw * scale, y: r.height / 2 - v * ch * scale };
     place();
     load.hidden = true;
   };
@@ -1415,10 +1721,20 @@ function loadFocus() {
   const main = key ? url + hdrRevision(key) + '&ev=' + S.focus.ev : url;
   const compare = $('.compare-crop', view);
   const base = key && main.replace('/crop/' + id + '?', '/crop/' + S.stacks[S.cursor].merged.hdr_value.base_id + '?');
-  keepCrops(base ? [main, base] : [main]);
+  const s = S.stacks[S.cursor];
+  const neighborUrls = [];
+  if (s && s.frames.length > 1) {
+    const fi = s.frames.findIndex(x => x.id === id);
+    for (const d of [1, -1]) {
+      const nf = s.frames[fi + d];
+      if (nf && !nf.is_merged) neighborUrls.push('/m/api/crop/' + nf.id + '?x=' + u.toFixed(4) + '&y=' + v.toFixed(4) + '&w=' + w + '&h=' + h);
+    }
+  }
+  keepCrops((base ? [main, base] : [main]).concat(neighborUrls));
   getCrop(main, true).then(src => {
     if (!box.isConnected) return;
     im.src = src;
+    for (const nu of neighborUrls) getCrop(nu).catch(() => {});
     if (!base) return;
     getCrop(base).then(async other => {
       const preload = new Image();
@@ -1451,7 +1767,9 @@ function loadFocus() {
     const bounds = box.getBoundingClientRect(), x = e.clientX - bounds.left, y = e.clientY - bounds.top;
     const next = Math.max(.25, Math.min(8, scale * Math.exp(-e.deltaY * (e.deltaMode === 1 ? .03 : .002))));
     pos.x = x - (x - pos.x) * next / scale; pos.y = y - (y - pos.y) * next / scale;
-    scale = next; place();
+    scale = next;
+    if (S.focus) S.focus.scale = scale;
+    place();
   }, { passive: false });
   let drag = null;
   box.addEventListener('pointerdown', e => {
@@ -1526,6 +1844,13 @@ function vSummary() {
     else keep++;
   }
   const sources = all.filter(f => isSource(S.dec[f.id]));
+  const unflagged = all.filter(f => {
+    const d = S.dec[f.id];
+    return !isSource(d) && (!d || d.flag === 'none') && !inLr.has(f.id);
+  });
+  const unflaggedGrid = '<div class="sm-grid">' + unflagged.map(f => '<button class="sm-th unflagged" data-act="review-open" data-id="' + f.id +
+    '" aria-label="Review unflagged ' + esc(f.file) + '">' + thumb(f) +
+    '<span class="sm-lab">' + esc(stem(f.file)) + '</span></button>').join('') + '</div>';
   const rejects = all.filter(f => S.dec[f.id] && S.dec[f.id].flag === 'reject' && S.dec[f.id].state !== 'conflict');
   const won = all.filter(f => S.dec[f.id] && S.dec[f.id].state === 'conflict');
   const wonGrid = '<div class="sm-grid">' + won.map(f => '<div class="sm-th won" title="' + esc(f.file) + '"><img src="' + img(f.id, 'thumb') + '" alt="" loading="lazy">' +
@@ -1569,6 +1894,8 @@ function vSummary() {
       (lr.length ? '<p class="sec">Lightroom</p>' + lr.map(t => '<p class="note">' + esc(t) + '</p>').join('') : '') +
       (won.length ? '<p class="sec">Your Lightroom flag won</p>' + wonGrid +
         '<p class="note">Culling Bay said otherwise, but you had flagged ' + (won.length > 1 ? 'these' : 'this') + ' in Lightroom yourself, so Lightroom kept your flag. Change it there if Culling Bay was right.</p>' : '') +
+      (unflagged.length ? '<p class="sec">Unflagged · ' + unflagged.length + '</p>' + unflaggedGrid +
+        '<p class="note">Click an unflagged frame to decide it and return here.</p>' : '') +
       (rejects.length ? (fromMerge.length ? '<p class="sec">From merged stacks</p>' + grid(fromMerge) : '') +
         (fromBurst.length ? '<p class="sec">From bursts · similar frame kept</p>' + grid(fromBurst) : '') +
         (outright.length ? '<p class="sec">Rejected outright</p>' + grid(outright) : '') + '<p class="note">Click a frame to look at it large and rescue it.</p>'
@@ -1637,10 +1964,12 @@ function draw() {
     watchPano(S.stacks[S.cursor]);
     bindStage();
     loadBand();
+    mountSplitWipeIfActive();
+    loadCardExifAndFaces(shown(S.stacks[S.cursor]));
     schedulePrefetch(false);
     scheduleWarm();
   }
-  if (scr === 'picker') { bindPickerSwipe(); loadBand(); }
+  if (scr === 'picker') { bindPickerSwipe(); loadBand(); loadCardExifAndFaces(S.stacks[S.cursor].frames[S.picker.view]); }
   else if (scr !== 'cull') keepCrops([]);
   if (scr === 'focus') requestAnimationFrame(loadFocus);
   if (scr === 'large') bindLarge();
@@ -1665,19 +1994,19 @@ function layoutWide() {
   view.prepend(header);
   const rail = document.createElement('aside');
   rail.className = 'detail-rail'; rail.setAttribute('aria-label', 'Photo details');
-  rail.innerHTML = details.head;
+  const scroll = document.createElement('div');
+  scroll.className = 'rail-scroll';
+  scroll.innerHTML = '<div class="rail-head">' + details.head + '</div>' +
+    '<section class="rail-sec rail-hist-sec"><div class="rail-sec-head"><span>Histogram</span><span class="rail-clip-stat" id="rail-clip-stat"></span></div>' +
+    '<canvas class="rail-hist" id="rail-hist" width="256" height="54" aria-label="RGB luminance histogram"></canvas>' +
+    '<div class="rail-exif" id="rail-exif">' + formatExifStrip(f, EXIF_CACHE.get(f.id)) + '</div></section>';
   const badges = $('.badges, .pk-bd', view);
-  if (s.merged?.pano && !picking) rail.append($('.pano-actions',view));
-  else if (s.merged && !picking) {
-    const pill = $('.merge-pill', badges).cloneNode(true);
-    pill.classList.add('on-photo');
-    badges.before(pill);
-  }
-  if (badges) rail.append(badges);
+  if (s.merged?.pano && !picking) scroll.append($('.pano-actions', view));
+  if (badges) scroll.append(badges);
   if (!picking && scored()) {
     const other = closest(s);
-    if (s.suggested && !status(s).done) rail.insertAdjacentHTML('beforeend', '<span class="pc-suggest">★ Suggested</span>');
-    if (other) rail.insertAdjacentHTML('beforeend', '<button class="pc-link" data-act="compare-near">Compare side by side · ' +
+    if (s.suggested && !status(s).done) scroll.insertAdjacentHTML('beforeend', '<span class="pc-suggest">★ Suggested</span>');
+    if (other) scroll.insertAdjacentHTML('beforeend', '<button class="pc-link" data-act="compare-near">Compare side by side · ' +
       esc(stem(shown(other).file)) + '</button>');
   }
   let band = $('#band', view);
@@ -1686,27 +2015,204 @@ function layoutWide() {
     band.innerHTML = '<img alt="" draggable="false"><span class="bd">1:1 · the same spot on every frame' +
       '</span><span class="band-load">Decoding the RAW…</span>';
   }
+  const loupeSec = document.createElement('section');
+  loupeSec.className = 'rail-sec rail-loupe-sec';
+  loupeSec.innerHTML = '<div class="rail-sec-head"><span id="loupe-label">1:1 Loupe</span><div class="loupe-targets" id="loupe-targets">' +
+    '<button type="button" class="tchip-sm" data-act="loupe-af" aria-pressed="' + (!S.loupeFace) + '">AF</button></div></div>';
   const crop = document.createElement('button');
   crop.className = 'rail-crop'; crop.dataset.act = 'rail-focus'; crop.dataset.id = f.id;
   crop.setAttribute('aria-label', 'Open focus at this spot');
-  crop.append(band); rail.append(crop);
+  crop.append(band);
+  loupeSec.append(crop);
+  scroll.append(loupeSec);
   const body = document.createElement('div'); body.className = 'rail-facts'; body.innerHTML = details.body;
-  rail.append(body);
+  scroll.append(body);
+  const dock = document.createElement('div');
+  dock.className = 'rail-dock';
   if (picking) {
     const tick = $('.pk-tick', view), flag = $('.pk-flag', view), id = $('.pk-id', view);
-    if (flag) rail.append(flag);
-    if (id) rail.append(id);
+    if (flag) scroll.insertBefore(flag, body);
+    if (id) scroll.insertBefore(id, body);
     tick.innerHTML = IC.check + '<span>Keep this frame</span>';
-    rail.append(tick);
-    for (const el of view.querySelectorAll(':scope > .stars, :scope > .pk-note, :scope > .pk-presets, :scope > .foot')) rail.append(el);
+    dock.append(tick);
+    for (const el of view.querySelectorAll(':scope > .stars, :scope > .pk-note, :scope > .pk-presets, :scope > .foot')) dock.append(el);
   } else {
-    const line = $('.stline', view); if (line) rail.insertBefore(line, body);
-    const col = $('.rcol', view); rail.append(col);
-    const hint = $('.hint', view); if (hint) rail.append(hint);
+    const line = $('.stline', view); if (line) scroll.insertBefore(line, body);
+    const col = $('.rcol', view); dock.append(col);
+    const hint = $('.hint', view); if (hint) dock.append(hint);
     view.insertAdjacentHTML('beforeend', dayFilmstrip());
   }
-  rail.insertAdjacentHTML('beforeend', '<button class="link" data-act="keys">Keyboard shortcuts (?)</button>');
+  dock.insertAdjacentHTML('beforeend', '<button class="link" data-act="keys">Keyboard shortcuts (?)</button>');
+  rail.append(scroll, dock);
   view.append(rail);
+}
+
+/* ---------------------------------------------------------------- Darkroom inspection: Histogram, Blinkies, EXIF, Faces, Split-Wipe (DAN-519, DAN-522) */
+function formatExifStrip(f, info) {
+  const fmt = window.CB?.fmt;
+  const bits = info && info.available !== false && fmt
+    ? [fmt.shutter(info.shutter_s), fmt.aperture(info.aperture), info.iso ? 'ISO ' + fmt.iso(info.iso) : '', fmt.focal(info.focal_mm)].filter(Boolean)
+    : [f.lens, f.ev_label, f.sharpness != null ? 'Sharp ' + Math.round(f.sharpness) : ''].filter(Boolean);
+  return bits.length ? bits.map(x => '<span>' + esc(x) + '</span>').join('') : '<span class="rail-exif-dim">' + esc(f.lens || stem(f.file)) + '</span>';
+}
+function formatHudSub(f, info) {
+  const fmt = window.CB?.fmt;
+  const exp = info && info.available !== false && fmt
+    ? [fmt.shutter(info.shutter_s), fmt.aperture(info.aperture), info.iso ? 'ISO ' + fmt.iso(info.iso) : '', fmt.focal(info.focal_mm)].filter(Boolean)
+    : [];
+  const full = S.hudMode === 'full' ? [info?.lens || f.lens, info?.camera, f.place].filter(Boolean) : [f.lens].filter(Boolean);
+  return exp.concat(full).filter(Boolean).join(' · ') || f.file;
+}
+function paintDarkroomAnalysis(im, photoBox) {
+  if (!document.documentElement.classList.contains('wide') || !im.naturalWidth) return;
+  const histCanvas = $('#rail-hist', view), statEl = $('#rail-clip-stat', view);
+  if (!histCanvas && !S.showBlinkies) return;
+  const W = 160, H = Math.max(40, Math.round(160 * im.naturalHeight / im.naturalWidth));
+  const off = document.createElement('canvas');
+  off.width = W; off.height = H;
+  const ctx = off.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return;
+  try { ctx.drawImage(im, 0, 0, W, H); } catch (_) { return; }
+  let data;
+  try { data = ctx.getImageData(0, 0, W, H).data; } catch (_) { return; }
+  const rBins = new Uint32Array(64), gBins = new Uint32Array(64), bBins = new Uint32Array(64);
+  let hi = 0, sh = 0;
+  const total = W * H;
+  for (let i = 0; i < data.length; i += 4) {
+    const r = data[i], g = data[i + 1], b = data[i + 2];
+    rBins[r >> 2]++; gBins[g >> 2]++; bBins[b >> 2]++;
+    if (r >= 252 || g >= 252 || b >= 252) hi++;
+    if (r <= 3 && g <= 3 && b <= 3) sh++;
+  }
+  if (histCanvas) {
+    const hc = histCanvas.getContext('2d');
+    const cw = histCanvas.width, ch = histCanvas.height;
+    hc.clearRect(0, 0, cw, ch);
+    hc.strokeStyle = '#22262c'; hc.lineWidth = 1;
+    for (const gx of [64, 128, 192]) { hc.beginPath(); hc.moveTo(gx, 0); hc.lineTo(gx, ch); hc.stroke(); }
+    let peak = 1;
+    for (let i = 1; i < 63; i++) peak = Math.max(peak, rBins[i], gBins[i], bBins[i]);
+    const drawCh = (bins, fill, stroke) => {
+      hc.beginPath(); hc.moveTo(0, ch);
+      for (let i = 0; i < 64; i++) {
+        const x = (i / 63) * cw, y = ch - Math.min(1, bins[i] / peak) * (ch - 4);
+        hc.lineTo(x, y);
+      }
+      hc.lineTo(cw, ch); hc.closePath();
+      hc.fillStyle = fill; hc.fill();
+      hc.strokeStyle = stroke; hc.stroke();
+    };
+    drawCh(rBins, 'rgba(255,93,82,.26)', 'rgba(255,93,82,.78)');
+    drawCh(gBins, 'rgba(65,209,138,.24)', 'rgba(65,209,138,.78)');
+    drawCh(bBins, 'rgba(147,180,255,.26)', 'rgba(147,180,255,.82)');
+    if (statEl) statEl.textContent = 'Hi ' + (hi * 100 / total).toFixed(1) + '% · Sh ' + (sh * 100 / total).toFixed(1) + '%';
+  }
+  if (photoBox) {
+    photoBox.querySelectorAll('.blinkies-ov').forEach(el => el.remove());
+    if (S.showBlinkies && S.screen === 'cull') {
+      const ov = document.createElement('canvas');
+      ov.className = 'blinkies-ov';
+      ov.width = W; ov.height = H;
+      const octx = ov.getContext('2d');
+      const out = octx.createImageData(W, H);
+      for (let i = 0; i < data.length; i += 4) {
+        const r = data[i], g = data[i + 1], b = data[i + 2];
+        if (r >= 252 || g >= 252 || b >= 252) { out.data[i] = 255; out.data[i + 1] = 68; out.data[i + 2] = 60; out.data[i + 3] = 185; }
+        else if (r <= 3 && g <= 3 && b <= 3) { out.data[i] = 74; out.data[i + 1] = 148; out.data[i + 2] = 255; out.data[i + 3] = 175; }
+      }
+      octx.putImageData(out, 0, 0);
+      photoBox.append(ov);
+    }
+  }
+}
+
+function loadCardExifAndFaces(f) {
+  if (!f || !document.documentElement.classList.contains('wide')) return;
+  clearTimeout(exifTimer);
+  const fid = f.id;
+  const paintInfo = info => {
+    const ex = $('#rail-exif', view);
+    if (ex) ex.innerHTML = formatExifStrip(f, info);
+    const hud = $('#loupe-hud small', view);
+    if (hud) hud.textContent = formatHudSub(f, info);
+  };
+  if (EXIF_CACHE.has(fid)) paintInfo(EXIF_CACHE.get(fid));
+  else exifTimer = setTimeout(async () => {
+    try {
+      const r = await fetch('/m/api/info/' + fid + '?soft=1');
+      if (!r.ok) return;
+      const info = await r.json();
+      EXIF_CACHE.set(fid, info);
+      while (EXIF_CACHE.size > 120) EXIF_CACHE.delete(EXIF_CACHE.keys().next().value);
+      const cur = S.screen === 'picker' ? S.stacks[S.cursor]?.frames[S.picker?.view] : shown(S.stacks[S.cursor] || { frames: [] });
+      if (cur && cur.id === fid) paintInfo(info);
+    } catch (_) {}
+  }, 110);
+
+  const paintFaces = faces => {
+    const box = $('#loupe-targets', view);
+    if (!box) return;
+    if (S.loupeFace && !faces.some(x => x.id === S.loupeFace.id)) S.loupeFace = null;
+    box.innerHTML = '<button type="button" class="tchip-sm" data-act="loupe-af" aria-pressed="' + (!S.loupeFace) + '">AF</button>' +
+      faces.slice(0, 4).map((face, i) =>
+        '<button type="button" class="tchip-sm" data-act="loupe-face" data-face="' + face.id + '" aria-pressed="' + (S.loupeFace?.id === face.id) + '">' +
+        esc(face.person?.name || ('Face ' + (i + 1))) + '</button>').join('');
+    const photoBox = $('#stage .photo', view);
+    if (photoBox) {
+      photoBox.querySelectorAll('.face-box').forEach(el => el.remove());
+      if (S.loupeFace?.box) {
+        const [x0, y0, x1, y1] = S.loupeFace.box;
+        const el = document.createElement('span');
+        el.className = 'face-box';
+        Object.assign(el.style, { left: (x0 * 100) + '%', top: (y0 * 100) + '%', width: ((x1 - x0) * 100) + '%', height: ((y1 - y0) * 100) + '%' });
+        photoBox.append(el);
+      }
+    }
+  };
+  if (FACES_CACHE.has(fid)) paintFaces(FACES_CACHE.get(fid));
+  else if (location.hostname !== 'photos.dannywhite.co') {
+    fetch('/m/api/photo/' + fid + '/faces').then(r => r.ok ? r.json() : null).then(res => {
+      const faces = res?.faces || [];
+      FACES_CACHE.set(fid, faces);
+      while (FACES_CACHE.size > 120) FACES_CACHE.delete(FACES_CACHE.keys().next().value);
+      const cur = S.screen === 'picker' ? S.stacks[S.cursor]?.frames[S.picker?.view] : shown(S.stacks[S.cursor] || { frames: [] });
+      if (cur && cur.id === fid) paintFaces(faces);
+    }).catch(() => {});
+  }
+}
+
+function mountSplitWipeIfActive() {
+  const s = S.stacks[S.cursor];
+  if (!S.wipeOn || !document.documentElement.classList.contains('wide') || !s?.merged || s.merged.kind !== 'hdr') return;
+  const baseId = s.merged.hdr_value?.base_id || s.frames[1]?.id;
+  const photoBox = $('#stage .photo', view);
+  if (!baseId || !photoBox) return;
+  const baseUrl = img(baseId, 'view') + '&warm=0' + hdrRevision(s.merged.hdr_value?.inspection?.key);
+  const wrap = document.createElement('div');
+  wrap.className = 'wipe-layer';
+  wrap.innerHTML =
+    '<div class="wipe-base" style="clip-path:inset(0 ' + (100 - S.wipePct) + '% 0 0)"><img src="' + baseUrl + '" alt="0 EV base" draggable="false"></div>' +
+    '<span class="wipe-tag left">0 EV BASE</span><span class="wipe-tag right">HDR MERGE</span>' +
+    '<div class="wipe-line" style="left:' + S.wipePct + '%"><div class="wipe-knob">↔</div></div>' +
+    '<div class="wipe-slider"><input type="range" min="0" max="100" value="' + Math.round(S.wipePct) + '" aria-label="HDR split-wipe position"></div>';
+  photoBox.append(wrap);
+  const setPct = pct => {
+    S.wipePct = Math.max(0, Math.min(100, pct));
+    $('.wipe-base', wrap).style.clipPath = 'inset(0 ' + (100 - S.wipePct) + '% 0 0)';
+    $('.wipe-line', wrap).style.left = S.wipePct + '%';
+    $('input', wrap).value = String(Math.round(S.wipePct));
+  };
+  const line = $('.wipe-line', wrap);
+  let drag = false;
+  line.addEventListener('pointerdown', e => { e.stopPropagation(); drag = true; line.setPointerCapture(e.pointerId); });
+  line.addEventListener('pointermove', e => {
+    if (!drag) return;
+    const r = photoBox.getBoundingClientRect();
+    setPct((e.clientX - r.left) / r.width * 100);
+  });
+  line.addEventListener('pointerup', () => { drag = false; });
+  $('input', wrap).addEventListener('input', e => setPct(Number(e.target.value)));
+  $('input', wrap).addEventListener('pointerdown', e => e.stopPropagation());
 }
 function dayFilmstrip() {
   return '<nav class="day-filmstrip" data-strip-key="' + esc(S.day.day + ':day') + '" aria-label="Day stacks">' +
@@ -1884,8 +2390,9 @@ async function pumpCrops() {
   CROPS.live = null;
   pumpCrops();
 }
+const faceEyeSpot = face => face?.box ? [(face.box[0] + face.box[2]) / 2, face.box[1] + (face.box[3] - face.box[1]) * 0.38] : null;
 const spotOf = f => f.af || [0.5, 0.5];
-const railSpot = f => S.screen === 'picker' ? spotOf(leadOf(S.stacks[S.cursor])) : spotOf(f);
+const railSpot = f => (S.loupeFace && faceEyeSpot(S.loupeFace)) || (S.screen === 'picker' ? spotOf(leadOf(S.stacks[S.cursor])) : spotOf(f));
 const cropUrl = (f, spot, sz) => '/m/api/crop/' + f.id + '?x=' + spot[0].toFixed(4) + '&y=' + spot[1].toFixed(4) + '&w=' + sz.w + '&h=' + sz.h;
 const afBox = f => (f.af ? '<span class="af" style="left:' + (f.af[0] * 100).toFixed(2) + '%;top:' + (f.af[1] * 100).toFixed(2) + '%"></span>' : '');
 function devSize(el) {   // an element's size in device pixels: one RAW pixel each is 1:1
@@ -1914,12 +2421,14 @@ function loadBand() {
   if (s.merged && f === s.frames[0]) {
     keepCrops([]);
     band.classList.add('merged-preview');
-    $('.bd', band).textContent = 'Merged preview · centre';
+    $('.bd', band).textContent = 'Merged preview · click for 1:1 DNG';
     $('.band-load', band).hidden = true;
     $('img', band).src = viewImage(f);
     return;
   }
   S.bandSize = devSize(band);
+  const lbl = $('#loupe-label', view);
+  if (lbl) lbl.textContent = S.loupeFace ? '1:1 Loupe · ' + (S.loupeFace.person?.name || 'Eyes') : f.af ? '1:1 Loupe · AF' : '1:1 Loupe · Center';
   // In a burst: this frame, the next two and the one before, so flipping frames holds the crop still.
   const near = picking && linkedUrls(S.bandSize);
   const urls = picking ? near.slice(0, 3).concat(near.length > 3 ? near.slice(-1) : []) : bandUrls();
@@ -1973,8 +2482,12 @@ function showKeys() {
   const merged = S.stacks[S.cursor]?.merged;
   const rows = [
     ['P / K / ↑', 'Keep · open a burst picker'], ['X / ↓', 'Reject'], ['1–5', 'Keep with stars · rate the frame in a burst'],
-    ['← / →', 'Browse'], ['Z / F', 'Focus at the AF point or centre'], ['Ctrl / Cmd + Z', 'Undo'], ['Backspace', 'Undo, on a card or in a burst'],
-    ['G', 'Grid'], ['I', 'Camera details, people, Find in Lightroom'], ...(merged ? [['B / Enter', 'Open sources'], ['Space', 'Toggle the current frame in Sources']]
+    ['← / →', 'Browse (and step frames in 1:1 Focus)'], ['Z / F', 'Focus at the AF point or face'],
+    ['C / N', 'Synchronized Compare (C) · Survey elimination (N)'],
+    ['J / \\', 'Clipping blinkies (J) · HDR Split-Wipe (\\)'],
+    ['I / Shift+I', 'Details & Find in Lightroom (I) · Cycle Loupe HUD (Shift+I)'],
+    ['Ctrl / Cmd + Z', 'Undo'], ['Backspace', 'Undo, on a card or in a burst'],
+    ['G', 'Grid'], ...(merged ? [['B / Enter', 'Open sources'], ['Space', 'Toggle the current frame in Sources']]
       : [['A', 'Keep all frames in a burst'], ['B / Enter', 'Open burst picker']]),
     ['Esc', 'Back (not from a card: Days is the button)'], ['?', 'Keyboard shortcuts'],
   ];
@@ -2026,15 +2539,55 @@ function onKey(e) {
     return;
   }
   if (inPre()) {
-    const action = S.screen === 'pre-grid' ? (k === 'g' ? 'pre-cards' : null) : {
+    if (S.screen === 'pre-grid') {
+      if (k === 'g') { e.preventDefault(); return preAction('pre-cards'); }
+      if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', ' ', 'z', 'r'].includes(k)) {
+        const pics = [...view.querySelectorAll('.pc-pic')];
+        if (!pics.length) return;
+        const cur = pics.indexOf(document.activeElement);
+        if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(k)) {
+          e.preventDefault();
+          const cols = Math.max(1, Math.round(($('.pc-tiles', view)?.clientWidth || 800) / 220));
+          const step = k === 'ArrowRight' ? 1 : k === 'ArrowLeft' ? -1 : k === 'ArrowDown' ? cols : -cols;
+          const next = cur < 0 ? 0 : Math.max(0, Math.min(pics.length - 1, cur + step));
+          pics[next].focus();
+          return;
+        }
+        const activeBtn = cur >= 0 ? pics[cur] : pics[0];
+        const sid = +activeBtn.dataset.id, st = S.day.stacks[sid];
+        if (k === ' ' && e.shiftKey || k === 'z') {
+          if (st) { e.preventDefault(); const f = shown(st), sp = spotOf(f); return openFocus(f.id, sp[0], sp[1]); }
+        }
+        if (k === ' ' && !e.shiftKey && activeBtn.dataset.act === 'pre-mark') {
+          e.preventDefault(); return preAction('pre-mark', { id: sid });
+        }
+        if (k === 'r') {
+          const rowEl = activeBtn.closest('.pc-row');
+          if (rowEl) { e.preventDefault(); return preAction('pre-reject-row', { row: rowEl.dataset.row }); }
+        }
+      }
+      return;
+    }
+    const curS = S.stacks[S.cursor];
+    if (k === 'z' || k === 'f') { e.preventDefault(); const f = shown(curS), sp = spotOf(f); return openFocus(f.id, sp[0], sp[1]); }
+    if (k === 'i') { e.preventDefault(); return showDetails(shown(curS)); }
+    if (k === 'c') { e.preventDefault(); const near = closest(curS) || S.day.stacks[curS.id + 1]; if (near) return openCompare({ mode: 'stacks', leftStack: curS, rightStack: near }); return; }
+    if (k === ' ') { e.preventDefault(); return preAction('pre-skip'); }
+    if (/^[1-5]$/.test(k)) {
+      e.preventDefault();
+      if (status(curS).done) return;
+      if (isBurst()) { openPicker(true); return rateFrame(+k); }
+      return decide('keep', +k);
+    }
+    const action = {
       g: 'pre-grid', ArrowLeft: 'pre-prev', ArrowRight: 'pre-next', x: 'pre-reject', ArrowDown: 'pre-reject',
       p: 'pre-keep', k: 'pre-keep', ArrowUp: 'pre-keep', b: 'pre-picker', Backspace: 'undo',
     }[k];
     if (!action) return;
     e.preventDefault();
     if (action === 'undo') return undo();
-    if (action === 'pre-picker' && S.stacks[S.cursor].frames.length === 1) return;
-    return preAction(action, { id: S.stacks[S.cursor].id });
+    if (action === 'pre-picker' && curS.frames.length === 1) return;
+    return preAction(action, { id: curS.id });
   }
   if (k === 'g' && S.picker?.from) return;
   if (k === '?') { e.preventDefault(); return showKeys(); }
@@ -2053,6 +2606,7 @@ function onKey(e) {
     const d = k === 'ArrowRight' ? 1 : -1;
     e.preventDefault();
     if (S.screen === 'large') return largeStep(d);
+    if (S.screen === 'focus') return focusStep(d);
     if (S.screen === 'picker') return stripView(S.picker.view + d);
     if (S.screen === 'cull') return go(d);
     return;
@@ -2064,7 +2618,32 @@ function onKey(e) {
     const f = picking ? s.frames[S.picker.view] : S.screen === 'large' ? frameById(S.large.ids[S.large.i]) : shown(s), sp = spotOf(f);
     return openFocus(f.id, sp[0], sp[1]);
   }
-  if (k === 'i' && ['cull', 'picker', 'focus', 'large'].includes(S.screen)) {
+  if (k === 'i' && e.shiftKey && S.screen === 'cull') {
+    e.preventDefault();
+    const order = ['off', 'compact', 'full'];
+    S.hudMode = order[(order.indexOf(S.hudMode) + 1) % order.length];
+    store('cbm-hud', S.hudMode);
+    return draw();
+  }
+  if (k === 'j' && S.screen === 'cull') {
+    e.preventDefault();
+    S.showBlinkies = !S.showBlinkies;
+    return draw();
+  }
+  if (k === '\\' && S.screen === 'cull' && s.merged?.kind === 'hdr') {
+    e.preventDefault();
+    S.wipeOn = !S.wipeOn;
+    return draw();
+  }
+  if (k === 'c' && S.screen === 'cull') {
+    e.preventDefault();
+    return openCompare(defaultCompareConfig());
+  }
+  if (k === 'n' && S.screen === 'cull') {
+    e.preventDefault();
+    return openSurvey();
+  }
+  if (k === 'i' && !e.shiftKey && ['cull', 'picker', 'focus', 'large'].includes(S.screen)) {
     e.preventDefault();
     return showDetails(picking ? s.frames[S.picker.view] : S.screen === 'focus' ? frameById(S.focus.id)
       : S.screen === 'large' ? frameById(S.large.ids[S.large.i]) : shown(s));
@@ -2105,7 +2684,7 @@ function onKey(e) {
 // Leaving a day: its Undo history is kept for when it opens again this session.
 function leaveDay() {
   if (S.day) S.hists.set(S.day.day, S.hist.filter(h => !h.skip));
-  S.pre = null; S.best = false;
+  S.pre = null; S.best = false; S.returnToReview = false;
   S.day = null; S.stacks = []; S.hist = []; S.picker = null; S.focus = null; S.large = null;
 }
 let openSeq = 0;   // the day being opened: a late answer for another one is dropped
@@ -2133,6 +2712,8 @@ async function refreshDayList() {
   const sig = JSON.stringify(list);
   if (sig === S.daysSig) return;
   S.days = list; S.daysSig = sig;
+  window.CB?.setSyncHooks({ unsentDays: unsentDays(), onSendAll: openSendAll });
+  if (location.hash === '#send-all') { history.replaceState(null, '', '#/'); openSendAll(); return; }
   if (S.screen === 'days') draw();
 }
 // Taps for this day still in the queue (made offline, or not saved yet): the day as loaded doesn't
@@ -2369,14 +2950,52 @@ document.addEventListener('click', e => {
       document.documentElement.classList.toggle('hide-af', !S.showAF);
       document.querySelectorAll('.af-tgl').forEach(x => x.setAttribute('aria-pressed', S.showAF));
       return toast(S.showAF ? 'Showing the camera’s AF point' : 'AF point hidden');
+    case 'toggle-blinkies':
+      S.showBlinkies = !S.showBlinkies;
+      return draw();
+    case 'toggle-wipe':
+      S.wipeOn = !S.wipeOn;
+      return draw();
+    case 'cycle-hud': {
+      const order = ['off', 'compact', 'full'];
+      S.hudMode = order[(order.indexOf(S.hudMode) + 1) % order.length];
+      store('cbm-hud', S.hudMode);
+      return draw();
+    }
+    case 'open-compare': return openCompare(defaultCompareConfig());
+    case 'open-survey': return openSurvey();
+    case 'loupe-af':
+      S.loupeFace = null;
+      loadCardExifAndFaces(S.screen === 'picker' ? s.frames[S.picker.view] : shown(s));
+      return loadBand();
+    case 'loupe-face': {
+      const curF = S.screen === 'picker' ? s.frames[S.picker.view] : shown(s);
+      const face = (FACES_CACHE.get(curF.id) || []).find(x => x.id === +b.dataset.face) || null;
+      S.loupeFace = face;
+      loadCardExifAndFaces(curF);
+      return loadBand();
+    }
     case 'close-sheet': return closeSheet();
     case 'close-focus': return closeFocus();
+    case 'focus-step': return focusStep(+b.dataset.d);
+    case 'back-review': S.returnToReview = false; S.screen = 'summary'; return draw();
+    case 'review-open': {
+      const fid = +b.dataset.id;
+      const si = S.stacks.findIndex(st => st.frames.some(x => x.id === fid));
+      if (si < 0) return;
+      S.cursor = si;
+      S.returnToReview = true;
+      const st = S.stacks[si];
+      if (st.frames.length > 1 && shown(st).id !== fid) return openPicker(false, fid);
+      S.screen = 'cull';
+      return draw();
+    }
     case 'grid':                       // the toggle: into the grid, and back to where you were
       if (S.screen === 'grid') { S.screen = S.gridFrom || 'cull'; S.gridFrom = null; }
       else { S.gridFrom = S.screen; S.screen = 'grid'; }
       return draw();
     case 'grid-filter': S.gridFilter = b.dataset.f; return draw();
-    case 'film-jump': S.cursor = +b.dataset.stack; S.screen = 'cull'; saveProgress(); return draw();
+    case 'film-jump': S.returnToReview = false; S.cursor = +b.dataset.stack; S.screen = 'cull'; saveProgress(); return draw();
     case 'rail-focus': { const f = frameById(+b.dataset.id), sp = railSpot(f); return openFocus(f.id, sp[0], sp[1]); }
     case 'keys': return showKeys();
     case 'grid-open': S.cursor = +b.dataset.stack; S.gridFrom = null; S.screen = 'cull'; return draw();
@@ -2405,7 +3024,7 @@ document.addEventListener('click', e => {
       toast('Dropped ' + name + ' · kept ' + keptCount() + ' of ' + budgetOf(), true);
       return draw();
     }
-    case 'back-cull': { const i = firstOpen(S.cursor); if (i >= 0) S.cursor = i; S.screen = 'cull'; return draw(); }
+    case 'back-cull': { S.returnToReview = false; const i = firstOpen(S.cursor); if (i >= 0) S.cursor = i; S.screen = 'cull'; return draw(); }
     case 'look': {
       const ids = (S.rejectOrder || []).slice();
       S.large = { ids, i: Math.max(0, ids.indexOf(+b.dataset.id)) };
@@ -2518,14 +3137,6 @@ for (const ev of ['pointerup', 'pointercancel', 'pointerleave']) {
   document.addEventListener(ev, () => setCompare0EV(false));
 }
 window.addEventListener('blur', () => setCompare0EV(false));
-document.addEventListener('keydown', e => {
-  if (S.screen === 'cull' && !S.sheet && !e.repeat && (e.key === 'c' || e.key === 'C') && !/INPUT|TEXTAREA/.test(document.activeElement?.tagName || '')) {
-    setCompare0EV(true);
-  }
-});
-document.addEventListener('keyup', e => {
-  if (e.key === 'c' || e.key === 'C') setCompare0EV(false);
-});
 
 function dayFromHash() {
   const m = location.hash.match(/^#\/day\/(.+)$/);

@@ -112,6 +112,9 @@ window.panoViewer = function (box, info, focus, preview, getCrop, keepCrops) {
       seam = (seam+1)%seams.length;
       const [u,v] = seams[seam].reduce((a,b) => Math.abs(a[1]-.5)<Math.abs(b[1]-.5)?a:b);
       x = u*W; y = v*H; z = 1/dpr;
+      overlay.classList.add('visible');
+      const seamBtn = controls.querySelector('[data-tool="seams"]');
+      if (seamBtn) seamBtn.setAttribute('aria-pressed', 'true');
       e.target.textContent = 'Seam '+(seam+1)+' / '+seams.length+' ›';
     }
     paint();

@@ -7,10 +7,19 @@
   <link rel="stylesheet" href="/static/app.css">
 </head>
 <body>
+<nav class="cb-studio-bar" aria-label="Culling Bay modules">
+  <a class="cb-studio-brand" href="/m/"><span class="cb-studio-dot" aria-hidden="true"></span><span>Culling Bay</span></a>
+  <div class="cb-studio-mods">
+    <a href="/m/">Cull</a>
+    <a href="/m/gallery.html">Gallery</a>
+    <a href="/m/gallery.html#/people">People</a>
+    <a href="/m/practice.html">Practice</a>
+    <a href="/" class="on" aria-current="page">Monitor</a>
+  </div>
+</nav>
 <div class="app">
   <header class="topbar">
-    <div class="brand"><span class="dot"></span> Culling&nbsp;Bay <small>monitor</small></div>
-    <a class="applink" href="/m/" title="Open culling, search and the gallery">Cull and gallery &rarr;</a>
+    <div class="brand"><span class="dot"></span> Ingest &amp; GPU <small>monitor</small></div>
     <div class="monitor dead" id="monitor" title="Live run monitor">
       <span class="dotlive"></span>
       <div class="mon-prog">

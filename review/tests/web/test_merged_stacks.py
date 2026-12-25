@@ -33,7 +33,7 @@ class MergeCase(BrowserCase):
 
         self.page.route("**/m/api/day/" + DAY, day)
         self.open("/m/#/day/" + DAY)
-        self.page.wait_for_selector(".pano-actions" if inspection else ".card .merge-pill")
+        self.page.wait_for_selector(".pano-actions" if inspection else ".detail-rail .merge-pill, .card .merge-pill")
 
     def check_action(self, flags, number=1):
         self.drain()
@@ -85,18 +85,19 @@ class MergedDesktop(MergeCase):
         requests = []
         page.on("request", lambda r: "/api/crop/" in r.url and requests.append(r.url))
         self.open_merge("pano", inspection=True)
-        self.assertIn("Rejects 16 RAWs", self.text(".pano-note"))
+        self.assertIn("Saves 16 source RAWs, unflagged", self.text(".pano-note"))
         page.click("[data-act=pano-crop]")
         self.assertEqual(self.text("[data-act=pano-crop]"), "Show crop")
         page.click("[data-act=weak-source]")
         self.assertEqual(page.get_attribute(".pk-th.cur", "data-i"), "11")
+        self.assertIn("RAW 11 of 16", self.text(".pk-id"))
         self.key("Escape")
         page.click("[data-act=pano-inspect]")
         page.wait_for_selector(".pano-plane img:nth-child(2)")
-        page.click("[data-tool=seams]")
-        self.assertTrue(page.is_visible(".pano-plane svg.visible"))
         before = set(requests)
         page.click("[data-tool=next]")
+        self.assertTrue(page.is_visible(".pano-plane svg.visible"), "Next seam should auto-enable seam guides")
+        self.assertIn("Seam 1 / 1", self.text("[data-tool=next]"))
         page.wait_for_timeout(300)
         self.assertTrue(set(requests) - before)
         page.mouse.move(1100, 250)

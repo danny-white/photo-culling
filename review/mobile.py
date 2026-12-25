@@ -185,7 +185,7 @@ FLAGS = ("pick", "reject", "none")
 # A RAW saved because its merge was kept has no flag, only the note "Merged into <file>". It is settled:
 # the apps' isMergeSource and the plug-in's decisionNote read the note the same way.
 FLAG_OR_SOURCE_SQL = "CASE WHEN flag='none' AND note LIKE 'Merged into %' THEN 'source' ELSE flag END"
-VIAS = ("sweep", "card", "burst", "rescue", "precull")
+VIAS = ("sweep", "card", "burst", "rescue", "precull", "compare", "survey")
 
 
 def now_iso() -> str:
@@ -501,6 +501,8 @@ def make_blueprint(*, db_ro, anno, pc, cache_dir: Path, static_dir: Path, state_
     gps_health_cache = {"stamp": None, "at": 0.0, "body": None}
     pipeline_health_lock = threading.Lock()
     pipeline_health_cache = {"stamp": None, "at": 0.0, "body": None}
+    sync_summary_lock = threading.Lock()
+    sync_summary_cache = {"stamp": None, "at": 0.0, "body": None}
     opened_days = collections.OrderedDict()
     opened_days_lock = threading.Lock()
     precull_by_day = collections.OrderedDict()
@@ -2376,6 +2378,66 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
                 status["state"] = "stalled"
         return jsonify(status)
 
+    @bp.get("/api/sync-summary")
+    def api_sync_summary():
+        """Unified sync & merge status for the top Studio Bar popover (DAN-524):
+        unsent cull days, decisions queued for Lightroom, and failed/refused merges."""
+        cutoff = resend_cutoff()
+        con_a = anno_db()
+        try:
+            unsent_rows = con_a.execute(
+                f"SELECT day, COUNT(*) n FROM cull_decisions WHERE {UNSENT_SQL} GROUP BY day ORDER BY day DESC",
+                (cutoff,)).fetchall()
+            queued_lr = con_a.execute(
+                f"SELECT COUNT(*) FROM cull_decisions WHERE state='queued' AND NOT {OVERDUE_QUEUED_SQL}",
+                (cutoff,)).fetchone()[0]
+        finally:
+            con_a.close()
+        stamp = db_stamp()
+        now = time.monotonic()
+        with sync_summary_lock:
+            if (HEALTH_TTL_S > 0 and sync_summary_cache["body"] is not None
+                    and stamp == sync_summary_cache["stamp"]
+                    and now - sync_summary_cache["at"] < HEALTH_TTL_S):
+                failed_total, failed_merges = sync_summary_cache["body"]
+            else:
+                con = db_ro()
+                try:
+                    failed_total = con.execute(
+                        "SELECT COUNT(*) FROM merges WHERE status != 'ok'").fetchone()[0]
+                    rows = con.execute(
+                        "SELECT kind, folder, output_file, status, error_msg, source_ids, created_at "
+                        "FROM merges WHERE status != 'ok' ORDER BY created_at DESC, id DESC LIMIT 20"
+                    ).fetchall()
+                except sqlite3.OperationalError:
+                    failed_total, rows = 0, []
+                finally:
+                    con.close()
+                failed_merges = []
+                for r in rows:
+                    folder = r["folder"] or ""
+                    day = folder[len(LIBRARY_ROOT) + 1:] if folder.startswith(LIBRARY_ROOT + "/") else folder
+                    try:
+                        src_n = len(json.loads(r["source_ids"])) if r["source_ids"] else 0
+                    except (TypeError, ValueError):
+                        src_n = 0
+                    raw_err = (r["error_msg"] or r["status"] or "").splitlines()[0].split(" --- ", 1)[0].strip()
+                    failed_merges.append({
+                        "day": day, "kind": r["kind"], "file": r["output_file"],
+                        "status": r["status"], "error": raw_err[:140],
+                        "sources": src_n, "at": r["created_at"],
+                    })
+                sync_summary_cache["stamp"] = stamp
+                sync_summary_cache["at"] = time.monotonic()
+                sync_summary_cache["body"] = (failed_total, failed_merges)
+        return jsonify({
+            "unsent_days": [{"day": r["day"], "count": r["n"]} for r in unsent_rows],
+            "unsent_decisions": sum(r["n"] for r in unsent_rows),
+            "queued_lr": queued_lr,
+            "failed_total": failed_total,
+            "failed_merges": failed_merges,
+        })
+
     def compute_pipeline_health(timer_active, mount, has_clip, has_face) -> dict:
         alerts: list[dict] = []
         def alert(level, title, detail, fix=""):
@@ -3255,8 +3317,12 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
             with perf.stage("exiftool"):
                 t = read_tags(r["path"])
         except (OSError, subprocess.TimeoutExpired):
+            if request.args.get("soft") == "1":
+                return jsonify({"available": False})
             return jsonify({"error": "photo storage unavailable"}), 503
         except ValueError as e:
+            if request.args.get("soft") == "1":
+                return jsonify({"available": False})
             log.warning("info: exiftool could not read photo %s (%s): %s", rowid, r["filename"], e)
             return jsonify({"error": f"could not read this file's details: {e}"}), 415
 

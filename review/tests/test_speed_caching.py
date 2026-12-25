@@ -97,7 +97,7 @@ class HealthCachingAndImmutableImages(unittest.TestCase):
             CREATE TABLE images (
                 path TEXT PRIMARY KEY, filename TEXT, status TEXT, camera TEXT,
                 capture_ts REAL, gps_lat REAL, gps_lon REAL, gps_checked TEXT,
-                shot_checked TEXT, processed_at TEXT, size INTEGER,
+                shot_checked TEXT, processed_at TEXT, size INTEGER, place TEXT,
                 error_class TEXT, error_msg TEXT, attempts INTEGER DEFAULT 0
             );
             CREATE TABLE embeddings (path TEXT, embed_version TEXT);
@@ -130,10 +130,15 @@ class HealthCachingAndImmutableImages(unittest.TestCase):
             c.row_factory = sqlite3.Row
             return c
 
+        def anno():
+            c = sqlite3.connect(root / "annotations.db")
+            c.row_factory = sqlite3.Row
+            return c
+
         import photo_cull as pc
         app = Flask(__name__)
         app.register_blueprint(mobile.make_blueprint(
-            db_ro=db_ro, anno=lambda: sqlite3.connect(root / "annotations.db"), pc=pc,
+            db_ro=db_ro, anno=anno, pc=pc,
             cache_dir=self.cache, static_dir=root / "static", state_dir=root / "state",
             inbox=root / "inbox", check_mount=False, ingest_log=self.log,
             known_unreadable=self.known, backup_status=self.backup,
@@ -190,6 +195,32 @@ class HealthCachingAndImmutableImages(unittest.TestCase):
             self.assertIn("max-age=604800", cc)
             self.assertIn("immutable", cc)
             r.close()
+
+    def test_sync_summary_reports_failed_merges_and_soft_info_never_errors(self):
+        con = sqlite3.connect(self.db_path)
+        con.executescript("""
+            CREATE TABLE merges (
+                id INTEGER PRIMARY KEY, kind TEXT, folder TEXT, source_key TEXT,
+                source_ids TEXT, output_file TEXT, staged_path TEXT, final_path TEXT,
+                version INTEGER, status TEXT, error_msg TEXT, stats_json TEXT, created_at TEXT
+            );
+            INSERT INTO merges(kind, folder, output_file, status, error_msg, source_ids, created_at)
+            VALUES ('pano', '/mnt/passport/Pictures/2026/2026-10-01', 'DSC00001-Pano.dng',
+                    'refused', 'degenerate pitch', '[1,2,3]', '2026-12-24T00:00:00');
+        """)
+        con.commit()
+        con.close()
+        r = self.client.get("/m/api/sync-summary")
+        self.assertEqual(r.status_code, 200)
+        body = r.get_json()
+        self.assertEqual(body["failed_total"], 1)
+        self.assertEqual(body["failed_merges"][0]["day"], "2026/2026-10-01")
+        self.assertEqual(body["failed_merges"][0]["sources"], 3)
+
+        # Missing original with ?soft=1 returns 200 {available: False} instead of 503
+        soft = self.client.get("/m/api/info/2?soft=1")
+        self.assertEqual(soft.status_code, 200)
+        self.assertEqual(soft.get_json(), {"available": False})
 
 
 if __name__ == "__main__":
