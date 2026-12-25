@@ -939,7 +939,7 @@ def write_hdr_dng(out_path: Path, hdr_f32: np.ndarray, ref: FrameInfo, frames: l
              4 ** (ref.ev_log2 - bright.ev_log2 - stops) * noise_model(bright.iso)[1])
     linear_dng.write_dng(out_path, pixels, neutral=ref.as_shot_neutral, exposure=stops, noise=noise, source=ref.path,
                          profile=camera_profile(ref.make, ref.model, ref.rgb_xyz_matrix),
-                         software="CullingBay HDR v5", workers=8)
+                         software="CullingBay HDR v6", workers=8)
 
 
 def merge_bracket_to_dng(raw_paths: list[Path], out_path: Path, device: str = "cuda") -> dict:

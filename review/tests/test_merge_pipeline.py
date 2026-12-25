@@ -169,6 +169,12 @@ class PipelineTests(unittest.TestCase):
         self.assertFalse(self.inbox.exists())
         self.preview.assert_not_called()
 
+    def test_files_carry_the_version_the_database_has(self):
+        # hdr-v6 was first built with v5 written into its files.
+        code = Path(pipeline.__file__).with_name("hdr_merge.py").read_text()
+        version = pipeline.VERSIONS["hdr"].removeprefix("hdr-")
+        self.assertIn(f'software="CullingBay HDR {version}"', code)
+
     def test_atomic_staging_metadata_and_idempotency(self):
         hdr, pano = Mock(side_effect=write_dng), Mock(side_effect=write_dng)
         with patch.object(pipeline.os, "replace", wraps=os.replace) as replace:
