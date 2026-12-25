@@ -622,9 +622,9 @@ private struct CullFocusPage: View {
                 let url = client.imageURL(id: id, size: .view, hdr: key)
                 return key != nil && ev != 0 ? url.appending(queryItems: [URLQueryItem(name: "ev", value: String(ev))]) : url
             }
-            let hdr = await ImagePipeline.load(url(frame.id), maxPixel: ImagePixels.view, loader: loader)
-            guard !Task.isCancelled else { return }
-            let base = await ImagePipeline.load(url(baseID), maxPixel: ImagePixels.view, loader: loader)
+            async let hdrTask = ImagePipeline.load(url(frame.id), maxPixel: ImagePixels.view, loader: loader)
+            async let baseTask = ImagePipeline.load(url(baseID), maxPixel: ImagePixels.view, loader: loader)
+            let (hdr, base) = await (hdrTask, baseTask)
             guard !Task.isCancelled else { return }
             hdrFit = hdr?.image
             baseFit = base?.image

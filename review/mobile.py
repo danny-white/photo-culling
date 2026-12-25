@@ -75,6 +75,8 @@ IMG_EDGE = {"thumb": 320, "view": 1616}   # 1616 = the embedded preview's full w
 FACE_EDGE = {"small": 160, "large": 480}  # a face's square picture, in px
 FACE_PAD = 1.3           # a face's picture is its box enlarged by this much, so a little hair and chin show
 DAYS_TTL_S = 30
+HEALTH_TTL_S = 30
+IMG_CACHE_CONTROL = "private, max-age=604800, immutable"
 AS_IS = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".heic": "image/heic", ".heif": "image/heif"}
 EXPORT_DATE_TAGS = (
     "EXIF:DateTimeOriginal", "EXIF:CreateDate", "EXIF:ModifyDate", "EXIF:SubSecTime*",
@@ -490,9 +492,15 @@ def make_blueprint(*, db_ro, anno, pc, cache_dir: Path, static_dir: Path, state_
     practice_lock = threading.Lock()
     lock = threading.Lock()
     days_lock = threading.Lock()
+    days_build_lock = threading.Lock()
     days_snapshot = None
     days_key = None
     days_checked = 0.0
+    days_rebuilding = False
+    gps_health_lock = threading.Lock()
+    gps_health_cache = {"stamp": None, "at": 0.0, "body": None}
+    pipeline_health_lock = threading.Lock()
+    pipeline_health_cache = {"stamp": None, "at": 0.0, "body": None}
     opened_days = collections.OrderedDict()
     opened_days_lock = threading.Lock()
     precull_by_day = collections.OrderedDict()
@@ -1022,14 +1030,29 @@ def make_blueprint(*, db_ro, anno, pc, cache_dir: Path, static_dir: Path, state_
         except FileNotFoundError:
             return None
 
-    def library_stamp():
-        # The indexer can commit to the WAL or replace the database. New thumbnails
-        # in the preview directory can also change the panorama grouping.
+    def small_file_sig(path: Path, limit: int = 65536):
+        st = file_stamp(path)
+        if st is None or st[1] > limit:
+            return st
+        try:
+            return (st[0], path.read_bytes())
+        except OSError:
+            return st
+
+    def db_stamp():
         with contextlib.closing(db_ro()) as con:
             filename = con.execute("PRAGMA database_list").fetchone()[2]
         if not filename:   # an in-memory library has no filesystem change signal
             return object()
-        return (file_stamp(Path(filename)), file_stamp(Path(filename + "-wal")), file_stamp(cache_dir))
+        return (file_stamp(Path(filename)), file_stamp(Path(filename + "-wal")))
+
+    def library_stamp():
+        # The indexer can commit to the WAL or replace the database. New thumbnails
+        # in the preview directory can also change the panorama grouping.
+        stamp = db_stamp()
+        if not isinstance(stamp, tuple):
+            return stamp
+        return (*stamp, file_stamp(cache_dir))
 
     def opened_day_stacks(day, rows):
         # An opened day's input is already in hand. Keep only recently viewed days.
@@ -1567,22 +1590,73 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
         return resp
 
     # ---------------------------------------------------------------- routes: reads
-    def refresh_days():
-        nonlocal days_snapshot, days_key, days_checked
-        with days_lock:
-            now = time.monotonic()
-            if days_snapshot is not None and now - days_checked < DAYS_TTL_S:
-                perf.note(days_cache="hit")
-                return days_snapshot
+    def _rebuild_days_bg():
+        nonlocal days_snapshot, days_key, days_checked, days_rebuilding
+        try:
             key = library_stamp()
-            if days_snapshot is None or key != days_key:
-                perf.note(days_cache="miss")
-                days_snapshot = build_days()
+            snap = build_days()
+            with days_lock:
+                days_snapshot = snap
                 days_key = key
-            else:
+                days_checked = time.monotonic()
+        except Exception:  # noqa: BLE001 - next request will retry
+            log.warning("background days rebuild failed", exc_info=True)
+        finally:
+            with days_lock:
+                days_rebuilding = False
+
+    def refresh_days():
+        nonlocal days_snapshot, days_key, days_checked, days_rebuilding
+        now = time.monotonic()
+        with days_lock:
+            snap = days_snapshot
+            if snap is not None and now - days_checked < DAYS_TTL_S:
                 perf.note(days_cache="hit")
-            days_checked = now
-            return days_snapshot
+                return snap
+            if snap is not None and days_rebuilding and DAYS_TTL_S > 0:
+                perf.note(days_cache="stale")
+                return snap
+        key = library_stamp()
+        with days_lock:
+            snap = days_snapshot
+            if snap is not None and key == days_key:
+                days_checked = time.monotonic()
+                perf.note(days_cache="hit")
+                return snap
+            if snap is not None and DAYS_TTL_S > 0:
+                if not days_rebuilding:
+                    days_rebuilding = True
+                    threading.Thread(target=_rebuild_days_bg, daemon=True, name="days-rebuild").start()
+                perf.note(days_cache="stale")
+                return snap
+        with days_build_lock:
+            with days_lock:
+                snap = days_snapshot
+                if snap is not None and (time.monotonic() - days_checked < DAYS_TTL_S or key == days_key):
+                    perf.note(days_cache="hit")
+                    return snap
+            key = library_stamp()
+            with days_lock:
+                if days_snapshot is not None and key == days_key:
+                    days_checked = time.monotonic()
+                    perf.note(days_cache="hit")
+                    return days_snapshot
+            perf.note(days_cache="miss")
+            snap = build_days()
+            with days_lock:
+                days_snapshot = snap
+                days_key = key
+                days_checked = time.monotonic()
+            return snap
+
+    def _warm_days_startup():
+        try:
+            refresh_days()
+        except Exception:  # noqa: BLE001 - first /m/api/days request will retry
+            log.warning("startup days warm-up failed", exc_info=True)
+
+    if prime_search:
+        threading.Thread(target=_warm_days_startup, daemon=True, name="days-warm-up").start()
 
     def build_days():
         with perf.stage("days_rebuild"):
@@ -2225,46 +2299,60 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
         location only while its phone link is up, and the link drops without a word -- it was
         off from Aug 2025 to Oct 2026 before anyone noticed. ok: half or more of the newest
         shoot's frames have GPS; warn: some; bad: none; pending: not geotagged yet."""
-        con = db_ro()
-        try:
-            rows = con.execute(
-                "SELECT path, capture_ts, gps_lat IS NOT NULL AS has_gps, gps_checked FROM images "
-                "WHERE status='ok' AND camera LIKE 'SONY%' AND capture_ts IS NOT NULL").fetchall()
-        finally:
-            con.close()
-        days: dict[str, dict] = {}
-        last_gps = None
-        for r in rows:
-            d = day_of(r["path"])
-            if not d:
-                continue
-            x = days.setdefault(d, {"day": d, "date": day_date(d), "frames": 0, "with_gps": 0, "unchecked": 0, "last_ts": 0})
-            x["frames"] += 1
-            x["with_gps"] += r["has_gps"]
-            x["unchecked"] += r["gps_checked"] is None
-            x["last_ts"] = max(x["last_ts"], r["capture_ts"])
-            if r["has_gps"] and (last_gps is None or r["capture_ts"] > last_gps):
-                last_gps = r["capture_ts"]
-        recent = sorted(days.values(), key=lambda x: x["last_ts"], reverse=True)[:5]
-        if not recent:
-            return jsonify({"status": "pending", "recent": [], "reason": "no Sony frames yet"})
-        latest = recent[0]
-        if latest["unchecked"] == latest["frames"]:
-            status = "pending"
-        elif latest["with_gps"] * 2 >= latest["frames"]:
-            status = "ok"
-        else:
-            status = "warn" if latest["with_gps"] else "bad"
-        without_since = sum(1 for r in rows if last_gps is None or r["capture_ts"] > last_gps)
-        return jsonify({
-            "status": status,
-            "latest": latest,
-            "recent": recent,
-            "last_gps": datetime.fromtimestamp(last_gps).date().isoformat() if last_gps else None,
-            "without_since": without_since,
-            "advice": "Re-pair the camera's location link: Creators' App (or Imaging Edge Mobile) > "
-                      "Location Information Link, with the phone's Bluetooth on.",
-        })
+        stamp = db_stamp()
+        now = time.monotonic()
+        with gps_health_lock:
+            if (HEALTH_TTL_S > 0 and gps_health_cache["body"] is not None
+                    and stamp == gps_health_cache["stamp"]
+                    and now - gps_health_cache["at"] < HEALTH_TTL_S):
+                perf.note(health_cache="hit")
+                return jsonify(gps_health_cache["body"])
+            con = db_ro()
+            try:
+                rows = con.execute(
+                    "SELECT path, capture_ts, gps_lat IS NOT NULL AS has_gps, gps_checked FROM images "
+                    "WHERE status='ok' AND camera LIKE 'SONY%' AND capture_ts IS NOT NULL").fetchall()
+            finally:
+                con.close()
+            days: dict[str, dict] = {}
+            last_gps = None
+            for r in rows:
+                d = day_of(r["path"])
+                if not d:
+                    continue
+                x = days.setdefault(d, {"day": d, "date": day_date(d), "frames": 0, "with_gps": 0, "unchecked": 0, "last_ts": 0})
+                x["frames"] += 1
+                x["with_gps"] += r["has_gps"]
+                x["unchecked"] += r["gps_checked"] is None
+                x["last_ts"] = max(x["last_ts"], r["capture_ts"])
+                if r["has_gps"] and (last_gps is None or r["capture_ts"] > last_gps):
+                    last_gps = r["capture_ts"]
+            recent = sorted(days.values(), key=lambda x: x["last_ts"], reverse=True)[:5]
+            if not recent:
+                body = {"status": "pending", "recent": [], "reason": "no Sony frames yet"}
+            else:
+                latest = recent[0]
+                if latest["unchecked"] == latest["frames"]:
+                    status = "pending"
+                elif latest["with_gps"] * 2 >= latest["frames"]:
+                    status = "ok"
+                else:
+                    status = "warn" if latest["with_gps"] else "bad"
+                without_since = sum(1 for r in rows if last_gps is None or r["capture_ts"] > last_gps)
+                body = {
+                    "status": status,
+                    "latest": latest,
+                    "recent": recent,
+                    "last_gps": datetime.fromtimestamp(last_gps).date().isoformat() if last_gps else None,
+                    "without_since": without_since,
+                    "advice": "Re-pair the camera's location link: Creators' App (or Imaging Edge Mobile) > "
+                              "Location Information Link, with the phone's Bluetooth on.",
+                }
+            gps_health_cache["stamp"] = stamp
+            gps_health_cache["at"] = time.monotonic()
+            gps_health_cache["body"] = body
+            perf.note(health_cache="miss")
+            return jsonify(body)
 
     @bp.get("/api/ingest-status")
     def api_ingest_status():
@@ -2288,16 +2376,11 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
                 status["state"] = "stalled"
         return jsonify(status)
 
-    @bp.route("/api/pipeline-health")
-    def api_pipeline_health():
-        """For the Pi status page: problems in the photo pipeline that don't stop the ingest, so
-        never turn its systemd unit red. The search model vanished from Ollama in Aug 2026 and
-        1,625 photos went unindexed for seven weeks unnoticed. Each alert reads the pipeline's
-        current state, not the log, so it clears itself once fixed; the log only adds history."""
+    def compute_pipeline_health(timer_active, mount, has_clip, has_face) -> dict:
         alerts: list[dict] = []
         def alert(level, title, detail, fix=""):
             alerts.append({"level": level, "title": title, "detail": detail, "fix": fix})
-        if ingest_timer_status is not None and ingest_timer_status()["active"] is False:
+        if timer_active is False:
             alert("bad", "Ingest timer inactive", "New photos will wait until the ingest timer is started.",
                   "systemctl --user start photo-cull-ingest.timer")
         cutoff = (datetime.now(timezone.utc) - timedelta(minutes=30)).isoformat(timespec="seconds")
@@ -2391,14 +2474,14 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
             alert("bad" if unindexed >= 200 else "warn", f"{unindexed:,} photos not searchable",
                   "They have no search embedding.",
                   "cd ~/photo-culling && ./venv/bin/python photo_cull.py embed --db trial_out/trial.db")
-        if not (pc.CLIP_DIR / "visual" / "model.onnx").exists():
+        if not has_clip:
             alert("warn", "Picture search model missing", f"No CLIP model in {pc.CLIP_DIR}, so More like this "
                   "and searches by what's in a picture are off.",
                   f"Download visual/ and textual/ from huggingface.co/immich-app/{pc.CLIP_MODEL}")
         elif nopic:
             alert("warn", f"{nopic:,} photos without picture search", "They have no picture embedding yet.",
                   "cd ~/photo-culling && ./venv/bin/python photo_cull.py embed-images --db trial_out/trial.db")
-        if not (pc.FACE_DIR / "detection" / "model.onnx").exists():
+        if not has_face:
             alert("warn", "Face model missing", f"No face model in {pc.FACE_DIR}, so new shoots' faces can't be "
                   "found and People stays empty.",
                   f"Download detection/ and recognition/ from huggingface.co/immich-app/{pc.FACE_MODEL}")
@@ -2469,12 +2552,9 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
                   f"Expected YYYY/YYYY-MM-DD/<file> under {LIBRARY_ROOT}; found {where}.",
                   "Move the files to /mnt/passport/Pictures/YYYY/YYYY-MM-DD/ on the NAS, "
                   "remove the old folder's .done marker in trial_out/ingest_markers/, and delete its stale rows from trial.db.")
-        mount = None
-        if check_mount:
-            mount = inbox_problem()
-            if mount:
-                alert("bad", "Ingest is stopped", f"{mount}; the watcher refuses to write until it is.",
-                      "Remount the AICull inbox (see ~/nas-drive/docs/open-tasks.md)")
+        if check_mount and mount:
+            alert("bad", "Ingest is stopped", f"{mount}; the watcher refuses to write until it is.",
+                  "Remount the AICull inbox (see ~/nas-drive/docs/open-tasks.md)")
 
         # The watcher's log, last 7 days: failures, each marked resolved where the state says so.
         # "last_ingest" is the last shoot it finished; "last_poll" is the newest timestamped line,
@@ -2575,7 +2655,7 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
                       "The newest commits are on this PC only.",
                       "cd ~/photo-culling && git status -sb  (the reason is also in trial_out/backup.log)")
         status = "bad" if any(a["level"] == "bad" for a in alerts) else "warn" if alerts else "ok"
-        return jsonify({
+        return {
             "status": status, "alerts": alerts, "checked_at": datetime.now().astimezone().isoformat(timespec="seconds"),
             "index": {"ok": ok, "unindexed": unindexed, "no_picture": nopic, "no_shot_info": noshot, "ungeotagged": ungeo, "unsummarised": len(unsummed),
                       "days": len(folders), "caption_errors": errored, "retrying": len(retrying),
@@ -2589,7 +2669,41 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
             "model": model, "last_ingest": last, "recent": recent[-8:],
             "backup": backup,
             "last_poll": last_poll.isoformat(timespec="seconds") if last_poll else None,
-        })
+        }
+
+    @bp.route("/api/pipeline-health")
+    def api_pipeline_health():
+        """For the Pi status page: problems in the photo pipeline that don't stop the ingest, so
+        never turn its systemd unit red. The search model vanished from Ollama in Aug 2026 and
+        1,625 photos went unindexed for seven weeks unnoticed. Each alert reads the pipeline's
+        current state, not the log, so it clears itself once fixed; the log only adds history."""
+        timer_active = ingest_timer_status()["active"] if ingest_timer_status is not None else None
+        mount = inbox_problem() if check_mount else None
+        has_clip = (pc.CLIP_DIR / "visual" / "model.onnx").exists()
+        has_face = (pc.FACE_DIR / "detection" / "model.onnx").exists()
+        stamp = (
+            db_stamp(),
+            small_file_sig(backup_status),
+            small_file_sig(known_unreadable),
+            small_file_sig(ingest_log),
+            timer_active,
+            mount,
+            has_clip,
+            has_face,
+        )
+        now = time.monotonic()
+        with pipeline_health_lock:
+            if (HEALTH_TTL_S > 0 and pipeline_health_cache["body"] is not None
+                    and stamp == pipeline_health_cache["stamp"]
+                    and now - pipeline_health_cache["at"] < HEALTH_TTL_S):
+                perf.note(health_cache="hit")
+                return jsonify(pipeline_health_cache["body"])
+            body = compute_pipeline_health(timer_active, mount, has_clip, has_face)
+            pipeline_health_cache["stamp"] = stamp
+            pipeline_health_cache["at"] = time.monotonic()
+            pipeline_health_cache["body"] = body
+            perf.note(health_cache="miss")
+            return jsonify(body)
 
     # ---------------------------------------------------------------- routes: timing
     @bp.route("/api/perf", methods=["POST"])
@@ -3372,8 +3486,11 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
                         image.draft("RGB", (1200,1200))
                         image.thumbnail((1616,1616))
                         previews.write_atomic(image, preview, quality=93)
-                return send_from_directory(directory, preview.name, max_age=86400)
-            return send_from_directory(directory, f"{role}-view.jpg", max_age=86400)
+                resp = send_from_directory(directory, preview.name, max_age=604800)
+            else:
+                resp = send_from_directory(directory, f"{role}-view.jpg", max_age=604800)
+            resp.headers["Cache-Control"] = IMG_CACHE_CONTROL
+            return resp
         edge = IMG_EDGE.get(request.args.get("s", "view"), IMG_EDGE["view"])
         con = db_ro()
         try:
@@ -3391,7 +3508,9 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
             failed = make_preview(rowid, r["path"], edge, cached)
             if failed:
                 return failed
-        return send_file(cached, mimetype="image/jpeg", max_age=86400)
+        resp = send_file(cached, mimetype="image/jpeg", max_age=604800)
+        resp.headers["Cache-Control"] = IMG_CACHE_CONTROL
+        return resp
 
     # ---------------------------------------------------------------- routes: people (review/people.py)
     def people_errors(fn):

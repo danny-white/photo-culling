@@ -41,7 +41,7 @@ button{font:inherit;color:inherit}
 /* card: the photo box is sized to the photo's own shape by app.js (fitPhoto) */
 .stage{flex:1;min-height:0;position:relative;overflow:hidden}
 .card{position:relative;width:100%}
-.photo{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);background:#000}
+.photo{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);background:#000 center/cover no-repeat}
 .photo>img{width:100%;height:100%;object-fit:cover;display:block;pointer-events:none;-webkit-user-drag:none}
 /* a decided stack: outlined in its colour, rejects greyed, and a status line along the bottom */
 .card.st-keep .photo{outline:3px solid var(--keep);outline-offset:-3px}

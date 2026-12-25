@@ -304,6 +304,7 @@ class BrowserCase(unittest.TestCase):
                 STUB = stub_jpeg()
             self.context.route(PICTURES, lambda route: route.fulfill(
                 status=200, body=STUB, headers={"Content-Type": "image/jpeg", "Cache-Control": "max-age=60"}))
+            self.context.route(re.compile(r"/m/api/warm(\?|$)"), lambda route: route.fulfill(status=204))
         self.page = self.new_page()
 
     def tearDown(self):

@@ -34,7 +34,10 @@ const S = {
 const img = (id, size) => '/m/api/img/' + id + '?s=' + size;
 const hdrRevision = key => key ? '&hdr=' + encodeURIComponent(key) : '';
 const panoRevision = f => f.pano_key ? '&pano=' + encodeURIComponent(f.pano_key) : '';
-const viewImage = f => img(f.id, 'view') + (f.is_merged ? '&warm=0' : '') + hdrRevision(f.hdr_key) + panoRevision(f);
+// Pass warm=0 so prefetched views share the exact URL as displayed cards without flooding
+// the server's single-slot RAW decode queue; warmUpcoming() warms only the current & next cards.
+const viewImage = f => img(f.id, 'view') + '&warm=0' + hdrRevision(f.hdr_key) + panoRevision(f);
+const thumbImage = f => img(f.id, 'thumb') + panoRevision(f);
 const dayPath = day => day.split('/').map(encodeURIComponent).join('/');
 function newId() {
   const b = new Uint8Array(12);
@@ -540,11 +543,29 @@ $('#sheet').addEventListener('click', e => { if (e.target.id === 'sheet') closeS
 // it, so outlines, the status line and badges land on the photo, not on letterbox bars. Shapes
 // are learned from any image of the frame that has loaded (thumbnails, prefetches).
 const AR = {};
+const IMG_CACHE = new Map();     // url -> decoded Image (LRU, kept alive so flips paint in 0 ms)
+const IMG_CACHE_MAX = 48;
 function noteAR(id, im) { if (im.naturalWidth && im.naturalHeight) AR[id] = im.naturalWidth / im.naturalHeight; }
+function rememberImage(url, im) {
+  if (!url || !im) return;
+  if (IMG_CACHE.has(url)) IMG_CACHE.delete(url);
+  IMG_CACHE.set(url, im);
+  while (IMG_CACHE.size > IMG_CACHE_MAX) IMG_CACHE.delete(IMG_CACHE.keys().next().value);
+}
+function isViewDecoded(url) {
+  const im = IMG_CACHE.get(url);
+  return !!(im && im.complete && im.naturalWidth);
+}
 document.addEventListener('load', e => { const t = e.target; if (t.tagName === 'IMG' && t.dataset.fid) noteAR(t.dataset.fid, t); }, true);
-const photo = (f, inner) => '<div class="photo" data-fid="' + f.id + '"><img src="' + viewImage(f) + '" alt="' + esc(f.file) +
-  '" draggable="false" data-fid="' + f.id + '">' + (inner || '') + '</div>';
-const thumb = (f, cls) => '<img src="' + img(f.id, 'thumb') + panoRevision(f) + '" alt="" data-fid="' + f.id + '"' + (cls ? ' class="' + cls + '"' : '') + ' loading="lazy">';
+function photo(f, inner) {
+  const url = viewImage(f);
+  const stack = S.stacks[S.cursor];
+  const croppedPano = !!(stack && stack.merged?.pano?.crop && !panoFull.has(stack.lead) && f.id === stack.lead);
+  const bg = !croppedPano && !isViewDecoded(url) ? ' style="background-image:url(\'' + thumbImage(f) + '\')"' : '';
+  return '<div class="photo" data-fid="' + f.id + '"' + bg + '><img src="' + url + '" alt="' + esc(f.file) +
+    '" decoding="async" draggable="false" data-fid="' + f.id + '">' + (inner || '') + '</div>';
+}
+const thumb = (f, cls) => '<img src="' + thumbImage(f) + '" alt="" data-fid="' + f.id + '"' + (cls ? ' class="' + cls + '"' : '') + ' loading="lazy">';
 function fitPhoto(p) {
   const box = p.parentElement, W = box.clientWidth, H = box.clientHeight;
   const stack = S.stacks[S.cursor], crop = box.classList.contains('card') && stack?.merged?.pano?.crop;
@@ -570,11 +591,14 @@ function bindPhotos(root, perfT) {
     first = false;
     const ready = () => {
       noteAR(id, im); fitPhoto(p);
+      p.style.backgroundImage = '';
+      rememberImage(im.getAttribute('src'), im);
       if (timed && window.cbPerf) {
         const ms = performance.now() - perfT, waited = !preloaded;
         cbPerf.mark('card_photo', ms, { name: img(id, 'view'), detail: waited ? 'waited' : 'prefetched' });
         if (S.perfDay !== undefined) { cbPerf.mark('day_open', performance.now() - S.perfDay, { detail: S.day && S.day.day }); S.perfDay = undefined; }
       }
+      if (timed && S.screen === 'cull') schedulePrefetch(true);
     };
     const preloaded = im.complete && im.naturalWidth;
     if (preloaded) ready(); else { im.addEventListener('load', ready, { once: true }); fitPhoto(p); }
@@ -1613,7 +1637,8 @@ function draw() {
     watchPano(S.stacks[S.cursor]);
     bindStage();
     loadBand();
-    setTimeout(prefetch, 80);
+    schedulePrefetch(false);
+    scheduleWarm();
   }
   if (scr === 'picker') { bindPickerSwipe(); loadBand(); }
   else if (scr !== 'cull') keepCrops([]);
@@ -1737,15 +1762,74 @@ view.addEventListener('wheel', e => {
   e.preventDefault();
   strip.scrollLeft += e.deltaY * (e.deltaMode === 1 ? 16 : 1);
 }, { passive: false });
-function prefetch() {
-  for (let k = 1; k <= 10; k++) {
-    const s = S.stacks[S.cursor + k];
-    if (!s) break;
-    const v = shown(s), im = new Image();
-    if (!AR[v.id]) im.onload = () => noteAR(v.id, im);   // so its card is drawn the right shape
-    im.src = viewImage(v);
-    if (k <= 3) for (const f of s.frames.slice(0, 6)) new Image().src = img(f.id, 'thumb');
+let prefetchTimer, prefetchGen = 0, warmTimer, lastWarmKey = '';
+function schedulePrefetch(immediate) {
+  clearTimeout(prefetchTimer);
+  prefetchTimer = setTimeout(prefetch, immediate ? 0 : 80);
+}
+function scheduleWarm() {
+  clearTimeout(warmTimer);
+  warmTimer = setTimeout(warmUpcoming, 120);
+}
+function warmUpcoming() {
+  if (S.screen !== 'cull') return;
+  const ids = [];
+  for (const offset of [0, 1, 2]) {
+    const s = S.stacks[S.cursor + offset];
+    if (!s || s.merged) continue;
+    const v = shown(s);
+    if (v && !ids.includes(v.id)) ids.push(v.id);
+    if (ids.length >= 3) break;
   }
+  if (!ids.length) return;
+  const key = (S.day ? S.day.day : '') + ':' + ids.join(',');
+  if (key === lastWarmKey) return;
+  lastWarmKey = key;
+  fetch('/m/api/warm?ids=' + ids.join(','), { priority: 'low' }).catch(() => {});
+}
+function prefetch() {
+  if (S.screen !== 'cull') return;
+  const gen = ++prefetchGen;
+  const tasks = [];
+  const seen = new Set();
+  const add = (url, fid) => {
+    if (!url || seen.has(url)) return;
+    seen.add(url);
+    if (isViewDecoded(url)) { rememberImage(url, IMG_CACHE.get(url)); return; }
+    tasks.push({ url, fid });
+  };
+  // Priority-ordered bi-directional window: immediate next/prev cards first so rapid flips
+  // and Undo never queue behind distant burst thumbnails.
+  for (const offset of [1, 2, -1, 3, 4, -2, 5, 6, -3, 7, 8]) {
+    const s = S.stacks[S.cursor + offset];
+    if (!s) continue;
+    const v = shown(s);
+    add(viewImage(v), v.id);
+  }
+  for (const offset of [1, 2, 3]) {
+    const s = S.stacks[S.cursor + offset];
+    if (!s) continue;
+    for (const f of s.frames.slice(0, 6)) add(thumbImage(f), f.id);
+  }
+  let idx = 0, active = 0;
+  const pump = () => {
+    while (active < 3 && idx < tasks.length && gen === prefetchGen) {
+      const { url, fid } = tasks[idx++];
+      active++;
+      const im = new Image();
+      im.decoding = 'async';
+      const done = () => { active--; pump(); };
+      im.onload = () => {
+        if (fid) noteAR(fid, im);
+        rememberImage(url, im);
+        if (typeof im.decode === 'function') im.decode().catch(() => {}).finally(done);
+        else done();
+      };
+      im.onerror = done;
+      im.src = url;
+    }
+  };
+  pump();
 }
 function bandUrls() {   // this card's 1:1 and the next two cards', for keepCrops
   const out = [];
