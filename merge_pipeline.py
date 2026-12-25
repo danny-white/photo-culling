@@ -19,7 +19,7 @@ from review import previews, stacks, panorama
 from review.hdr_render import drop_assets, inspection_key
 
 ROOT = Path(__file__).resolve().parent
-VERSIONS = {"hdr": "hdr-v5", "pano": "pano-v5"}
+VERSIONS = {"hdr": "hdr-v6", "pano": "pano-v5"}
 MERGED = re.compile(r"(.+)-(hdr|pano)(?:-\d+)?$", re.IGNORECASE)
 # A burst that follows a plane or a person also slides across the scene, but it is over sooner: all 9 that
 # passed every check of the stitcher took under 2 seconds, and the 57 real sweeps it accepts took 2 to 32

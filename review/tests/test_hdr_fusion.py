@@ -302,6 +302,72 @@ class FusionTests(unittest.TestCase):
         # Rows in strips are the same as in one piece.
         torch.testing.assert_close(h.spread(cells, np.arange(100, 130), np.arange(W), "cpu")[1], black[:, :, 100:130])
 
+    def test_a_crowd_that_moved_does_not_pass_for_an_offset_in_black(self):
+        # Dark clothes and hair, elsewhere in the brighter frame. The mask had gaps, and what they showed tinted a whole crowd purple.
+        H, W, gain, iso = 960, 1920, 1 / 8, 8000
+        limit = h.black_error(iso, iso, gain)
+        rng = np.random.default_rng(5)
+        shot = lambda signal: torch.from_numpy((signal + rng.normal(size=signal.shape) * np.sqrt(h.noise_variance(signal, iso))).astype(np.float32))[None, :, ::4, ::4]
+        scene = np.full((3, H, W), 2 * limit, np.float32)
+        other = scene.copy()
+        other[:, :, :1100] += np.float32([.5, -.5, .4])[:, None, None] * limit
+        moved = torch.zeros(H // 4, W // 4)
+        moved[:, :275] = (torch.arange(275) % 5 < 2).float()
+        base, donor = shot(scene), shot(other / gain)
+        cells = h.smooth_misfit(base, donor * gain, donor.amax(1, keepdim=True), moved, iso, iso, gain)
+        self.assertLess(np.abs(cells[:, :30, 1:]).max() / limit, .1)
+
+    def test_an_offset_in_black_is_not_carried_far(self):
+        # It was measured at one side only. Half a picture away, where everything had moved, it is anybody's guess.
+        H, W, gain, iso = 960, 3200, 1 / 8, 8000
+        limit = h.black_error(iso, iso, gain)
+        rng = np.random.default_rng(5)
+        shot = lambda signal: torch.from_numpy((signal + rng.normal(size=signal.shape) * np.sqrt(h.noise_variance(signal, iso))).astype(np.float32))[None, :, ::4, ::4]
+        scene = np.full((3, H, W), 2 * limit, np.float32)
+        moved = torch.zeros(H // 4, W // 4)
+        moved[:, :600] = 1
+        base, donor = shot(scene), shot((scene + .4 * limit) / gain)
+        black = h.smooth_misfit(base, donor * gain, donor.amax(1, keepdim=True), moved, iso, iso, gain)[..., 1:] / limit
+        np.testing.assert_allclose(black[:, 80:], .4, atol=.1)
+        self.assertLess(np.abs(black[:, :45]).max(), .1)
+
+    def test_a_gap_in_a_crowd_does_not_speak_for_all_of_it(self):
+        # Where nearly everything had moved, a single gap was off by nearly the read noise, and that went for 9 x 9 cells around.
+        H, W, gain, iso = 960, 1920, 1 / 8, 5000
+        limit = h.black_error(iso, iso, gain)
+        rng = np.random.default_rng(5)
+        shot = lambda signal: torch.from_numpy((signal + rng.normal(size=signal.shape) * np.sqrt(h.noise_variance(signal, iso))).astype(np.float32))[None, :, ::4, ::4]
+        scene = np.full((3, H, W), 2 * limit, np.float32)
+        other = scene.copy()
+        other[:, 300:660, 300:660] += np.float32([.5, 0, .8])[:, None, None] * limit
+        moved = torch.zeros(H // 4, W // 4)
+        moved[:, :400] = 1
+        moved[75:165, 75:165] = 0
+        base, donor = shot(scene), shot(other / gain)
+        black = h.smooth_misfit(base, donor * gain, donor.amax(1, keepdim=True), moved, iso, iso, gain)[..., 1:] / limit
+        self.assertLess(np.abs(black[:, :40]).max(), .4)        # .8 in the gap
+
+    def test_darker_frames_do_not_tint_the_shadows_of_the_brightest(self):
+        # A sunset, all at one ISO, with the brightest frame as the reference. Black was off a little in the darker ones,
+        # and times 8 that made the ground purple.
+        iso, H, W = 5000, 480, 640
+        read = float(np.sqrt(h.noise_model(iso)[1]))
+        rng = np.random.default_rng(4)
+        scene = np.full((H, W, 3), 12 * read, np.float32)
+        scene[:200] = .3
+        frames = []
+        for ev, error in ((-6, [.4, -.4, .4]), (-3, [.4, -.4, .4]), (0, [0, 0, 0])):
+            signal = scene * 2. ** ev
+            noisy = signal + np.float32(error) * read + rng.normal(size=scene.shape) * np.sqrt(h.noise_variance(signal, iso))
+            frames.append(self.frame(ev, noisy.astype(np.float32), iso))
+        with patch.object(h, "solve_homography_gpu", return_value=(np.eye(3, dtype=np.float32), {})), \
+             patch.object(h, "pick_reference", return_value=2), \
+             patch.object(h, "local_offsets", return_value=(np.zeros((H // 16, W // 16, 2), np.float32), 1.)):
+            merged, _ = h.merge_n_frames_gpu(frames, torch.device("cpu"))
+        red, green, blue = merged[260:-20, 20:-20].mean((0, 1))
+        self.assertAlmostEqual(red / green, 1, delta=.01)
+        self.assertAlmostEqual(blue / green, 1, delta=.01)
+
     def misfit(self, base, donor, gain, base_iso, donor_iso):
         donor = donor[:, :, ::4, ::4]
         return h.smooth_misfit(base[:, :, ::4, ::4], donor * gain, donor.amax(1, keepdim=True), torch.zeros(donor.shape[2:]), base_iso, donor_iso, gain)

@@ -486,24 +486,32 @@ def smooth_misfit(ref_4, mov_4, mov_max, moved, ref_iso, mov_iso, gain) -> np.nd
     known = (F.max_pool2d(ref_4.amax(1, keepdim=True), 3, 1, 1) < .9) & (F.max_pool2d(mov_max, 3, 1, 1) < .9) & (moved < .5)
     even = F.max_pool2d(grey, 5, 1, 2) < 1.5 * -F.max_pool2d(-grey, 5, 1, 2)
 
-    def cells(top, bottom, use, least, most, wide, sigmas):
+    def cells(top, bottom, use, least, most, wide, sigmas, enough=0.):
         """top / bottom, each summed over the samples in use: the median of wide x wide cells. Where it is over the limit, or
-        there are none, it comes from the cells around, and fades out further away."""
+        there are none, it comes from the cells around, and fades out further away. Also how much was measured around there.
+        enough: the share of the wide x wide cells that must have been measured for their median to count fully."""
         use = use.float()
         top, bottom, count = (F.avg_pool2d(t * use, 8) for t in (top, bottom, torch.ones_like(top)))
         value = F.pad(torch.where(count >= least, top / bottom.clamp_min(1e-9), torch.nan), (wide // 2,) * 4, value=torch.nan)
         value = value.unfold(2, wide, 1).unfold(3, wide, 1).flatten(4).nanmedian(-1).values[0].permute(1, 2, 0).cpu().numpy()
-        have = (np.abs(value) < most).astype(np.float32)
-        value, fill = np.where(have, value, 0).astype(np.float32), np.zeros_like(value)
+        part = F.avg_pool2d((count >= least).float(), wide, 1, wide // 2, count_include_pad=False)[0].permute(1, 2, 0).cpu().numpy()
+        have = np.where(np.abs(value) < most, np.minimum(part / max(enough, 1e-9), 1), 0).astype(np.float32)
+        value, fill, support = np.where(have > 0, value, 0).astype(np.float32), np.zeros_like(value), np.zeros_like(value)
         for sigma in sigmas:        # coarse to fine: each takes over where it has support
             n, d = (cv2.GaussianBlur(v, (0, 0), sigma, borderType=cv2.BORDER_REPLICATE).reshape(v.shape) for v in (value * have, have))
             fill = (n + .01 * fill) / (d + .01)
-        return fill
+            support = np.maximum(support, np.minimum(d / .3, 1))
+        return fill, support
 
-    share = cells(diff.mean(1, keepdim=True), ref_4.mean(1, keepdim=True), known & even & (grey > 20 * limit), .5, SMOOTH_LIMIT, 5, (8, 2, 1))
+    share, _ = cells(diff.mean(1, keepdim=True), ref_4.mean(1, keepdim=True), known & even & (grey > 20 * limit), .5, SMOOTH_LIMIT, 5, (8, 2, 1))
     there = F.interpolate(torch.from_numpy(share).permute(2, 0, 1)[None].to(diff), diff.shape[2:], mode="nearest")
-    black = cells(diff - there * level, torch.ones_like(diff), known & (level <= dark), .5, limit, 9, (16, 6))
-    return np.concatenate([share, black], axis=2)
+    # What moved is wider than its mask, and has blurred edges. Dark clothes before a dark street passed for an offset, and
+    # tinted a crowd purple. So black isn't measured near movement, and counts less the further away it was measured
+    # and the less there was to measure: one gap in the movement gave a whole corner a purple tint.
+    still = F.avg_pool2d((moved >= .5).float().reshape(1, 1, *moved.shape[-2:]), 72, 8, 32, count_include_pad=False)
+    still = F.interpolate(still, moved.shape[-2:], mode="nearest") < .1
+    black, support = cells(diff - there * level, torch.ones_like(diff), known & still & (level <= dark), .5, limit, 9, (16, 6), .5)
+    return np.concatenate([share, black * support], axis=2)
 
 
 def spread(cells, y, x, dev) -> tuple[torch.Tensor, torch.Tensor]:
@@ -860,6 +868,11 @@ def merge_n_frames_gpu(frames: list[FrameInfo], dev: torch.device, *, evidence=N
                     eligible = inside * ((.995 - near) / .12).clamp(0, 1)
                 else:
                     eligible = inside * ((.995 - peak) / .12).clamp(0, 1)
+                if ev_rel <= 0:
+                    # A darker frame's error in black grows by the gain. At the same ISO as the reference, that tinted the shadows
+                    # of a sunset purple. It counts where the picture is too bright for that to matter, or if it knows black well.
+                    knows = min(1., max(0., (trust[idx] - .1) / .1))
+                    eligible = eligible * torch.maximum(highlight, (shade / (10 * black_limit[idx]) - 1).clamp(knows, 1))
                 # The inspection maps show a darker frame only in the highlights it is there for.
                 protected = torch.maximum(protected, eligible * mask * (1 if ev_rel > 0 else highlight))
                 # From the brightness around the pixel. Its own would favour the brighter half of the noise.
@@ -868,7 +881,7 @@ def merge_n_frames_gpu(frames: list[FrameInfo], dev: torch.device, *, evidence=N
                 could.add_(eligible * value)
                 w = eligible * (1 - mask) * value
                 w = w * agreement(base, donor, gain, ref.iso, frames[idx].iso, floor, black - lift, black_limit[idx] / 2)
-                donor.mul_(gain)
+                donor = donor * gain - (black - lift)       # as bright as the reference, and with the same black
                 num.addcmul_(donor, w)
                 den.add_(w)
                 measured.add_(w * (1 - warp_strip(burnt, H_np, py0, py1, dev, offsets)[0].clamp(0, 1)) if idx == darkest else w)
