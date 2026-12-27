@@ -17,9 +17,8 @@ struct CullControlsView: View {
     /// gets the height.
     var vertical = false
     @Binding var held: CullSceneItem?
-    /// The photo under the finger, by stack id. A gesture's state can't be a binding, so it is
-    /// copied to `held` as it changes.
-    @GestureState private var holding: Int?
+    /// The photo under the finger, by stack id.
+    @State private var holding: Int?
     /// A hold has just happened, so the tap that its lifting looks like is not a go-to.
     @State private var recentHold = false
 
@@ -43,6 +42,7 @@ struct CullControlsView: View {
         }
         // The labels grow with the text size, but not so far that the row breaks.
         .dynamicTypeSize(...DynamicTypeSize.accessibility2)
+        .onDisappear { held = nil }        // turning the phone mid-hold
         .onChange(of: holding) { old, new in
             if let new {
                 recentHold = true
@@ -90,12 +90,7 @@ struct CullControlsView: View {
                                 guard !recentHold, !item.isCurrent else { return }
                                 session.jump(toStackAt: item.stackIndex)
                             }
-                            .gesture(
-                                LongPressGesture(minimumDuration: 0.2, maximumDistance: 12)
-                                    .sequenced(before: DragGesture(minimumDistance: 0))
-                                    .updating($holding) { value, state, _ in
-                                        if case .second(true, _) = value { state = item.id }
-                                    })
+                            .gesture(StripHold { holding = $0 ? item.id : nil })
                             .id(item.id)
                             .accessibilityElement(children: .ignore)
                             .accessibilityLabel(item.label)
@@ -271,6 +266,27 @@ private struct StripThumb: View {
             }
             // The tick sits over the corner, so the strip keeps room for it.
             .padding(.trailing, 3)
+    }
+}
+
+/// A hold on a strip photo. A SwiftUI long press followed by a drag keeps the strip from scrolling;
+/// UIKit's lets a finger that moves first scroll it, and one that rests hold.
+private struct StripHold: UIGestureRecognizerRepresentable {
+    let onHold: (Bool) -> Void
+
+    func makeUIGestureRecognizer(context: Context) -> UILongPressGestureRecognizer {
+        let press = UILongPressGestureRecognizer()
+        press.minimumPressDuration = 0.2
+        press.allowableMovement = 12
+        return press
+    }
+
+    func handleUIGestureRecognizerAction(_ press: UILongPressGestureRecognizer, context: Context) {
+        switch press.state {
+        case .began: onHold(true)
+        case .ended, .cancelled, .failed: onHold(false)
+        default: break
+        }
     }
 }
 
