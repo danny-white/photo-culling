@@ -13,6 +13,9 @@ struct CullControlsView: View {
     @Environment(\.dynamicTypeSize) private var typeSize
     let session: CullSessionModel
     let card: CullCard
+    /// In landscape the strip stands on its end beside a column of the four buttons, so the photo
+    /// gets the height.
+    var vertical = false
     @Binding var held: CullSceneItem?
     /// The photo under the finger, by stack id. A gesture's state can't be a binding, so it is
     /// copied to `held` as it changes.
@@ -21,14 +24,23 @@ struct CullControlsView: View {
     @State private var recentHold = false
 
     var body: some View {
-        VStack(spacing: 8) {
-            Group {
-                if card.isBurst { frameStrip } else { sceneStrip }
+        Group {
+            if vertical {
+                HStack(spacing: 8) {
+                    strip.frame(width: 64)
+                    VStack(spacing: 8) { controlButtons }
+                        .environment(\.cullButtonsFillHeight, true)
+                        .frame(width: 84)
+                }
+                .padding(.vertical, 8)
+            } else {
+                VStack(spacing: 8) {
+                    strip.frame(height: 44)
+                    buttons
+                }
+                .padding(.horizontal, 12)
             }
-            .frame(height: 44)
-            buttons
         }
-        .padding(.horizontal, 12)
         // The labels grow with the text size, but not so far that the row breaks.
         .dynamicTypeSize(...DynamicTypeSize.accessibility2)
         .onChange(of: holding) { old, new in
@@ -45,14 +57,29 @@ struct CullControlsView: View {
         }
     }
 
+    @ViewBuilder
+    private var strip: some View {
+        if card.isBurst { frameStrip } else { sceneStrip }
+    }
+
+    /// The strip's row, or its column in landscape; lazy either way.
+    @ViewBuilder
+    private func stripItems<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        if vertical {
+            LazyVStack(spacing: 4) { content() }.padding(.horizontal, 4).padding(.vertical, 6)
+        } else {
+            LazyHStack(spacing: 4) { content() }.padding(.horizontal, 6).padding(.vertical, 4)
+        }
+    }
+
     // MARK: Scene strip
 
     /// The stacks of the scene in shot order, each with its verdict, the card's own outlined and
     /// kept in view. A tap goes to that card; a hold shows it large over the card.
     private var sceneStrip: some View {
         ScrollViewReader { proxy in
-            ScrollView(.horizontal, showsIndicators: false) {
-                LazyHStack(spacing: 4) {
+            ScrollView(vertical ? .vertical : .horizontal, showsIndicators: false) {
+                stripItems {
                     ForEach(card.scene) { item in
                         StripThumb(
                             url: services.client.imageURL(
@@ -77,8 +104,6 @@ struct CullControlsView: View {
                             .accessibilityAddTraits(item.isCurrent ? [.isButton, .isSelected] : .isButton)
                     }
                 }
-                .padding(.horizontal, 6)
-                .padding(.vertical, 4)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(CullStyle.panel, in: RoundedRectangle(cornerRadius: 12))
@@ -104,30 +129,13 @@ struct CullControlsView: View {
     /// rejected ones dimmed. A tap shows that frame on the card. Where Keep all is suggested,
     /// Choose stays here at the end.
     private var frameStrip: some View {
-        HStack(spacing: 0) {
+        let layout = vertical ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 0))
+        return layout {
             ScrollViewReader { proxy in
-                ScrollView(.horizontal, showsIndicators: false) {
-                    LazyHStack(spacing: 4) {
-                        ForEach(card.strip) { item in
-                            StripThumb(
-                                url: services.client.imageURL(id: item.frame.id, size: .thumb),
-                                verdict: item.mark == .pick ? .keep : item.mark == .reject ? .reject : nil,
-                                isCurrent: item.isViewed, isSharpest: item.frame.id == card.stack.lead)
-                                .contentShape(Rectangle())
-                                .onTapGesture { session.showFrame(id: item.frame.id) }
-                                .id(item.id)
-                                .accessibilityElement(children: .ignore)
-                                .accessibilityLabel(item.frame.file)
-                                .accessibilityValue(
-                                    [item.isViewed ? "On the card" : nil,
-                                     item.mark == .pick ? "Kept" : item.mark == .reject ? "Rejected" : nil]
-                                        .compactMap(\.self).joined(separator: ", "))
-                                .accessibilityHint(item.isViewed ? "" : "Shows this frame on the card")
-                                .accessibilityAddTraits(item.isViewed ? [.isButton, .isSelected] : .isButton)
-                        }
+                ScrollView(vertical ? .vertical : .horizontal, showsIndicators: false) {
+                    stripItems {
+                        ForEach(card.strip) { frameThumb($0) }
                     }
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 4)
                 }
                 .onAppear { centerFrame(proxy) }
                 .onChange(of: card.frame.id) { _, _ in centerFrame(proxy) }
@@ -138,7 +146,7 @@ struct CullControlsView: View {
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(Color.accentColor)
                         .padding(.horizontal, 10)
-                        .frame(maxHeight: .infinity)
+                        .frame(maxWidth: vertical ? .infinity : nil, minHeight: vertical ? 36 : nil, maxHeight: vertical ? nil : .infinity)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -149,6 +157,24 @@ struct CullControlsView: View {
         .background(CullStyle.panel, in: RoundedRectangle(cornerRadius: 12))
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Burst of \(card.stack.frames.count) frames")
+    }
+
+    private func frameThumb(_ item: CullStripItem) -> some View {
+        let verdict: StackStatus.Verdict? = item.mark == .pick ? .keep : item.mark == .reject ? .reject : nil
+        return StripThumb(
+            url: services.client.imageURL(id: item.frame.id, size: .thumb), verdict: verdict,
+            isCurrent: item.isViewed, isSharpest: item.frame.id == card.stack.lead)
+            .contentShape(Rectangle())
+            .onTapGesture { session.showFrame(id: item.frame.id) }
+            .id(item.id)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(item.frame.file)
+            .accessibilityValue(
+                [item.isViewed ? "On the card" : nil,
+                 item.mark == .pick ? "Kept" : item.mark == .reject ? "Rejected" : nil]
+                    .compactMap(\.self).joined(separator: ", "))
+            .accessibilityHint(item.isViewed ? "" : "Shows this frame on the card")
+            .accessibilityAddTraits(item.isViewed ? [.isButton, .isSelected] : .isButton)
     }
 
     private func centerFrame(_ proxy: ScrollViewProxy) {
@@ -248,6 +274,15 @@ private struct StripThumb: View {
     }
 }
 
+private struct CullButtonsFillHeightKey: EnvironmentKey { static let defaultValue = false }
+extension EnvironmentValues {
+    /// Set for the landscape column, where the four buttons share the height between them.
+    fileprivate var cullButtonsFillHeight: Bool {
+        get { self[CullButtonsFillHeightKey.self] }
+        set { self[CullButtonsFillHeightKey.self] = newValue }
+    }
+}
+
 /// An icon over a short label. Pressed in the colour of its action once that is what was decided.
 struct CullControlButton: View {
     let title: String
@@ -258,6 +293,7 @@ struct CullControlButton: View {
     /// When set, a long press offers 5 to 1 stars, and VoiceOver gets them as actions.
     var stars: ((Int) -> Void)?
     let action: () -> Void
+    @Environment(\.cullButtonsFillHeight) private var fillsHeight
 
     var body: some View {
         if let stars {
@@ -296,7 +332,7 @@ struct CullControlButton: View {
                 .lineLimit(2)
                 .minimumScaleFactor(0.7)
         }
-        .frame(maxWidth: .infinity, minHeight: 58)
+        .frame(maxWidth: .infinity, minHeight: 58, maxHeight: fillsHeight ? .infinity : nil)
     }
 }
 

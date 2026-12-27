@@ -22,6 +22,7 @@ struct CullCardsView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.verticalSizeClass) private var verticalSize
     let session: CullSessionModel
     @State private var chrome = true
     @State private var fullCanvas = false
@@ -52,7 +53,34 @@ struct CullCardsView: View {
         return PanoPollID(lead: stack.lead, revision: pano.revision, busy: busy)
     }
 
+    /// On an iPhone turned sideways the buttons and the strip stand in a column at the side, so the
+    /// photo gets the height.
+    private var landscape: Bool { verticalSize == .compact }
+
     var body: some View {
+        Group {
+            if landscape { landscapeBody } else { portraitBody }
+        }
+        .statusBarHidden(!chrome)
+        .task(id: session.cursor) { await prefetch() }
+        .onChange(of: session.cursor) { _, _ in heldScene = nil }
+        .sensoryFeedback(.impact(weight: .light), trigger: heldScene?.id) { _, new in new != nil }
+        .task(id: panoPollID) { await pollPanoramaRender() }
+        .sheet(item: $detailsFor) { PhotoInfoSheet(target: $0) }
+        .sheet(isPresented: $showsGrid) { CullDayGridView(session: session) }
+        .sheet(item: $editingPano) { target in
+            PanoramaRenderSheet(stack: target.stack, pano: target.pano) { state in
+                panoJobs[target.pano.revision] = state
+            }
+        }
+        .onChange(of: router.dismissModalsToken) { _, _ in
+            detailsFor = nil
+            showsGrid = false
+            editingPano = nil
+        }
+    }
+
+    private var portraitBody: some View {
         VStack(spacing: 0) {
             if chrome { topBar }
             stage
@@ -72,27 +100,7 @@ struct CullCardsView: View {
                     .padding(.top, 4)
             }
             if let card = session.card, chrome {
-                // The line stays centred and one line tall. The 44 pt button stands on its end and
-                // reaches up over the photo's edge, not down: the star row is right below, and a
-                // tap that slipped onto its fifth star would keep the photo with five.
-                Text(card.fileLine)
-                    .font(.system(.caption2, design: .monospaced))
-                    .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.7)
-                    .frame(maxWidth: .infinity)
-                    .padding(.horizontal, 44)
-                    .padding(.top, 4)
-                    .padding(.bottom, 4)
-                    .accessibilityHidden(true)
-                    .overlay(alignment: .bottomTrailing) {
-                        PhotoInfoButton(iconAlignment: .bottom) {
-                            detailsFor = PhotoInfoTarget(id: card.frame.id, file: card.frame.file)
-                        }
-                        .foregroundStyle(.secondary)
-                        .padding(.trailing, 4)
-                    }
+                fileLineRow(card)
                 if let note = session.panoramaNote {
                     Text(note)
                         .font(.caption2)
@@ -107,22 +115,104 @@ struct CullCardsView: View {
                     .padding(.bottom, 4)
             }
         }
-        .statusBarHidden(!chrome)
-        .task(id: session.cursor) { await prefetch() }
-        .onChange(of: session.cursor) { _, _ in heldScene = nil }
-        .sensoryFeedback(.impact(weight: .light), trigger: heldScene?.id) { _, new in new != nil }
-        .task(id: panoPollID) { await pollPanoramaRender() }
-        .sheet(item: $detailsFor) { PhotoInfoSheet(target: $0) }
-        .sheet(isPresented: $showsGrid) { CullDayGridView(session: session) }
-        .sheet(item: $editingPano) { target in
-            PanoramaRenderSheet(stack: target.stack, pano: target.pano) { state in
-                panoJobs[target.pano.revision] = state
+    }
+
+    /// The file line, centred and one line tall. The 44 pt button stands on its end and reaches up
+    /// over the photo's edge, not down: the star row is right below, and a tap that slipped onto
+    /// its fifth star would keep the photo with five.
+    private func fileLineRow(_ card: CullCard) -> some View {
+        Text(card.fileLine)
+            .font(.system(.caption2, design: .monospaced))
+            .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .minimumScaleFactor(0.7)
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 44)
+            .padding(.top, 4)
+            .padding(.bottom, 4)
+            .accessibilityHidden(true)
+            .overlay(alignment: .bottomTrailing) {
+                PhotoInfoButton(iconAlignment: .bottom) {
+                    detailsFor = PhotoInfoTarget(id: card.frame.id, file: card.frame.file)
+                }
+                .foregroundStyle(.secondary)
+                .padding(.trailing, 4)
+            }
+    }
+
+    // MARK: Landscape
+
+    private var landscapeBody: some View {
+        HStack(spacing: 0) {
+            VStack(spacing: 0) {
+                if chrome { landscapeTop }
+                stage
+                    .onChange(of: session.currentStack?.lead) { _, _ in
+                        fullCanvas = false
+                        panoRetryStatus = false
+                    }
+                if chrome, let (stack, pano) = currentPano {
+                    PanoramaActions(
+                        session: session, stack: stack, pano: pano,
+                        jobState: panoJobState(for: pano), retryStatus: panoRetryStatus,
+                        fullCanvas: $fullCanvas,
+                        onEdit: { editingPano = PanoramaRenderTarget(stack: stack, pano: pano) })
+                }
+                if chrome, let card = session.card {
+                    HStack(spacing: 0) {
+                        if session.stacks.count > 1 { CullFilmstripScrubber(session: session) }
+                        Text(card.fileLine)
+                            .font(.system(.caption2, design: .monospaced))
+                            .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.7)
+                            .frame(maxWidth: session.stacks.count > 1 ? 190 : .infinity)
+                            .padding(.leading, 8)
+                            .accessibilityHidden(true)
+                        // 44 pt to touch, reaching over the rows around it, so the row stays thin.
+                        PhotoInfoButton(iconAlignment: .center) {
+                            detailsFor = PhotoInfoTarget(id: card.frame.id, file: card.frame.file)
+                        }
+                        .foregroundStyle(.secondary)
+                        .padding(.vertical, -8)
+                    }
+                    .frame(height: 28)
+                }
+            }
+            if chrome, let card = session.card {
+                CullControlsView(session: session, card: card, vertical: true, held: $heldScene)
+                    .padding(.trailing, 6)
             }
         }
-        .onChange(of: router.dismissModalsToken) { _, _ in
-            detailsFor = nil
-            showsGrid = false
-            editingPano = nil
+    }
+
+    /// One row for the title, the goal and the buttons, with the progress line under it. At
+    /// accessibility sizes there is no room for that, so the portrait bar is used.
+    @ViewBuilder
+    private var landscapeTop: some View {
+        if typeSize.isAccessibilitySize {
+            topBar
+        } else {
+            VStack(spacing: 0) {
+                HStack(spacing: 4) {
+                    headerBackButton
+                    headerTitle(alignment: .leading)
+                    Spacer(minLength: 4)
+                    if let bar = session.budgetBar {
+                        CullBudgetBarView(bar: bar) { session.explainGoal() }
+                            .frame(maxWidth: 280)
+                    }
+                    if let link = session.likelyRejectsLink { likelyRejects(link) }
+                    headerTrailingButtons
+                }
+                .padding(.horizontal, 8)
+                .frame(minHeight: 44)
+                CullProgressBar(fraction: session.progressFraction)
+                CullOfflineBanner(queue: session.queue)
+            }
+            .transition(.opacity)
         }
     }
 
