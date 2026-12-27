@@ -139,6 +139,8 @@ public final class CullSessionModel {
     public internal(set) var isBestFirst = false
     /// The day grid's filter, kept while this day is open so the grid comes back as it was.
     public var gridFilter: GridFilter = .all
+    /// The stack last touched in the day grid, for it to scroll back to.
+    public var gridAnchorStackID: Int?
 
     var rejects = RejectsPass()
     var board = CullBoard()
@@ -744,11 +746,6 @@ public final class CullSessionModel {
         }
     }
 
-    /// The filter the grid opens on: the one kept from last time, or All when nothing is left in it.
-    public var restoredGridFilter: GridFilter {
-        gridFilter != .all && gridItems(filter: gridFilter).isEmpty ? .all : gridFilter
-    }
-
     /// Counts for each filter chip of the day contact-sheet grid.
     public func gridCounts() -> (all: Int, picks: Int, rejects: Int, unflagged: Int) {
         var picks = 0, rejects = 0, unflagged = 0
@@ -803,11 +800,16 @@ public final class CullSessionModel {
         guard isOnCard || screen == .picker, let stack = currentStack else { return }
         picker = nil
         pickerReturnsToReview = false
+        rejectStack(stack, moving: true)
+    }
+
+    /// Rejects every frame of `stack`; the card moves on unless `moving` is false (the day grid).
+    func rejectStack(_ stack: Stack, moving: Bool) {
         let label = stack.frames.count > 1
             ? "Rejected all \(stack.frames.count)" : "Rejected " + CullFormat.stem(stack.frames[0].file)
         commit(
             stack.merged?.rejectedText ?? label,
-            stack.frames.map { CullChange(id: $0.id, flag: .reject, note: "", via: .card) })
+            stack.frames.map { CullChange(id: $0.id, flag: .reject, note: "", via: .card) }, moving: moving)
     }
 
     // MARK: Untagging
@@ -851,8 +853,10 @@ public final class CullSessionModel {
             stack.frames.map { CullChange(id: $0.id, flag: .pick, note: "", via: .card) })
     }
 
-    private var panoramaSources: [Frame] {
-        guard let stack = currentStack, stack.merged?.kind == "pano" else { return [] }
+    private var panoramaSources: [Frame] { currentStack.map(panoramaSources(in:)) ?? [] }
+
+    func panoramaSources(in stack: Stack) -> [Frame] {
+        guard stack.merged?.kind == "pano" else { return [] }
         return stack.frames.dropFirst().filter {
             guard let mark = board.frameMark($0) else { return false }
             return mark.verdict != .reject
@@ -873,14 +877,20 @@ public final class CullSessionModel {
     /// the other frames are rejected with a note naming the kept one.
     public func keep(stars: Int? = nil) {
         guard isOnCard, let stack = currentStack else { return }
+        keepStack(stack, stars: stars, moving: true)
+    }
+
+    /// Keeps the frame `stack` shows (and a panorama's selected sources); the card moves on unless
+    /// `moving` is false (the day grid).
+    func keepStack(_ stack: Stack, stars: Int?, moving: Bool) {
         let frame = board.shown(stack)
-        let sources = panoramaSources
+        let sources = panoramaSources(in: stack)
         var rates: [Int: Int] = [:]
         for source in sources {
             if let rating = board.frameMark(source)?.stars, rating > 0 { rates[source.id] = rating }
         }
         if let stars, (1...5).contains(stars) { rates[frame.id] = stars }
-        keepFrames(of: stack, [frame] + sources, rates: rates, via: .card)
+        keepFrames(of: stack, [frame] + sources, rates: rates, via: .card, moving: moving)
     }
 
     // MARK: Burst picker
@@ -1012,7 +1022,9 @@ public final class CullSessionModel {
     /// `keepFrames`: keeps `keeps` and rejects the rest of the stack with the burst note. A kept merge
     /// saves its other source RAWs instead: no flag, and a note that tags them in Lightroom.
     /// `rates` has the stars for a kept frame.
-    private func keepFrames(of stack: Stack, _ keeps: [Frame], rates: [Int: Int]?, via: CullVia) {
+    private func keepFrames(
+        of stack: Stack, _ keeps: [Frame], rates: [Int: Int]?, via: CullVia, moving: Bool = true
+    ) {
         let rates = rates ?? [:]
         var changes = keeps.map {
             CullChange(id: $0.id, flag: .pick, stars: rates[$0.id], note: "", via: via)
@@ -1031,7 +1043,7 @@ public final class CullSessionModel {
             }
             let label = mergedOnly ? merged.keptText
                 : CullFormat.customSelection(kept: keeps.count, total: stack.frames.count)
-            commit(label, changes)
+            commit(label, changes, moving: moving)
             return
         }
         let note = Self.notePrefix + keeps.map { CullFormat.stem($0.file) }.joined(separator: ", ")
@@ -1039,11 +1051,11 @@ public final class CullSessionModel {
         let head = "Kept " + (keeps.count > 1
             ? "\(keeps.count) frames"
             : CullFormat.stem(keeps[0].file) + (rates[keeps[0].id].map { " " + CullFormat.starText($0) } ?? ""))
-        commit(others.isEmpty ? head : head + " · \(others.count) rejected with a note", changes)
+        commit(others.isEmpty ? head : head + " · \(others.count) rejected with a note", changes, moving: moving)
     }
 
     /// `commit`: saves the tap, says what happened (with the Lightroom and budget notes), moves on.
-    private func commit(_ label: String, _ changes: [CullChange]) {
+    func commit(_ label: String, _ changes: [CullChange], moving: Bool = true) {
         if passScreen != nil {
             if let stack = currentStack { commitInPass(label, changes, stacks: [stack]) }
             return
@@ -1055,7 +1067,11 @@ public final class CullSessionModel {
             offersUndo: true)
         let hero = changes.contains { $0.flag == .pick && $0.stars == 5 }
         signal(changes.contains { $0.flag == .pick } ? (hero ? .hero : .kept) : .rejected)
-        advance()
+        if moving {
+            advance()
+        } else {
+            saveProgress(finished: board.firstOpen() == nil)
+        }
     }
 
     /// Drops a kept stack from the end-of-day review (trimming over budget): rejects every frame

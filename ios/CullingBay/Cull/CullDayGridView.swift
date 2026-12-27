@@ -45,12 +45,15 @@ struct CullDayGridView: View {
                             LazyVGrid(columns: columns, spacing: 3) {
                                 ForEach(items) { item in
                                     Button {
+                                        session.gridAnchorStackID = item.id
                                         session.jump(toStackAt: item.stackIndex)
                                         dismiss()
                                     } label: {
                                         gridCell(item)
                                     }
                                     .buttonStyle(.plain)
+                                    .contextMenu { choiceButtons(item) }
+                                    .accessibilityActions { choiceButtons(item) }
                                     // The stack, not its place: a place stays the same when the order changes.
                                     .id(item.id)
                                 }
@@ -59,8 +62,9 @@ struct CullDayGridView: View {
                             .padding(.vertical, 8)
                         }
                         .onAppear {
-                            if let current = items.first(where: \.isCurrent) {
-                                proxy.scrollTo(current.id, anchor: .center)
+                            if let target = items.first(where: \.isCurrent)
+                                ?? items.first(where: { $0.id == session.gridAnchorStackID }) {
+                                proxy.scrollTo(target.id, anchor: .center)
                             }
                         }
                         .onChange(of: session.isBestFirst) {
@@ -72,6 +76,11 @@ struct CullDayGridView: View {
                 }
             }
             .background(Color.black)
+            .overlay(alignment: .bottom) {
+                CullToastView(session: session)
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 8)
+            }
             .navigationTitle(session.title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -90,6 +99,35 @@ struct CullDayGridView: View {
         .onAppear {
             session.gridFilter = session.restoredGridFilter
             restored = true
+        }
+    }
+
+    /// What a hold on a tile offers: the same choices, and the same decisions, as its card.
+    @ViewBuilder
+    private func choiceButtons(_ item: CullSessionModel.GridTile) -> some View {
+        ForEach(session.gridChoices(forStackAt: item.stackIndex)) { choice in
+            Button(role: choice == .reject ? .destructive : nil) {
+                session.decideInGrid(choice, stackAt: item.stackIndex)
+                if choice == .choose { dismiss() }
+            } label: {
+                Label(choiceTitle(choice, item), systemImage: choiceIcon(choice))
+            }
+        }
+    }
+
+    private func choiceTitle(_ choice: CullSessionModel.GridChoice, _ item: CullSessionModel.GridTile) -> String {
+        switch choice {
+        case .keep: "Keep"
+        case .reject: item.stack.frames.count > 1 ? "Reject all \(item.stack.frames.count)" : "Reject"
+        case .choose: item.stack.merged.map { "Sources (\($0.sourceCount))" } ?? "Choose"
+        }
+    }
+
+    private func choiceIcon(_ choice: CullSessionModel.GridChoice) -> String {
+        switch choice {
+        case .keep: "checkmark"
+        case .reject: "xmark"
+        case .choose: "rectangle.stack"
         }
     }
 
@@ -206,7 +244,7 @@ struct CullDayGridView: View {
             .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(cellAccessibilityLabel(item))
-            .accessibilityHint("Jumps to this stack")
+            .accessibilityHint("Jumps to this stack. Actions: keep, reject.")
     }
 
     private func cellAccessibilityLabel(_ item: CullSessionModel.GridTile) -> String {
