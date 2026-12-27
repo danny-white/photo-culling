@@ -261,18 +261,21 @@ struct CullFocusModelTests {
 
     // MARK: Keep and Reject from a card's focus
 
-    @Test func keepFromBurstFocusOpensTheInspectedFrameWithoutWriting() async throws {
-        let saved: [Int: Decision] = [101: draft(.reject), 102: draft(.pick), 103: draft(.reject), 104: draft(.reject)]
-        let (model, rig) = await open(day(decisions: saved))
+    @Test func keepFromBurstFocusIsKeepThisOnTheInspectedFrame() async throws {
+        let (model, rig) = await open(day())
+        model.openFocus()
+        #expect(try focus(model).frame.id == 101 && model.focusRejectLabel == "Reject all 4")
+        model.keepFromFocus()
+        #expect(model.screen == .cards && model.cursor == 1)
+        #expect(model.decisions.filter { $0.value.flag == .pick }.keys.sorted() == [101])
+        #expect((102...104).allSatisfy { model.decisions[$0]?.flag == .reject })
+        await rig.settle()
+        #expect(rig.server.calls("/m/api/decide").count == 1)
+        // Back on the kept burst, Keep this is pressed and a second tap from the check takes it back.
         model.go(-1)
         model.openFocus()
-        #expect(try focus(model).frame.id == 102)
-        #expect(model.focusRejectLabel == "Reject all 4")
         model.keepFromFocus()
-        #expect(model.screen == .picker && model.picker?.viewed.id == 102)
-        #expect(model.decisions == saved)
-        await rig.settle()
-        #expect(rig.server.calls("/m/api/decide").isEmpty)
+        #expect(model.decisions.values.allSatisfy { $0.flag == .clear })
     }
 
     @Test func explicitRejectAllThenSingleKeepFromFocus() async throws {
