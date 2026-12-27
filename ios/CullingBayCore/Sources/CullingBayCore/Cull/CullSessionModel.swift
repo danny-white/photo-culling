@@ -137,6 +137,8 @@ public final class CullSessionModel {
     public internal(set) var passStep = 0
     /// The cards run best scene first instead of in shot order.
     public internal(set) var isBestFirst = false
+    /// The day grid's filter, kept while this day is open so the grid comes back as it was.
+    public var gridFilter: GridFilter = .all
 
     var rejects = RejectsPass()
     var board = CullBoard()
@@ -740,6 +742,11 @@ public final class CullSessionModel {
                 stackIndex: index, stack: stack, frame: frame, status: st, stars: stars,
                 isCurrent: index == cursor)
         }
+    }
+
+    /// The filter the grid opens on: the one kept from last time, or All when nothing is left in it.
+    public var restoredGridFilter: GridFilter {
+        gridFilter != .all && gridItems(filter: gridFilter).isEmpty ? .all : gridFilter
     }
 
     /// Counts for each filter chip of the day contact-sheet grid.

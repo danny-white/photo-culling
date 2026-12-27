@@ -7,7 +7,13 @@ struct CullDayGridView: View {
     @Environment(AppServices.self) private var services
     @Environment(\.dismiss) private var dismiss
     let session: CullSessionModel
-    @State private var filter: CullSessionModel.GridFilter = .all
+    /// False until the grid has appeared, so it opens on the remembered filter (or All when that is empty).
+    @State private var restored = false
+
+    /// The filter lives in the session, so it is still there when the grid opens again on this day.
+    private var filter: CullSessionModel.GridFilter {
+        restored ? session.gridFilter : session.restoredGridFilter
+    }
 
     private let columns = Array(repeating: GridItem(.flexible(), spacing: 3), count: 4)
 
@@ -81,6 +87,10 @@ struct CullDayGridView: View {
             }
         }
         .preferredColorScheme(.dark)
+        .onAppear {
+            session.gridFilter = session.restoredGridFilter
+            restored = true
+        }
     }
 
     private func filterBar(counts: (all: Int, picks: Int, rejects: Int, unflagged: Int)) -> some View {
@@ -103,7 +113,8 @@ struct CullDayGridView: View {
     private func filterChip(_ kind: CullSessionModel.GridFilter, count: Int, tint: Color) -> some View {
         let active = filter == kind
         return Button {
-            filter = kind
+            session.gridFilter = kind
+            restored = true
         } label: {
             Text("\(kind.label) \(count)")
                 .font(.caption.weight(.semibold))
