@@ -28,6 +28,7 @@ DEFAULT_SECRETS_DIR = "~/.config/homelab/secrets/gpu-scheduler"
 INGEST_ACQUIRE_TIMEOUT = 3600.0   # background ingest waits patiently for interactive work
 INTERACTIVE_QUERY_TIMEOUT = 5.0   # nomic-query is outage=open; keep UI search responsive
 WARMUP_QUERY_TIMEOUT = 15.0
+SCHEDULED_KEEP_ALIVE = "5m"
 EXPORT_ACQUIRE_TIMEOUT = 3.0      # matches GpuGate default; falls back to CPU if busy
 
 _lock = threading.Lock()
@@ -411,11 +412,11 @@ class Workflow:
 
 
 def ollama_keep_alive(default: str) -> str | int:
-    """In scheduled queue mode, unload heavy Ollama models immediately after each leased call
-    so VRAM is free for the next app while agent cleanup is disabled."""
+    """In scheduled queue mode, keep the model loaded for a few minutes so the next photo skips the load.
+    The scheduler unloads it before any job that needs the card begins (gpu_scheduler/clear.py)."""
     if not is_enabled():
         return default
     override = os.environ.get("PHOTO_CULL_SCHEDULED_KEEP_ALIVE", "").strip()
     if override:
         return 0 if override == "0" else override
-    return 0
+    return SCHEDULED_KEEP_ALIVE

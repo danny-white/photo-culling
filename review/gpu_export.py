@@ -17,6 +17,11 @@ log = logging.getLogger(__name__)
 _SETTINGS = autolook.AutoSettings()
 
 
+def _has_room(torch, device):
+    free, _ = torch.cuda.mem_get_info(device)
+    return free >= int(os.environ.get("CULLING_GPU_MIN_FREE_MB", "2048")) * 1024**2
+
+
 class GpuGate:
     """Lease a device for one export, yielding None when the caller should use the CPU.
 
@@ -53,8 +58,8 @@ class GpuGate:
                 device = torch.device("cpu")
             elif torch.cuda.is_available():
                 device = torch.device("cuda")
-                free, _ = torch.cuda.mem_get_info(device)
-                if free < int(os.environ.get("CULLING_GPU_MIN_FREE_MB", "2048")) * 1024**2:
+                # Behind the scheduler, memory is checked under the lease: starting it unloads what others left.
+                if not gpu_queue.is_enabled() and not _has_room(torch, device):
                     info["gpu"] = "busy"
                     device = None
             if device is not None and device.type == "cuda" and gpu_queue.is_enabled():
@@ -70,6 +75,11 @@ class GpuGate:
                         yield None
                         return
                     lease.check_active()
+                    if not _has_room(torch, device):
+                        lease.finish("cancelled", "no_submit", 0)
+                        info["gpu"] = "busy"
+                        yield None
+                        return
                     lease.progress("run", 0)
                     info["gpu"] = "yes"
                     yield device

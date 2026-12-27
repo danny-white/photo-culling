@@ -122,7 +122,7 @@ class ScheduledPhotoCullingTests(HTTPFixture, unittest.TestCase):
                 "SELECT sample_profile, outcome, proof, end_done FROM leases ORDER BY fence"
             ).fetchall()]
 
-    def test_analyze_vlm_leases_caption9_with_keep_alive_zero_and_oom_downshifts_on_9b(self):
+    def test_analyze_vlm_leases_caption9_with_the_model_kept_loaded_and_oom_downshifts_on_9b(self):
         calls = []
 
         class FakeOllama:
@@ -138,7 +138,7 @@ class ScheduledPhotoCullingTests(HTTPFixture, unittest.TestCase):
         self.assertEqual(pc.MODEL_FALLBACK, pc.MODEL_PRIMARY)
         self.assertEqual(fields["subject"], "dog")
         self.assertEqual([c["model"] for c in calls], [pc.MODEL_PRIMARY, pc.MODEL_PRIMARY])
-        self.assertEqual([c["keep_alive"] for c in calls], [0, 0])
+        self.assertEqual([c["keep_alive"] for c in calls], ["5m", "5m"])
         edges = [max(Image.open(io.BytesIO(c["messages"][0]["images"][0])).size) for c in calls]
         self.assertEqual(edges, [2000, pc.MAX_EDGE_OOM])
 
@@ -193,7 +193,7 @@ class ScheduledPhotoCullingTests(HTTPFixture, unittest.TestCase):
         with mock.patch.dict(os.environ, {"PHOTO_CULL_GPU_QUEUE": "off"}):
             self.assertFalse(gpu_queue.is_scheduler_error(LeaseLostError("lease_lost")))
 
-    def test_infer_daysum_acquires_summary_lease_with_keep_alive_zero(self):
+    def test_infer_daysum_acquires_summary_lease_and_keeps_the_model_loaded(self):
         seen_body = {}
 
         class FakeResp:
@@ -216,7 +216,7 @@ class ScheduledPhotoCullingTests(HTTPFixture, unittest.TestCase):
             out = pc.infer_daysum("http://127.0.0.1:11434", "qwen3.5:9b", "2 photos")
 
         self.assertIn("Park walk", out)
-        self.assertEqual(seen_body.get("keep_alive"), 0)
+        self.assertEqual(seen_body.get("keep_alive"), "5m")
         leases = self._leases()
         self.assertEqual(len(leases), 1)
         self.assertEqual(leases[0]["sample_profile"], "photo-summary9.v1")
@@ -451,6 +451,33 @@ class ScheduledPhotoCullingTests(HTTPFixture, unittest.TestCase):
             with gate.acquire(info2) as dev:
                 self.assertIsNone(dev)
                 self.assertEqual(info2["gpu"], "busy")
+
+    def test_gpu_export_checks_memory_only_once_it_holds_the_lease(self):
+        # Somebody else's model fills the card until the lease starts, and the scheduler unloads it then.
+        free = {"mib": 500}
+        seen = []
+
+        def mem_get_info(dev):
+            seen.append([lease["outcome"] for lease in self._leases()])
+            return free["mib"] * 1024**2, 8 * 1024**3
+
+        fake_torch = SimpleNamespace(
+            device=lambda name: SimpleNamespace(type=name),
+            cuda=SimpleNamespace(is_available=lambda: True, mem_get_info=mem_get_info, empty_cache=lambda: None),
+        )
+        gate = gpu_export.GpuGate(timeout=0.5)
+        with mock.patch.dict(sys.modules, {"torch": fake_torch}):
+            info = {}
+            with gate.acquire(info) as dev:
+                self.assertIsNone(dev)
+            self.assertEqual(info["gpu"], "busy")
+            free["mib"] = 6000
+            info = {}
+            with gate.acquire(info) as dev:
+                self.assertEqual(dev.type, "cuda")
+            self.assertEqual(info["gpu"], "yes")
+        self.assertEqual(seen, [[None], ["cancelled", None]])
+        self.assertEqual([lease["outcome"] for lease in self._leases()], ["cancelled", "ok"])
 
     def test_interactive_search_jumps_ahead_of_queued_background_ingest(self):
         # Hold the single GPU slot with one active photo-caption9 lease, then queue a
