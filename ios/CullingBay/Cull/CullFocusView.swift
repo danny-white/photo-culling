@@ -4,8 +4,8 @@ import UIKit
 
 /// The 1:1 focus check (`vFocus` in `app.js`): the frame at the camera's AF point, or where you
 /// tapped, one source pixel to a device pixel, to pan around. Opened from a card it has Reject and
-/// Keep; opened from the burst picker it steps between the burst's frames, and with Linked on every
-/// frame is shown at the same spot and zoom. The state is `CullFocusModel`; the page is
+/// Keep (Keep this on a burst); opened from the burst picker it steps between the burst's frames, ticks
+/// the one on screen, and with Linked on every frame is shown at the same spot and zoom. The state is `CullFocusModel`; the page is
 /// `CullFocusPage`. The zoom is the Gallery viewer's (`ViewerZoomModel`, tiles from `/m/api/crop`).
 struct CullFocusView: View {
     @Environment(AppServices.self) private var services
@@ -129,6 +129,8 @@ struct CullFocusView: View {
                     }
                     if focus.returnScreen != .picker {
                         compactDecidePills
+                    } else {
+                        tickPill
                     }
                 }
                 CullOfflineBanner(queue: session.queue)
@@ -174,6 +176,23 @@ struct CullFocusView: View {
         .overlay(Capsule().strokeBorder(Color.white.opacity(0.2), lineWidth: 1))
     }
 
+    /// Opened from the picker: ticks the frame on screen, as the tick on its thumbnail does.
+    private var tickPill: some View {
+        let on = session.focusIsTicked
+        return Button { session.tickFromFocus() } label: {
+            Label(on ? "Ticked" : "Tick to keep", systemImage: on ? "checkmark.circle.fill" : "checkmark.circle")
+                .font(.caption.weight(.bold))
+                .foregroundStyle(on ? Color.black : Color.green)
+                .padding(.horizontal, 12)
+                .frame(minHeight: 38)
+                .background(on ? Color.green : Color.black.opacity(0.72), in: Capsule())
+                .overlay(Capsule().strokeBorder(Color.green.opacity(0.7), lineWidth: 1.2))
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(on ? .isSelected : [])
+        .accessibilityHint(on ? "Unticks this frame" : "Ticks this frame to keep it")
+    }
+
     private var compactDecidePills: some View {
         let card = session.card
         let rejectOn = card?.pressed.reject == true
@@ -193,8 +212,8 @@ struct CullFocusView: View {
             .accessibilityAddTraits(rejectOn ? .isSelected : [])
             Button { session.keepFromFocus() } label: {
                 Label(
-                    isBurst ? "Choose" : (keepOn ? "Kept" : "Keep"),
-                    systemImage: isBurst ? "rectangle.stack" : (keepOn ? "checkmark.circle.fill" : "checkmark"))
+                    isBurst ? (keepOn ? "Kept" : "Keep this") : (keepOn ? "Kept" : "Keep"),
+                    systemImage: keepOn ? "checkmark.circle.fill" : "checkmark")
                     .font(.caption.weight(.bold))
                     .foregroundStyle(keepOn ? Color.black : Color.green)
                     .padding(.horizontal, 12)
@@ -225,7 +244,7 @@ struct CullFocusView: View {
         VStack(spacing: 8) {
             if focus.isMergedHDR { evShiftBar }
             if focus.canStep { stepRow }
-            if focus.returnScreen != .picker { decideRow }
+            if focus.returnScreen != .picker { decideRow } else { tickRow }
         }
         .padding(.horizontal, 14)
         .padding(.bottom, 8)
@@ -349,7 +368,7 @@ struct CullFocusView: View {
         let isBurst = card?.isBurst == true
         let keepOn = card?.pressed.keep == true
         let rejectTitle = rejectOn ? "Rejected" : session.focusRejectLabel
-        let keepTitle = isBurst ? "Choose" : (keepOn ? "Kept" : "Keep")
+        let keepTitle = keepOn ? "Kept" : isBurst ? "Keep this" : "Keep"
         return HStack(spacing: 8) {
             focusDecisionButton(
                 title: rejectTitle,
@@ -362,14 +381,28 @@ struct CullFocusView: View {
             }
             focusDecisionButton(
                 title: keepTitle,
-                systemImage: isBurst ? "rectangle.stack" : (keepOn ? "checkmark.circle.fill" : "checkmark"),
+                systemImage: keepOn ? "checkmark.circle.fill" : "checkmark",
                 tint: .green,
                 isOn: keepOn,
-                hint: (!isBurst && keepOn) ? "Untags this photo"
-                    : (isBurst ? "Opens the burst picker" : "Keeps this photo")
+                hint: keepOn ? "Untags this photo"
+                    : (isBurst ? "Keeps this frame and rejects the others" : "Keeps this photo")
             ) {
                 session.keepFromFocus()
             }
+        }
+    }
+
+    /// Opened from the picker, where nothing is decided yet: ticks or unticks the frame on screen.
+    /// The picker is behind this screen and shows the same ticks on Back.
+    private var tickRow: some View {
+        let on = session.focusIsTicked
+        return focusDecisionButton(
+            title: on ? "Ticked · tap to untick" : "Tick to keep",
+            systemImage: on ? "checkmark.circle.fill" : "checkmark.circle",
+            tint: .green, isOn: on,
+            hint: on ? "Unticks this frame" : "Ticks this frame to keep it"
+        ) {
+            session.tickFromFocus()
         }
     }
 

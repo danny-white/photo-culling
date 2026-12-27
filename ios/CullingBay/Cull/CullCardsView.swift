@@ -29,6 +29,8 @@ struct CullCardsView: View {
     /// The photo the (i) sheet is open for: the frame the card showed when the button was tapped.
     @State private var detailsFor: PhotoInfoTarget?
     @State private var showsGrid = false
+    /// The scene-strip photo under the finger, drawn over the card for as long as it is held.
+    @State private var heldScene: CullSceneItem?
     /// Lifted panorama render-job polling state so hiding chrome never cancels an active render poll.
     @State private var editingPano: PanoramaRenderTarget?
     @State private var panoJobs: [String: String] = [:]
@@ -101,12 +103,14 @@ struct CullCardsView: View {
                         .padding(.horizontal, 12)
                         .padding(.bottom, 2)
                 }
-                CullControlsView(session: session, card: card)
+                CullControlsView(session: session, card: card, held: $heldScene)
                     .padding(.bottom, 4)
             }
         }
         .statusBarHidden(!chrome)
         .task(id: session.cursor) { await prefetch() }
+        .onChange(of: session.cursor) { _, _ in heldScene = nil }
+        .sensoryFeedback(.impact(weight: .light), trigger: heldScene?.id) { _, new in new != nil }
         .task(id: panoPollID) { await pollPanoramaRender() }
         .sheet(item: $detailsFor) { PhotoInfoSheet(target: $0) }
         .sheet(isPresented: $showsGrid) { CullDayGridView(session: session) }
@@ -314,6 +318,7 @@ struct CullCardsView: View {
                     .id("\(card.frame.id)-\(card.stack.merged?.pano?.revision ?? "")")
                     .transition(transition)
             }
+            if let held = heldScene { heldPhoto(held) }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         // A card dragged or sent away is cut off at the edge of the stage, not drawn over the bars.
@@ -341,6 +346,32 @@ struct CullCardsView: View {
                 .padding(.horizontal, 12)
                 .padding(.bottom, 8)
         }
+    }
+
+    /// A photo of the scene strip held down, large in the card's place: the thumbnail at once and
+    /// the full picture over it as it comes (the card prefetched the next ones already). The card
+    /// and the decisions underneath are not touched.
+    private func heldPhoto(_ item: CullSceneItem) -> some View {
+        let client = services.client
+        let hdr = item.stack.merged?.hdrValue?.inspection?.key, pano = item.stack.merged?.pano?.revision
+        return ZStack(alignment: .topLeading) {
+            Color.black
+            RemoteImage(url: client.imageURL(id: item.frame.id, size: .thumb, pano: pano), fit: true, backing: .clear)
+            RemoteImage(
+                url: client.imageURL(id: item.frame.id, size: .view, hdr: hdr, pano: pano),
+                maxPixel: ImagePixels.view, fit: true, backing: .clear)
+            Text(item.label)
+                .font(.caption.weight(.bold))
+                .foregroundStyle(.black)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(Color.yellow, in: Capsule())
+                .padding(8)
+                .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+        }
+        .id(item.frame.id)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 
     private var transition: AnyTransition {

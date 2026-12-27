@@ -49,7 +49,7 @@ extension CullSessionModel {
             rejectStack(stack, moving: false)
         case .keep:
             guard stack.merged != nil || stack.frames.count == 1 else { return }
-            keepStack(stack, stars: nil, moving: false)
+            keepStack(stack, frame: board.shown(stack), stars: nil, moving: false)
         }
     }
 }

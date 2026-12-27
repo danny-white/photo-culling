@@ -114,7 +114,12 @@ public final class CullSessionModel {
     /// The focus check, while `screen` is `.focus`.
     public internal(set) var focus: CullFocusModel?
     /// The stack on the card, an index into `stacks`.
-    public internal(set) var cursor = 0
+    public internal(set) var cursor = 0 {
+        didSet { if cursor != oldValue { viewedFrameID = nil } }
+    }
+    /// The frame of the burst on the card that a tap on its strip showed; nil for the one the card
+    /// opens on. It goes with a move to another card or a decision.
+    public private(set) var viewedFrameID: Int?
     /// Whether the cards were opened by tapping a photo on the review, so Back returns there
     /// instead of to the days.
     public internal(set) var openedFromReview = false
@@ -463,7 +468,7 @@ public final class CullSessionModel {
     /// `vCull`: the card for the stack under the cursor; nil when there is none.
     public var card: CullCard? {
         guard let stack = currentStack else { return nil }
-        let frame = board.shown(stack)
+        let frame = cardFrame(stack)
         let st = board.status(stack)
         let isBurst = stack.merged == nil && stack.frames.count > 1
 
@@ -507,10 +512,14 @@ public final class CullSessionModel {
             }
         }
         let keepPressed: Bool
+        var choosePressed = false
         if stack.merged != nil {
             keepPressed = board.markOf(frame) == .pick && kept == 1
+        } else if isBurst {
+            keepPressed = st.isDone && st.verdict != .reject && kept == 1 && board.markOf(frame) == .pick
+            choosePressed = pressed(.keep) && !keepPressed
         } else {
-            keepPressed = pressed(.keep) || (!isBurst && pressed(.hero))
+            keepPressed = pressed(.keep) || pressed(.hero)
         }
 
         let n = board.stacks.count
@@ -518,16 +527,66 @@ public final class CullSessionModel {
             stack: stack, frame: frame, status: st, isBurst: isBurst,
             suggestsKeepAll: stack.merged == nil && (stack.kind == .pano || stack.kind == .bracket) && !st.isDone,
             badges: badges, chip: chip, statusLine: board.statusLine(stack),
-            strip: isBurst ? stack.frames.prefix(6).map { CullStripItem(frame: $0, mark: board.markOf($0)) } : [],
-            stripMore: isBurst ? max(0, stack.frames.count - 6) : 0,
-            pressed: CullPressed(reject: pressed(.reject), keepAll: isBurst && pressed(.keepAll), keep: keepPressed),
+            strip: isBurst
+                ? stack.frames.map { CullStripItem(frame: $0, mark: board.markOf($0), isViewed: $0.id == frame.id) } : [],
+            scene: isBurst ? [] : sceneStrip(),
+            pressed: CullPressed(
+                reject: pressed(.reject), keepAll: isBurst && pressed(.keepAll), keep: keepPressed,
+                choose: choosePressed),
             stars: !isBurst && st.isDone && st.verdict != .reject ? board.frameMark(frame)?.stars ?? 0 : 0,
             keepAllLabel: stack.merged.map { "Sources (\($0.sourceCount))" } ?? "Keep all \(stack.frames.count)",
-            keepLabel: isBurst ? "Choose" : "Keep",
+            keepLabel: isBurst ? "Keep this" : "Keep",
             fileLine: ([frame.file] + frame.partners).joined(separator: " + ") + " · \(cursor + 1)/\(n)")
     }
 
     private enum PressedButton { case reject, keepAll, hero, keep }
+
+    /// The frame the card shows: the one a tap on the burst's strip chose, else the one it opens on.
+    func cardFrame(_ stack: Stack) -> Frame {
+        if stack.merged == nil, let id = viewedFrameID, let frame = stack.frames.first(where: { $0.id == id }) {
+            return frame
+        }
+        return board.shown(stack)
+    }
+
+    /// How many stacks either side the strip shows for a photo alone in its scene.
+    static let sceneNeighbours = 3
+    /// The most stacks of one scene either side of the card that the strip lists.
+    static let sceneReach = 24
+
+    /// The strip under a single or merged card: the stacks of its scene in shot order, each with
+    /// its verdict, the card's own marked. A photo alone in its scene (or in none) shows the
+    /// stacks either side, so the strip is never empty. Reading it decides and moves nothing.
+    func sceneStrip() -> [CullSceneItem] {
+        let stacks = board.stacks
+        guard stacks.indices.contains(cursor) else { return [] }
+        var first = cursor, last = cursor
+        if let scene = stacks[cursor].scene {
+            while first > 0, stacks[first - 1].scene == scene, cursor - first < Self.sceneReach { first -= 1 }
+            while last < stacks.count - 1, stacks[last + 1].scene == scene, last - cursor < Self.sceneReach { last += 1 }
+        }
+        if first == last {
+            first = max(0, cursor - Self.sceneNeighbours)
+            last = min(stacks.count - 1, cursor + Self.sceneNeighbours)
+        }
+        return (first...last).map { index in
+            let stack = stacks[index]
+            let st = board.status(stack)
+            return CullSceneItem(
+                stackIndex: index, stack: stack, frame: board.shown(stack), verdict: st.verdict,
+                isLightroom: st.source == .lightroom, isCurrent: index == cursor)
+        }
+    }
+
+    /// A tap on a frame of the burst's strip: it shows on the card, and Keep this keeps it. Nothing
+    /// is decided.
+    public func showFrame(id: Int) {
+        guard isOnCard, let stack = currentStack, stack.merged == nil, stack.frames.count > 1,
+              stack.frames.contains(where: { $0.id == id })
+        else { return }
+        viewedFrameID = id
+        warmCards()
+    }
 
     /// `vSummary`: the end-of-day review.
     public var summary: CullSummary {
@@ -821,8 +880,10 @@ public final class CullSessionModel {
         reject()
     }
 
+    /// Keep on a single, Keep this on a burst: the frame on the card is the one kept and the
+    /// others are rejected, as Choose, tick, Keep 1 does. Pressed, it takes the decision back.
     public func tapKeep() {
-        if let card, !card.isBurst, card.pressed.keep, untag() { return }
+        if card?.pressed.keep == true, untag() { return }
         keep()
     }
 
@@ -877,13 +938,12 @@ public final class CullSessionModel {
     /// the other frames are rejected with a note naming the kept one.
     public func keep(stars: Int? = nil) {
         guard isOnCard, let stack = currentStack else { return }
-        keepStack(stack, stars: stars, moving: true)
+        keepStack(stack, frame: cardFrame(stack), stars: stars, moving: true)
     }
 
-    /// Keeps the frame `stack` shows (and a panorama's selected sources); the card moves on unless
-    /// `moving` is false (the day grid).
-    func keepStack(_ stack: Stack, stars: Int?, moving: Bool) {
-        let frame = board.shown(stack)
+    /// Keeps `frame` of `stack` (and a panorama's selected sources): the frame on the card, or the
+    /// one the day grid shows. The card moves on unless `moving` is false (the day grid).
+    func keepStack(_ stack: Stack, frame: Frame, stars: Int?, moving: Bool) {
         let sources = panoramaSources(in: stack)
         var rates: [Int: Int] = [:]
         for source in sources {
@@ -947,7 +1007,7 @@ public final class CullSessionModel {
         let index: Int
         switch screen {
         case .cards, .rejectCard:
-            frames = [board.shown(stack)]
+            frames = [cardFrame(stack)]
             index = 0
         case .picker:
             guard let picker else { return }
@@ -993,15 +1053,31 @@ public final class CullSessionModel {
         return count > 1 ? "Reject all \(count)" : "Reject"
     }
 
-    /// A burst opens on the inspected frame. Choosing keepers is a separate action.
+    /// Keep on a single, Keep this on a burst card (the frame it shows, which is the one checked).
     public func keepFromFocus() {
-        guard screen == .focus, focus?.returnScreen != .picker, let stack = currentStack else { return }
+        guard screen == .focus, focus?.returnScreen != .picker else { return }
         closeFocus()
-        if stack.merged == nil && stack.frames.count > 1 {
-            openPicker(fromStart: false)
-        } else {
-            tapKeep()
-        }
+        tapKeep()
+    }
+
+    /// Opened from the picker, the 1:1 check ticks or unticks the frame on screen. The picker
+    /// keeps the ticks, so going back shows them. Nothing is decided.
+    public func tickFromFocus() {
+        guard screen == .focus, let focus, focus.returnScreen == .picker, let picker else { return }
+        picker.tick(frameID: focus.frame.id)
+    }
+
+    /// Whether the frame in the 1:1 check, opened from the picker, is ticked.
+    public var focusIsTicked: Bool {
+        guard screen == .focus, focus?.returnScreen == .picker, let focus, let picker else { return false }
+        return picker.isTicked(focus.frame.id)
+    }
+
+    /// The picker's Keep all: every frame kept, as ticking them all and Keep would.
+    public func keepAllFromPicker() {
+        guard screen == .picker, let picker, picker.stack.merged == nil else { return }
+        picker.selectAll()
+        keepPicked()
     }
 
     /// The Reject button of a focus check opened from the card.
@@ -1156,6 +1232,7 @@ public final class CullSessionModel {
 
     /// `act`: one tap. The decisions change at once; the write goes to the queue.
     func act(_ label: String, _ changes: [CullChange], cursor entryCursor: Int? = nil, passLeads: [Int] = []) {
+        viewedFrameID = nil
         let returnScreen: Screen = screen == .summary ? .summary : .cards
         history.append(HistoryEntry(
             actionID: newActionID(), label: label,
@@ -1293,7 +1370,7 @@ public final class CullSessionModel {
     /// when no card is on screen; the picker asks for its own frames.
     func warmCards() {
         guard let warmer, isOnCard, let stack = currentStack else { return }
-        var frames = [board.shown(stack)]
+        var frames = [cardFrame(stack)]
         if passScreen != nil {
             if let next = nextPending(after: stack) { frames.append(board.shown(next)) }
         } else if board.stacks.indices.contains(cursor + 1) { frames.append(board.shown(board.stacks[cursor + 1])) }

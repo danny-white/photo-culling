@@ -38,8 +38,11 @@ public enum CullChip: Sendable, Hashable {
 public struct CullPressed: Sendable, Hashable {
     public let reject: Bool
     public let keepAll: Bool
-    /// Keep on a single card, which also shows pressed for a hero; Choose on a burst card.
+    /// Keep on a single card, which also shows pressed for a hero; Keep this on a burst card
+    /// when the frame on the card is the only one kept.
     public let keep: Bool
+    /// Choose on a burst card whose decision is some other selection than Keep this or Keep all.
+    public var choose = false
 }
 
 /// One thumbnail of the strip under a burst card.
@@ -47,8 +50,41 @@ public struct CullStripItem: Sendable, Hashable, Identifiable {
     public let frame: Frame
     /// `.pick`, `.reject`, or `.clear` for no decision (the outline).
     public let mark: CullFlag
+    /// The frame the card shows.
+    public let isViewed: Bool
 
     public var id: Int { frame.id }
+}
+
+/// One stack of the strip under a single or merged card: the stacks of its scene in shot order,
+/// or, for a photo alone in its scene, the stacks either side of it.
+public struct CullSceneItem: Sendable, Hashable, Identifiable {
+    /// Its position in the day, what `CullSessionModel.jump(toStackAt:)` takes.
+    public let stackIndex: Int
+    public let stack: Stack
+    /// The frame to show for the stack: the merged DNG, the kept frame or the lead.
+    public let frame: Frame
+    /// Nil while the stack is open.
+    public let verdict: StackStatus.Verdict?
+    /// Decided in Lightroom rather than in the app.
+    public let isLightroom: Bool
+    public let isCurrent: Bool
+
+    public var id: Int { stack.id }
+
+    /// `Kept`, `Hero`, `Rejected` or `Not decided`, with ` · LR` for Lightroom's own.
+    public var verdictText: String {
+        let word = switch verdict {
+        case .keep: "Kept"
+        case .hero: "Hero"
+        case .reject: "Rejected"
+        case nil: "Not decided"
+        }
+        return word + (isLightroom && verdict != nil ? " · LR" : "")
+    }
+
+    /// What a hold on it says: `DSC00541.ARW · Kept`.
+    public var label: String { frame.file + " · " + verdictText }
 }
 
 /// The soft limit of stacks to keep, as the bar on the card shows it (`budgetBar`).
@@ -84,17 +120,19 @@ public struct CullCard: Sendable, Hashable {
     public let chip: CullChip?
     /// The line on the photo of a decided stack; nil while it is open.
     public let statusLine: CullStatusLine?
-    /// The strip under a burst: its first six frames. Empty for a single.
+    /// The strip under a burst: all its frames, the one on the card marked. Empty for a single.
     public let strip: [CullStripItem]
-    /// Frames of the burst beyond the strip (`+3`); 0 for none.
-    public let stripMore: Int
+    /// The strip under a single or merged card: its scene. Empty for a burst.
+    public let scene: [CullSceneItem]
     public let pressed: CullPressed
     /// Stars lit on the star row of a single card (a burst has none).
     public let stars: Int
     /// The secondary stack action, Keep all or Sources.
     public let keepAllLabel: String
-    /// `Choose` on a burst card, which opens the picker; `Keep` on a single.
+    /// `Keep this` on a burst card, `Keep` on a single.
     public let keepLabel: String
+    /// A burst card whose strip carries its own Choose, because Keep all takes the third button.
+    public var choosesInStrip: Bool { isBurst && suggestsKeepAll }
     /// `DSC05040.ARW + DSC05040.JPG · 3/84`.
     public let fileLine: String
 }
