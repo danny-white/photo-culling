@@ -36,3 +36,6 @@ eval/report*
 # Auto look comparison JPEGs
 /eval/auto-look/out/
 /eval/auto-look/lr/
+
+# Private day IDs for the optional first-launch import
+/ios/CullingBay/InitialCullFavorites.json

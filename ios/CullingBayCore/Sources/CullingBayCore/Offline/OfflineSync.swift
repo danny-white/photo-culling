@@ -129,6 +129,7 @@ public final class OfflineSync {
     @ObservationIgnored private let preferences: any OfflineSettingsSource
     @ObservationIgnored private let sleep: CullSleep
     @ObservationIgnored private let excludeFromBackup: @MainActor () -> Void
+    @ObservationIgnored private let favorites: @MainActor () -> Set<String>
     @ObservationIgnored private let canReachPC: @MainActor () -> Bool
     @ObservationIgnored private var task: Task<Void, Never>?
     @ObservationIgnored private var again = false
@@ -154,6 +155,7 @@ public final class OfflineSync {
         downloader: any OfflineDayDownloading, settings: any OfflineSettingsSource,
         sleep: @escaping CullSleep = CullClock.system,
         excludeFromBackup: @escaping @MainActor () -> Void = {},
+        favorites: @escaping @MainActor () -> Set<String> = { [] },
         canReachPC: @escaping @MainActor () -> Bool = { true }
     ) {
         self.daysSource = daysSource
@@ -162,6 +164,7 @@ public final class OfflineSync {
         self.preferences = settings
         self.sleep = sleep
         self.excludeFromBackup = excludeFromBackup
+        self.favorites = favorites
         self.canReachPC = canReachPC
         self.pins = settings.loadPins()
         self.savedDays = Set(store.savedDays)
@@ -239,6 +242,11 @@ public final class OfflineSync {
     public func pin(_ day: String, _ pin: OfflinePin) {
         pins[day] = pin == .auto ? nil : pin
         preferences.savePins(pins)
+        selectionChanged()
+    }
+
+    /// Reconsider space immediately when a pin or heart changes, even while offline.
+    public func selectionChanged() {
         refreshPlan()
         guard preferences.isEnabled else { return }
         restart()
@@ -431,7 +439,8 @@ public final class OfflineSync {
         let settings = preferences.current()
         savedDays = Set(store.savedDays)
         plan = OfflinePlanner.plan(
-            days: days, pins: pins, savedBytes: Dictionary(uniqueKeysWithValues: savedDays.map { ($0, store.bytes(of: $0)) }),
+            days: days, pins: pins, favorites: favorites(),
+            savedBytes: Dictionary(uniqueKeysWithValues: savedDays.map { ($0, store.bytes(of: $0)) }),
             limitBytes: OfflinePlanner.bytes(gigabytes: settings.limitGB), includeCrops: settings.includeCrops)
     }
 

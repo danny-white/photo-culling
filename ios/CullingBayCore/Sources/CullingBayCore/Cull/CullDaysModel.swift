@@ -112,9 +112,7 @@ public struct CullSearchResult: Sendable, Hashable {
     public let rows: [CullDayRow]
 }
 
-/// State of the Cull tab's home, as `showDays`, `dayListHTML`, `daysByDate` and `runSearch` keep
-/// it in `app.js`: the days grouped as In progress, On this day and by year and month, and a
-/// search over them. The Place view and More like this are not here.
+/// The Cull tab keeps the complete server list for Send and builds the visible sections from it.
 @MainActor
 @Observable
 public final class CullDaysModel {
@@ -131,6 +129,24 @@ public final class CullDaysModel {
     }
 
     public private(set) var phase: Phase = .idle
+    private static let favoritesKey = "cullFavoriteDays"
+    private static let completedKey = "cullShowCompleted"
+    @ObservationIgnored private let defaults: UserDefaults?
+    public private(set) var favoriteIDs: Set<String>
+    public private(set) var favorites: [CullDayRow] = []
+    public var showCompleted: Bool {
+        didSet {
+            defaults?.set(showCompleted, forKey: Self.completedKey)
+            rebuildSections()
+        }
+    }
+
+    public func toggleFavorite(_ id: String) {
+        if !favoriteIDs.insert(id).inserted { favoriteIDs.remove(id) }
+        defaults?.set(favoriteIDs.sorted(), forKey: Self.favoritesKey)
+        rebuildFavorites()
+    }
+
     /// Days started but not finished, newest first.
     public private(set) var inProgress: [CullDayRow] = []
     /// Unculled days from this week in earlier years, at most four.
@@ -177,12 +193,22 @@ public final class CullDaysModel {
     /// and nil for a day that is not saved.
     public init(
         client: CullingBayClient, openYears: Set<String>? = nil,
+        defaults: UserDefaults? = nil, initialFavorites: Set<String> = [],
         now: @escaping () -> Date = { Date() }, timeZone: TimeZone = .current,
         sleep: @escaping CullSleep = CullClock.system,
         savedDecisions: @escaping @MainActor (String) -> Set<Int>? = { _ in nil },
         onOpenYearsChanged: (@MainActor (Set<String>) -> Void)? = nil
     ) {
         self.client = client
+        self.defaults = defaults
+        // A saved empty array means the last heart was cleared. Never re-import it.
+        if let saved = defaults?.stringArray(forKey: Self.favoritesKey) {
+            self.favoriteIDs = Set(saved)
+        } else {
+            self.favoriteIDs = initialFavorites
+            if !initialFavorites.isEmpty { defaults?.set(initialFavorites.sorted(), forKey: Self.favoritesKey) }
+        }
+        self.showCompleted = defaults?.bool(forKey: Self.completedKey) ?? false
         self.savedDecisions = savedDecisions
         self.onOpenYearsChanged = onOpenYearsChanged
         self.now = now
@@ -240,6 +266,7 @@ public final class CullDaysModel {
 
     /// A part of the list that holds day rows.
     public enum ListSection: Sendable, Hashable {
+        case favorites
         case inProgress
         case onThisDay
         /// The months of one year (`2026`).
@@ -271,6 +298,7 @@ public final class CullDaysModel {
 
     private func hasRow(_ day: String, in section: ListSection) -> Bool {
         switch section {
+        case .favorites: favorites.contains { $0.id == day }
         case .inProgress: inProgress.contains { $0.day.day == day }
         case .onThisDay: onThisDay.contains { $0.day.day == day }
         case .year(let year):
@@ -307,18 +335,28 @@ public final class CullDaysModel {
         days = list
         savedDecided = [:]
         dayByID = Dictionary(list.map { ($0.day, $0) }, uniquingKeysWith: { first, _ in first })
-        inProgress = list.filter { $0.decided > 0 && !$0.finished }.map { row($0) }
-        let rest = list.filter { !($0.decided > 0 && !$0.finished) }
+        inProgress = list.filter { $0.decided > 0 && !$0.isCullComplete }.map { row($0) }
         onThisDay = earlierYears().map { row($0) }
+        rebuildSections()
+        hasLoaded = true
+        refreshError = nil
+        phase = .loaded
+    }
+
+    private func rebuildFavorites() {
+        favorites = days.filter { favoriteIDs.contains($0.id) && (showCompleted || !$0.isCullComplete) }
+            .map { row($0) }
+    }
+
+    private func rebuildSections() {
+        rebuildFavorites()
+        let rest = days.filter { $0.isCullComplete ? showCompleted : $0.decided == 0 }
         years = group(rest)
         places = groupByPlace(rest)
         if !hasOpenState, let newest = years.first {
             openYears = [newest.year]
             hasOpenState = true
         }
-        hasLoaded = true
-        refreshError = nil
-        phase = .loaded
     }
 
     // MARK: Grouping
@@ -335,7 +373,7 @@ public final class CullDaysModel {
         return order.map { year in
             let ofYear = list.filter { yearOf($0) == year }
             let frames = ofYear.reduce(0) { $0 + $1.frames }
-            let done = ofYear.filter { $0.finished || lightroomCulled($0) }.count
+            let done = ofYear.filter { $0.isCullComplete }.count
             var subtitle = "\(ofYear.count) day" + (ofYear.count > 1 ? "s" : "")
                 + " · \(CullFormat.grouped(frames)) frames"
             if done > 0 { subtitle += " · \(done) done" }
@@ -378,7 +416,7 @@ public final class CullDaysModel {
         return ordered.map { name in
             let groupDays = buckets[name] ?? []
             let frames = groupDays.reduce(0) { $0 + $1.frames }
-            let done = groupDays.filter { $0.finished || lightroomCulled($0) }.count
+            let done = groupDays.filter { $0.isCullComplete }.count
             var subtitle = "\(groupDays.count) day" + (groupDays.count > 1 ? "s" : "")
                 + " · \(CullFormat.grouped(frames)) frames"
             if done > 0 { subtitle += " · \(done) done" }
@@ -389,11 +427,6 @@ public final class CullDaysModel {
     private func monthName(_ day: Day) -> String {
         guard let month = day.isoDate?.month else { return "Other folders" }
         return LibraryIndex.monthNames[month - 1]
-    }
-
-    /// `lrCulled`: every stack was already flagged or rated in Lightroom, and the phone has done nothing.
-    private func lightroomCulled(_ day: Day) -> Bool {
-        day.decided == 0 && !day.finished && day.stacks > 0 && day.lrDone >= day.stacks
     }
 
     /// `resting`: shot under 48 hours ago and not started.
@@ -411,7 +444,7 @@ public final class CullDaysModel {
         let target = Self.ordinal(month: month, day: dayOfMonth)
         let found = days.filter { day in
             guard let parts = day.isoDate, let y = parts.year, let m = parts.month, let d = parts.day,
-                  y < thisYear, day.decided == 0, !day.finished, !lightroomCulled(day)
+                  y < thisYear, day.decided == 0, !day.isCullComplete
             else { return false }
             let gap = abs(Self.ordinal(month: m, day: d) - target)
             return min(gap, 366 - gap) <= 3
@@ -477,7 +510,7 @@ public final class CullDaysModel {
             return .init(text: "Done", style: .quiet)
         } else if day.decided > 0 || onPhone {
             return .init(text: "\(percent)%", style: .normal)
-        } else if lightroomCulled(day) {
+        } else if day.isCullComplete {
             return .init(text: "In Lightroom", style: .quiet)
         } else if resting(day) {
             return .init(text: "Resting", style: .quiet)
@@ -558,17 +591,24 @@ public final class CullDaysModel {
 
     /// `hitsHTML`: only days the list holds are shown.
     private func makeResult(_ found: (query: String, answer: DaySearchResult)) -> CullSearchResult {
-        let hits = found.answer.days.filter { dayByID[$0.day] != nil }
+        let known = found.answer.days.filter { dayByID[$0.day] != nil }
+        let hits = showCompleted ? known : known.filter { dayByID[$0.day]?.isCullComplete == false }
+        let hidden = known.count - hits.count
+        let photos = hidden == 0 ? found.answer.photos : hits.reduce(0) { $0 + $1.n }
         let signals = found.answer.signals.compactMap { Self.signalNames[$0] }
         var summary = "No days match."
         if !hits.isEmpty {
             summary = "\(hits.count) day" + (hits.count == 1 ? "" : "s")
-            if found.answer.photos > 0 {
-                summary += " · \(CullFormat.grouped(found.answer.photos)) photo"
-                    + (found.answer.photos == 1 ? "" : "s")
+            if photos > 0 {
+                summary += " · \(CullFormat.grouped(photos)) photo"
+                    + (photos == 1 ? "" : "s")
             }
             if !signals.isEmpty { summary += ", by " + Self.andList(signals) }
             summary += "."
+        }
+        if hidden > 0 {
+            let note = "\(hidden) completed day" + (hidden == 1 ? "" : "s") + " hidden."
+            summary = hits.isEmpty ? note : summary + " " + note
         }
         return CullSearchResult(
             query: found.query, summary: summary, notes: found.answer.notes,

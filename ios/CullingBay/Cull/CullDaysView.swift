@@ -1,8 +1,7 @@
 import CullingBayCore
 import SwiftUI
 
-/// The Cull tab's front page: search, In progress, On this day, then years that open into
-/// months of days. Mirrors `vDays` in `app.js`. A search replaces the list with its hits.
+/// Search replaces the day sections, keeping the same filter and favorite controls.
 struct CullDaysView: View {
     @Environment(AppServices.self) private var services
     @Environment(CullRouter.self) private var router
@@ -15,6 +14,8 @@ struct CullDaysView: View {
     @State private var openedFrom: OpenedFrom?
     @State private var openPlaces: Set<String> = []
     @State private var initializedPlaces = false
+    @State private var showAllFavorites = false
+    private let previewCount = 3
 
     private var grouping: CullDaysModel.Grouping {
         CullDaysModel.Grouping(rawValue: groupingRaw) ?? .date
@@ -47,6 +48,12 @@ struct CullDaysView: View {
                         .id(Self.topID)
                     if showsUnreachable {
                         UnreachableBanner(hasSavedDays: OfflinePreferences.isEnabled)
+                    }
+                    if days.phase == .loaded {
+                        Toggle("Show completed cull days", isOn: $days.showCompleted)
+                            .font(.subheadline)
+                            .padding(.horizontal, 4)
+                            .frame(minHeight: 44)
                     }
                     content(proxy: proxy)
                 }
@@ -223,6 +230,21 @@ struct CullDaysView: View {
             yearJumpBar(proxy: proxy)
         }
         sendAllRow
+        if !model.favorites.isEmpty {
+            HStack(alignment: .firstTextBaseline) {
+                sectionLabel("Favorites · \(model.favorites.count)")
+                Spacer()
+                if model.favorites.count > previewCount {
+                    Button(showAllFavorites ? "Show less" : "Show all") {
+                        showAllFavorites.toggle()
+                    }
+                    .font(.subheadline.weight(.medium))
+                    .frame(minHeight: 44)
+                    .accessibilityLabel(showAllFavorites ? "Show fewer favorites" : "Show all favorites")
+                }
+            }
+            rows(showAllFavorites ? model.favorites : Array(model.favorites.prefix(previewCount)), in: .favorites)
+        }
         if !model.inProgress.isEmpty {
             sectionLabel("In progress")
             rows(model.inProgress, in: .inProgress)
@@ -241,7 +263,7 @@ struct CullDaysView: View {
             }
         }
         if model.inProgress.isEmpty && model.onThisDay.isEmpty && model.years.isEmpty && model.places.isEmpty {
-            Text("No days found.")
+            Text(model.showCompleted ? "No days found." : "No unfinished days.")
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity)
                 .padding(.top, 60)
@@ -387,15 +409,13 @@ struct CullDaysView: View {
         let pending = services.cullQueue.pendingByDay
         let pendingFrames = services.cullQueue.pendingFramesByDay
         return ForEach(rows) { row in
-            Button {
-                openedFrom = section.map { OpenedFrom(day: row.day.day, section: $0) }
-                router.open(row.day.day, match: row.match, services: services)
-            } label: {
-                CullDayRowView(
-                    row: model.row(row, pending: pendingFrames[row.day.day] ?? []),
-                    pendingTaps: pending[row.day.day] ?? 0)
-            }
-            .buttonStyle(.plain)
+            CullDayRowView(
+                row: model.row(row, pending: pendingFrames[row.id] ?? []),
+                pendingTaps: pending[row.id] ?? 0,
+                open: {
+                    openedFrom = section.map { OpenedFrom(day: row.id, section: $0) }
+                    router.open(row.id, match: row.match, services: services)
+                })
             .padding(.bottom, 8)
             .id(RowID(section: section, day: row.day.day))
         }

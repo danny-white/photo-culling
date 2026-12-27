@@ -221,6 +221,15 @@ final class AppServices {
         let highlightsPhotosSync: HighlightsPhotosSyncModel
     }
 
+    /// Optional private list of day IDs for a first install or upgrade.
+    private static func initialFavorites() -> Set<String> {
+        guard let url = Bundle.main.url(forResource: "InitialCullFavorites", withExtension: "json"),
+              let data = try? Data(contentsOf: url),
+              let ids = try? JSONDecoder().decode(Set<String>.self, from: data)
+        else { return [] }
+        return ids
+    }
+
     private static func connect(
         to url: URL, settings: any GallerySettings, albumService: PhotosAlbumService
     ) -> Connection {
@@ -249,27 +258,33 @@ final class AppServices {
         let savedOpenYears = UserDefaults.standard.stringArray(forKey: CullPreferences.openYears).map(Set.init)
         let cullDays = CullDaysModel(
             client: client,
-            openYears: savedOpenYears,
+            openYears: savedOpenYears, defaults: .standard, initialFavorites: initialFavorites(),
             savedDecisions: { day in
                 OfflinePreferences.isEnabled ? offlineStore.decidedFrames(in: day) : nil
             },
             onOpenYearsChanged: { years in
                 UserDefaults.standard.set(Array(years).sorted(), forKey: CullPreferences.openYears)
             })
+        // The downloader fetches through the link, not through the saved days, and only while the
+        // link is online.
+        let offline = OfflineManager(
+            client: client, store: offlineStore,
+            downloader: OfflineDownloader(baseURL: url, transport: network, store: offlineStore),
+            favorites: { cullDays.favoriteIDs }, canReachPC: { link.isOnline })
         let queue = CullWriteQueue(
             client: client, store: FileCullWriteStore(directory: cullStoreDirectory(for: url)),
             onSaved: { write, ack in
                 if OfflinePreferences.isEnabled { try? offlineStore.recordSavedWrite(write, ack: ack) }
                 if case .undo(_, let context) = write, let context {
                     cullDays.clearFinished(context.day, stillFinished: ack.finished, openStacks: ack.openStacks)
+                    if ack.reopened { offline.selectionChanged() }
+                } else if case .progress(_, _, _, true, _) = write {
+                    // The last tap may reach the PC after returning to Days or reconnecting.
+                    // Replace any older download plan and refresh the visible list too.
+                    offline.selectionChanged()
+                    Task { await cullDays.refresh() }
                 }
             })
-        // The downloader fetches through the link, not through the saved days, and only while the
-        // link is online.
-        let offline = OfflineManager(
-            client: client, store: offlineStore,
-            downloader: OfflineDownloader(baseURL: url, transport: network, store: offlineStore),
-            canReachPC: { link.isOnline })
         let highlightsURL = HighlightsPreferences.effectiveURL(cullingBayURL: url)
         let builtHighlights = makeHighlights(url: highlightsURL, link: link, albumService: albumService)
         return Connection(

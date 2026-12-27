@@ -12,6 +12,7 @@ public struct OfflinePlan: Sendable, Hashable {
     public enum Reason: String, Sendable, Hashable {
         /// Pinned `always`.
         case always
+        case favorite
         /// Started but not finished.
         case inProgress
         /// Not touched yet, and among the newest.
@@ -30,7 +31,7 @@ public struct OfflinePlan: Sendable, Hashable {
         public var id: String { day.day }
     }
 
-    /// Every candidate in the order it was considered: pinned, then in progress, then newest.
+    /// Every candidate in the order it was considered: pinned, favorites, in progress, newest.
     public let entries: [Entry]
     /// The limit the plan was made for, in bytes.
     public let limitBytes: Int
@@ -66,37 +67,35 @@ public enum OfflinePlanner {
     /// `auto`); `savedBytes` is what each saved day takes, by day id (a day without an entry is
     /// not saved).
     ///
-    /// Days are considered in this order, each group newest first:
-    /// 1. pinned `always`, even if finished;
-    /// 2. partly culled (`decided > 0 && !finished`);
-    /// 3. not culled at all (`decided == 0` and Lightroom has not done every stack).
-    ///
-    /// `never` days are left out, and so is a finished day with nothing unsent, unless pinned
-    /// `always`. A day goes in if the running total stays within the limit.
+    /// Explicit pins take priority among unfinished days, then favorites, then other started
+    /// and untouched days. Preserve server order within each group and skip days that don't fit.
     public static func plan(
-        days: [Day], pins: [String: OfflinePin] = [:], savedBytes: [String: Int] = [:],
-        limitBytes: Int, includeCrops: Bool
+        days: [Day], pins: [String: OfflinePin] = [:], favorites: Set<String> = [],
+        savedBytes: [String: Int] = [:], limitBytes: Int, includeCrops: Bool
     ) -> OfflinePlan {
-        func pin(_ day: Day) -> OfflinePin { pins[day.day] ?? .auto }
-        func isPicked(_ day: Day) -> Bool { !(day.finished && CullSendAllModel.unsent(day) == 0) }
-
-        var candidates: [(day: Day, reason: OfflinePlan.Reason)] = []
-        candidates += days.filter { pin($0) == .always }.map { ($0, .always) }
-        candidates += days.filter {
-            pin($0) == .auto && isPicked($0) && $0.decided > 0 && !$0.finished
-        }.map { ($0, .inProgress) }
-        candidates += days.filter {
-            pin($0) == .auto && isPicked($0) && $0.decided == 0 && $0.lrDone < $0.stacks
-        }.map { ($0, .newest) }
+        var buckets: [OfflinePlan.Reason: [Day]] = [:]
+        for day in days where !day.isCullComplete {
+            let reason: OfflinePlan.Reason
+            switch pins[day.id] ?? .auto {
+            case .never: continue
+            case .always: reason = .always
+            case .auto:
+                guard day.stacks > 0 || day.decided > 0 else { continue }
+                reason = favorites.contains(day.id) ? .favorite : (day.decided > 0 ? .inProgress : .newest)
+            }
+            buckets[reason, default: []].append(day)
+        }
 
         let perFrame = bytesPerFrame(includeCrops: includeCrops)
         var total = 0
         var entries: [OfflinePlan.Entry] = []
-        for (day, reason) in candidates {
-            let size = savedBytes[day.day] ?? day.frames * perFrame
-            let fits = total + size <= limitBytes
-            if fits { total += size }
-            entries.append(OfflinePlan.Entry(day: day, reason: reason, estimatedBytes: size, fits: fits))
+        for reason in [OfflinePlan.Reason.always, .favorite, .inProgress, .newest] {
+            for day in buckets[reason] ?? [] {
+                let size = savedBytes[day.day] ?? day.frames * perFrame
+                let fits = total + size <= limitBytes
+                if fits { total += size }
+                entries.append(OfflinePlan.Entry(day: day, reason: reason, estimatedBytes: size, fits: fits))
+            }
         }
         return OfflinePlan(entries: entries, limitBytes: limitBytes)
     }

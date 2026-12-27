@@ -1,9 +1,7 @@
 import CullingBayCore
 import SwiftUI
 
-/// Which days the phone keeps: the ones the app picked (partly culled days first, then the newest
-/// untouched ones, within the size limit) and every other day, each with a menu to pin it
-/// Always keep or Never, or leave it to the app (Auto).
+/// The offline plan and pin overrides for unfinished cull days.
 struct OfflineDaysView: View {
     @Environment(AppServices.self) private var services
 
@@ -12,11 +10,11 @@ struct OfflineDaysView: View {
     var body: some View {
         let kept = offline.plan.kept
         let keptIDs = Set(kept.map(\.id))
-        let others = offline.days.filter { !keptIDs.contains($0.day) }
+        let others = offline.days.filter { !$0.isCullComplete && !keptIDs.contains($0.day) }
         List {
             Section {
                 if kept.isEmpty {
-                    Text(offline.days.isEmpty ? "No days yet." : "No day is picked.")
+                    Text(others.isEmpty ? "No unfinished days." : "No day is picked.")
                         .foregroundStyle(.secondary)
                 }
                 ForEach(kept) { entry in
@@ -25,7 +23,7 @@ struct OfflineDaysView: View {
             } header: {
                 Text("On this phone")
             } footer: {
-                Text("Days you have started come first, then the newest you have not. Pin a day to choose for yourself.")
+                Text("Pinned days come first, then favorites, days in progress and the newest days. Completed days are removed on sync.")
             }
             if !others.isEmpty {
                 Section("Other days") {
@@ -128,6 +126,7 @@ struct OfflineDaysView: View {
     private func reasonText(_ reason: OfflinePlan.Reason) -> String {
         switch reason {
         case .always: "Always kept"
+        case .favorite: "Favorite"
         case .inProgress: "In progress"
         case .newest: "Newest"
         }

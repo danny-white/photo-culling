@@ -35,8 +35,80 @@ struct CullDaysModelTests {
 
     private func tag(_ day: Day) async -> CullDayRow.Tag? {
         let (model, _) = makeModel([day])
+        model.showCompleted = true
         await model.load()
         return (model.inProgress + model.years.flatMap(\.months).flatMap(\.rows)).first?.tag
+    }
+
+    @Test func completedDaysAreHiddenEverywhereWithoutHidingDraftsOrLosingHearts() async {
+        let done = listDay("2026-10-12", decided: 10, finished: true, place: "Rome")
+        let lr = listDay("2025-10-17", lrDone: 80)
+        let busy = listDay("2025-04-05", decided: 99)
+        let fresh = listDay("2024-07-08", place: "London")
+        let (model, _) = makeModel([done, lr, busy, fresh])
+        await model.load()
+        for day in [done, lr, busy, fresh] { model.toggleFavorite(day.id) }
+        #expect(!model.showCompleted)
+        #expect(model.favorites.map(\.id) == [busy.id, fresh.id])
+        #expect(model.returnTarget(for: busy.id, openedFrom: .favorites) == .stay)
+        #expect(model.returnTarget(for: done.id, openedFrom: .favorites) == .top)
+        #expect(model.inProgress.map(\.id) == [busy.id])
+        #expect(model.onThisDay.isEmpty)
+        #expect(model.years.map(\.id) == ["2024"])
+        #expect(model.places.map(\.id) == ["London"])
+        #expect(model.unsentDays.contains(done))
+        model.showCompleted = true
+        #expect(model.favorites.map(\.id) == [done.id, lr.id, busy.id, fresh.id])
+        #expect(model.places.count == 3)
+        model.showCompleted = false
+        model.clearFinished(done.id, stillFinished: false, openStacks: 1)
+        #expect(model.favorites.first?.id == done.id)
+        await model.refresh()
+        #expect(model.favorites.map(\.id) == [busy.id, fresh.id])
+        #expect(model.favoriteIDs.count == 4)
+    }
+
+    @Test func initialFavoritesAreImportedOnceAndAnEmptySelectionStaysEmpty() async throws {
+        let suite = "CullDaysTests-" + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let first = listDay("2026-10-01")
+        let second = listDay("2025-06-02")
+        let (_, transport) = makeModel([first, second])
+        let client = CullingBayClient(baseURL: testBaseURL, transport: transport)
+        func launch() -> CullDaysModel {
+            CullDaysModel(client: client, defaults: defaults, initialFavorites: [first.id])
+        }
+        let model = launch()
+        await model.load()
+        #expect(model.favorites.map(\.id) == [first.id])
+        model.toggleFavorite(first.id)
+        model.toggleFavorite(second.id)
+        model.showCompleted = true
+        let next = launch()
+        await next.load()
+        #expect(next.showCompleted)
+        #expect(next.favorites.map(\.id) == [second.id])
+        next.toggleFavorite(second.id)
+        #expect(launch().favoriteIDs.isEmpty)
+    }
+
+    @Test func togglingCompletedRefiltersExistingSearchAndCounts() async throws {
+        let sleeper = ManualSleeper()
+        let done = listDay("2026-10-01", finished: true)
+        let other = listDay("2025-06-02")
+        let (model, _) = makeModel([done, other], sleeper: sleeper, search: found)
+        await model.load()
+        model.searchText = "chick"
+        #expect(await sleeper.waitFor(.milliseconds(280)))
+        await sleeper.release(.milliseconds(280))
+        #expect(await eventually { await !model.isSearching })
+        let result = try #require(model.searchResult)
+        #expect(result.rows.map(\.id) == [other.id])
+        #expect(result.summary.hasSuffix("1 completed day hidden."))
+        #expect(!result.summary.contains("1,234 photos"))
+        model.showCompleted = true
+        #expect(model.searchResult?.rows.map(\.id) == [done.id, other.id])
     }
 
     // MARK: Grouping
@@ -48,6 +120,7 @@ struct CullDaysModelTests {
             listDay("2025-06-01", folder: "2025-06-01"), listDay(nil),
         ]
         let (model, _) = makeModel(days)
+        model.showCompleted = true
         await model.load()
         #expect(model.phase == .loaded)
         #expect(model.inProgress.map(\.day.day) == ["2026/2026-10-12"])
@@ -66,6 +139,7 @@ struct CullDaysModelTests {
             listDay("2026-10-08", frames: 100, stacks: 50, lrDone: 50),
         ]
         let (model, _) = makeModel(days)
+        model.showCompleted = true
         await model.load()
         #expect(model.years[0].subtitle == "3 days · 1,334 frames · 2 done")
         let one = makeModel([listDay("2025-01-01", frames: 1)]).0
@@ -76,6 +150,7 @@ struct CullDaysModelTests {
     @Test func clearingFinishedMovesTheDayBackToInProgress() async {
         let day = listDay("2026-10-09", decided: 4, finished: true)
         let (model, _) = makeModel([day])
+        model.showCompleted = true
         await model.load()
         #expect(model.inProgress.isEmpty)
         #expect(model.years.first?.months.first?.rows.first?.tag?.text == "Done")
@@ -87,6 +162,7 @@ struct CullDaysModelTests {
     @Test func anUndoThatLeavesEveryStackDecidedKeepsTheDayFinished() async {
         let day = listDay("2026-10-09", decided: 4, finished: true)
         let (model, _) = makeModel([day])
+        model.showCompleted = true
         await model.load()
         model.clearFinished(day.day, stillFinished: true)
         #expect(model.inProgress.isEmpty)
@@ -115,6 +191,7 @@ struct CullDaysModelTests {
             lastTs: 1_700_000_000, places: [], gpsFrames: 0, decided: 10, sent: 0, landed: 0, conflicts: 0,
             lrDone: 0, finished: true, openStacks: 5)
         let (model, _) = makeModel([open, done])
+        model.showCompleted = true
         await model.load()
         #expect(model.inProgress.first?.meta == "100 frames · 80 stacks · 1 stack needs a decision")
         #expect(model.years.first?.months.first?.rows.first?.meta == "100 frames · 80 stacks")   // finished: no reason
@@ -550,6 +627,8 @@ struct CullDaysModelTests {
             before: [listDay("2026-10-10", decided: 5), listDay("2026-09-03")],
             after: [listDay("2026-10-10", decided: 80, finished: true), listDay("2026-09-03")])
         #expect(model.isYearOpen("2026"))
+        #expect(model.returnTarget(for: "2026/2026-10-10", openedFrom: .inProgress) == .top)
+        model.showCompleted = true
         #expect(model.returnTarget(for: "2026/2026-10-10", openedFrom: .inProgress) == .row(.year("2026")))
     }
 

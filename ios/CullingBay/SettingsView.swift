@@ -145,7 +145,7 @@ struct SettingsView: View {
         } header: {
             Text("Offline")
         } footer: {
-            Text("Saved days open and can be culled with no connection to the PC. Your taps are kept and go to the PC when it can be reached. Changes at once.")
+            Text("Favorites get first choice after pinned days. Completed days are removed on sync. Offline decisions stay on your phone until they reach the PC.")
         }
     }
 

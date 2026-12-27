@@ -16,7 +16,7 @@ struct OfflineSyncTests {
     private let newest = planDay("2026-10-06", frames: 300)                                   // untouched
     private let started = planDay("2026-10-05", frames: 300, decided: 20)                     // partly culled
     private let huge = planDay("2026-10-04", frames: 2000)                                    // untouched, too big
-    private let pinned = planDay("2026-10-03", frames: 200, decided: 200, sent: 200, finished: true)
+    private let pinned = planDay("2026-10-03", frames: 200, decided: 20)
     private let done = planDay("2026-10-02", frames: 50, decided: 50, sent: 50, finished: true)
     private let skipped = planDay("2026-10-01", frames: 10, decided: 5)                       // pinned never
 
@@ -120,6 +120,29 @@ struct OfflineSyncTests {
         for id in 1...4 { #expect(rig.store.hasImage(.af, id: id)) }
         #expect(rig.sync.totalBytes == rig.store.totalBytes)
         #expect(rig.sync.state == .idle)
+    }
+
+    @Test func changingHeartsReplansAndFinishingRemovesTheDownloadEvenIfPinned() async {
+        let favorites = SendableBox<Set<String>>([])
+        let rig = SyncRig(.fresh([newest, started]), settings: FakeOfflineSettings(crops: false),
+                          favorites: { favorites.value })
+        await rig.syncNow()
+        #expect(rig.sync.plan.kept.first?.id == started.id)
+        favorites.value = [newest.id]
+        rig.sync.selectionChanged()
+        await rig.sync.settled()
+        #expect(rig.sync.plan.kept.first?.id == newest.id)
+        #expect(rig.sync.plan.kept.first?.reason == .favorite)
+        rig.sync.pin(newest.id, .always)
+        await rig.sync.settled()
+        #expect(rig.store.isSaved(newest.id))
+        var completed = newest
+        completed.finished = true
+        rig.list.answer(.fresh([completed, started]))
+        await rig.syncNow()
+        #expect(rig.store.record(for: newest.id) == nil)
+        #expect(rig.sync.savedDays == [started.id])
+        #expect(rig.sync.plan.entry(for: newest.id) == nil)
     }
 
     // MARK: What is deleted

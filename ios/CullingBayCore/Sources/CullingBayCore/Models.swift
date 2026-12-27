@@ -35,6 +35,12 @@ public struct Day: Codable, Sendable, Hashable, Identifiable {
 
     public var id: String { day }
 
+    /// A started cull stays open until the PC confirms it is finished. Lightroom alone
+    /// can finish an untouched day. Delivery state and rounded percentages do not count.
+    public var isCullComplete: Bool {
+        finished || (decided == 0 && stacks > 0 && lrDone >= stacks)
+    }
+
     /// `date` parsed into year, month and day; nil when absent or malformed.
     public var isoDate: DateComponents? { parseISODate(date) }
 

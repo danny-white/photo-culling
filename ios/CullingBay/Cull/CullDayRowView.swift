@@ -8,8 +8,36 @@ struct CullDayRowView: View {
     let row: CullDayRow
     /// Frames of the day with a decision that only the phone has so far; 0 for none.
     var pendingTaps = 0
+    let open: () -> Void
 
     var body: some View {
+        let days = services.cullDays
+        let favorite = days.favoriteIDs.contains(row.id)
+        HStack(spacing: 4) {
+            Button(action: open) {
+                details
+            }
+            VStack(spacing: 2) {
+                Button {
+                    days.toggleFavorite(row.id)
+                    services.offline.selectionChanged()
+                } label: {
+                    Image(systemName: favorite ? "heart.fill" : "heart")
+                        .font(.title3)
+                        .foregroundStyle(favorite ? Color.pink : Color.secondary)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel(favorite ? "Remove \(row.title) from favorites" : "Favorite \(row.title)")
+                status
+            }
+        }
+        .buttonStyle(.plain)
+        .padding(10)
+        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14))
+    }
+
+    private var details: some View {
         HStack(spacing: 12) {
             mosaic
                 .accessibilityHidden(true)
@@ -40,21 +68,23 @@ struct CullDayRowView: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            // Until the PC has the taps, that is the news, whatever else the row would say; the
-            // percent and any Lightroom conflict warning stay visible above it.
-            if pendingTaps > 0 {
-                VStack(alignment: .trailing, spacing: 4) {
-                    if let tag = row.tag, tag.style == .normal || tag.style == .warn { CullTagView(tag: tag) }
-                    CullPhoneTagView(count: pendingTaps)
-                }
-            } else if let tag = row.tag {
-                CullTagView(tag: tag)
-            }
         }
-        .padding(10)
-        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14))
-        .contentShape(RoundedRectangle(cornerRadius: 14))
+        .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
+    }
+
+    @ViewBuilder
+    private var status: some View {
+        // Until the PC has the taps, that is the news, whatever else the row would say; the
+        // percent and any Lightroom conflict warning stay visible above it.
+        if pendingTaps > 0 {
+            VStack(alignment: .trailing, spacing: 4) {
+                if let tag = row.tag, tag.style == .normal || tag.style == .warn { CullTagView(tag: tag) }
+                CullPhoneTagView(count: pendingTaps)
+            }
+        } else if let tag = row.tag {
+            CullTagView(tag: tag)
+        }
     }
 
     /// The first photo tall on the left, the next two stacked beside it.

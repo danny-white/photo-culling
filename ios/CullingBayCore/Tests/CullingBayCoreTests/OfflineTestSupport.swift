@@ -243,6 +243,7 @@ struct SyncRig {
     init(
         _ answer: FakeDaysSource.Answer, settings: FakeOfflineSettings = FakeOfflineSettings(),
         root: TempRoot = TempRoot(), gate: CallGate? = nil, network: (any HTTPTransport)? = nil,
+        favorites: @escaping @MainActor () -> Set<String> = { [] },
         canReachPC: @escaping @MainActor () -> Bool = { true }
     ) {
         self.root = root
@@ -256,7 +257,7 @@ struct SyncRig {
         let backups = backups
         sync = OfflineSync(
             daysSource: list, store: store, downloader: downloader, settings: settings,
-            sleep: sleeper.sleep, excludeFromBackup: { backups.count += 1 }, canReachPC: canReachPC)
+            sleep: sleeper.sleep, excludeFromBackup: { backups.count += 1 }, favorites: favorites, canReachPC: canReachPC)
     }
 
     /// One sync, run to its end (and any sync it queued behind it).

@@ -74,6 +74,20 @@ Scope and decisions: https://claude.ai/artifact/FQv95YRVDg1DK6tBvruvob (picks ma
   days list and reloads a Gallery or Practice screen that had failed; an open Cull day is left alone. Work offline is a
   switch in Settings > Offline, kept in `UserDefaults` as `offlineForced` until it is turned off.
 
+## Cull favorites and offline days
+
+Tap the heart beside a day to add or remove it. Favorites appear above In progress, newest first.
+Show completed cull days applies to Favorites, date and place groups, and search. The phone
+remembers both choices. Hidden days with drafts still appear in Send to Lightroom.
+
+Keep days on this phone skips completed days even when pinned. Among unfinished days, Always
+keep comes first, then favorites, other started days and finally untouched days. Never overrides
+a heart. A successful online sync removes downloads outside the plan. The write queue is separate.
+
+An optional local `ios/CullingBay/InitialCullFavorites.json` contains a JSON array of library day
+IDs for the first launch without a stored favorites list. XcodeGen bundles this private resource
+when present. Keep it out of Git. Clearing all favorites leaves a saved empty list.
+
 ## Phases
 
 | Phase | Contents | State |

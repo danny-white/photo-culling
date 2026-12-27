@@ -41,13 +41,14 @@ final class OfflineManager {
     /// `canReachPC` is the link being online: nothing is fetched while it is not.
     init(
         client: CullingBayClient, store: OfflineStore, downloader: OfflineDownloader,
+        favorites: @escaping @MainActor () -> Set<String>,
         canReachPC: @escaping @MainActor () -> Bool
     ) {
         self.store = store
         self.core = OfflineSync(
             daysSource: client, store: store, downloader: downloader,
             settings: UserDefaultsOfflineSettings(),
-            excludeFromBackup: { excludeFromBackup(store.root) }, canReachPC: canReachPC)
+            excludeFromBackup: { excludeFromBackup(store.root) }, favorites: favorites, canReachPC: canReachPC)
     }
 
     // MARK: Triggers
@@ -55,6 +56,7 @@ final class OfflineManager {
     /// Brings the phone in line with the plan. Does nothing if offline is off. If a sync is
     /// already running, another follows it, so a change made meanwhile is not lost.
     func sync() { core.sync() }
+    func selectionChanged() { core.selectionChanged() }
 
     /// A setting changed: switch off wipes the phone's copies, anything else syncs once the
     /// changes have stopped.

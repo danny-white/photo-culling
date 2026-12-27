@@ -29,12 +29,12 @@ struct OfflinePlannerTests {
         #expect(result.entries.allSatisfy { $0.fits })
     }
 
-    @Test func pinnedAlwaysDaysGoFirstNewestFirstEvenWhenFinished() {
+    @Test func pinnedAlwaysDaysGoFirstOnlyWhileUnfinished() {
         let result = plan([d5, d4, d3, d2, d1], pins: [d1.day: .always, d3.day: .always])
         #expect(ids(result) == [
-            "2026/2026-10-03", "2026/2026-10-01", "2026/2026-10-04", "2026/2026-10-02", "2026/2026-10-05",
+            "2026/2026-10-03", "2026/2026-10-04", "2026/2026-10-02", "2026/2026-10-05",
         ])
-        #expect(result.entries.map(\.reason) == [.always, .always, .inProgress, .inProgress, .newest])
+        #expect(result.entries.map(\.reason) == [.always, .inProgress, .inProgress, .newest])
     }
 
     @Test func neverDaysAreSkipped() {
@@ -42,21 +42,19 @@ struct OfflinePlannerTests {
         #expect(ids(result) == ["2026/2026-10-02", "2026/2026-10-03"])
     }
 
-    @Test func aFinishedDayWithNothingUnsentIsNotPickedButAnAlwaysPinKeepsIt() {
+    @Test func aFinishedDayIsSkippedEvenWithAnAlwaysPin() {
         #expect(!ids(plan([d1])).contains(d1.day))
         // Finished with nothing decided counts too (an older server: unsent is decided minus sent).
         let empty = planDay("2026-09-30", finished: true)
         #expect(plan([empty]).entries.isEmpty)
         let pinned = plan([d1, empty], pins: [d1.day: .always])
-        #expect(ids(pinned) == [d1.day])
-        #expect(pinned.entries[0].reason == .always)
+        #expect(pinned.entries.isEmpty)
     }
 
     @Test func aFinishedDayWithDecisionsStillToSendMatchesNeitherRule() {
-        // Partly culled means not finished; untouched means nothing decided. Only a pin keeps it.
         let waiting = planDay("2026-09-29", decided: 50, sent: 10, finished: true, unsent: 40)
         #expect(plan([waiting]).entries.isEmpty)
-        #expect(ids(plan([waiting], pins: [waiting.day: .always])) == [waiting.day])
+        #expect(plan([waiting], pins: [waiting.day: .always]).entries.isEmpty)
     }
 
     @Test func aDayEveryStackOfWhichIsDoneInLightroomIsNotNew() {
@@ -68,6 +66,16 @@ struct OfflinePlannerTests {
     @Test func aPartlyCulledDayStaysInProgressEvenIfLightroomDidItsStacks() {
         let day = planDay("2026-09-26", frames: 40, stacks: 40, decided: 5, lrDone: 40)
         #expect(plan([day]).entries.map(\.reason) == [.inProgress])
+    }
+
+    @Test func favoritesTakeSpaceBeforeOtherAutomaticDaysRespectingBothPinsAndCompletion() {
+        let lr = planDay("2025-10-30", lrDone: 100)
+        let never = planDay("2025-10-20")
+        let result = OfflinePlanner.plan(
+            days: [d5, d4, d3, d2, d1, lr, never], pins: [d5.id: .always, never.id: .never, lr.id: .always],
+            favorites: [d3.id, d2.id, d1.id, lr.id, never.id], limitBytes: 105_000_000, includeCrops: false)
+        #expect(result.entries.map(\.reason) == [.always, .favorite, .favorite, .inProgress])
+        #expect(result.kept.map(\.id) == [d5.id, d3.id, d2.id])
     }
 
     // MARK: The limit
@@ -103,7 +111,7 @@ struct OfflinePlannerTests {
     }
 
     @Test func aPinnedDayCanNotFitEither() {
-        let result = plan([d1], pins: [d1.day: .always], limit: 1000)
+        let result = plan([d5], pins: [d5.day: .always], limit: 1000)
         #expect(result.entries.map(\.fits) == [false])
         #expect(result.kept.isEmpty)
     }
