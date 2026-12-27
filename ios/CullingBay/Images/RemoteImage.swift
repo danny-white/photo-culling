@@ -12,24 +12,28 @@ struct RemoteImage: View {
     let url: URL
     let maxPixel: Int
     let fit: Bool
+    /// Shown until the picture is there, and beside one that does not fill the frame.
+    let backing: Color
     let onLoad: (() -> Void)?
     let onSize: ((CGSize) -> Void)?
     @State private var image: UIImage?
 
     init(
-        url: URL, maxPixel: Int = ImagePixels.thumb, fit: Bool = false, onLoad: (() -> Void)? = nil,
+        url: URL, maxPixel: Int = ImagePixels.thumb, fit: Bool = false,
+        backing: Color = Color(.secondarySystemFill), onLoad: (() -> Void)? = nil,
         onSize: ((CGSize) -> Void)? = nil
     ) {
         self.url = url
         self.maxPixel = maxPixel
         self.fit = fit
+        self.backing = backing
         self.onLoad = onLoad
         self.onSize = onSize
         _image = State(initialValue: DecodedImageCache.shared.image(for: url, maxPixel: maxPixel))
     }
 
     var body: some View {
-        Color(.secondarySystemFill)
+        backing
             .overlay {
                 if let image {
                     if fit {

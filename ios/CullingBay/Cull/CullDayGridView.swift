@@ -45,15 +45,21 @@ struct CullDayGridView: View {
                                         gridCell(item)
                                     }
                                     .buttonStyle(.plain)
-                                    .id(item.stackIndex)
+                                    // The stack, not its place: a place stays the same when the order changes.
+                                    .id(item.id)
                                 }
                             }
                             .padding(.horizontal, 8)
                             .padding(.vertical, 8)
                         }
                         .onAppear {
-                            if items.contains(where: { $0.stackIndex == session.cursor }) {
-                                proxy.scrollTo(session.cursor, anchor: .center)
+                            if let current = items.first(where: \.isCurrent) {
+                                proxy.scrollTo(current.id, anchor: .center)
+                            }
+                        }
+                        .onChange(of: session.isBestFirst) {
+                            if let first = session.gridItems(filter: filter).first {
+                                proxy.scrollTo(first.id, anchor: .top)
                             }
                         }
                     }

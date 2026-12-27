@@ -283,7 +283,7 @@ private struct RejectTileView: View {
         let scale = min(370 / size.width, 520 / size.height)
         return ZStack {
             RemoteImage(url: url(.thumb), fit: true)
-            RemoteImage(url: url(.view), maxPixel: ImagePixels.view, fit: true).background(.clear)
+            RemoteImage(url: url(.view), maxPixel: ImagePixels.view, fit: true, backing: .clear)
         }
         .frame(width: size.width * scale, height: size.height * scale)
         .environment(services)
@@ -361,9 +361,10 @@ struct CullRejectCardView: View {
             if let neighbour = neighbours.first(where: { $0.label == held }) {
                 ZStack(alignment: .topLeading) {
                     Color.black
-                    RemoteImage(url: imageURL(neighbour.stack, neighbour.frame, .thumb), fit: true)
+                    RemoteImage(url: imageURL(neighbour.stack, neighbour.frame, .thumb), fit: true, backing: .clear)
                     RemoteImage(
-                        url: imageURL(neighbour.stack, neighbour.frame, .view), maxPixel: ImagePixels.view, fit: true)
+                        url: imageURL(neighbour.stack, neighbour.frame, .view), maxPixel: ImagePixels.view, fit: true,
+                        backing: .clear)
                     Text(neighbour.label)
                         .font(.caption.weight(.bold))
                         .foregroundStyle(.black)

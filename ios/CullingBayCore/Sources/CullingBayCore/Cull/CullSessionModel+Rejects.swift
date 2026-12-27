@@ -68,9 +68,15 @@ extension CullSessionModel {
                 isMarked: side == nil && marked[i], side: side))
         }
         let position = Dictionary(uniqueKeysWithValues: shots.enumerated().map { ($1.id, $0) })
+        // A scene decided before the pass is done with; one decided in it stays, for its Undo.
+        let touched = Set(history.flatMap(\.passLeads))
         return RejectsPass.groups(shots).compactMap { group in
             guard let head = group.stacks.first, let first = position[head.id] else { return nil }
             let last = first + group.stacks.count - 1
+            guard (first...last).contains(where: {
+                touched.contains(shots[$0].lead)
+                    || !statuses[$0].isDone && (shots[$0].likelyReject == true || marked[$0])
+            }) else { return nil }
             func hot(_ i: Int) -> Bool {
                 (first...last).contains(i) && (shots[i].likelyReject == true || marked[i])
             }

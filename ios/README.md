@@ -97,6 +97,19 @@ An optional local `ios/CullingBay/InitialCullFavorites.json` contains a JSON arr
 IDs for the first launch without a stored favorites list. XcodeGen bundles this private resource
 when present. Keep it out of Git. Clearing all favorites leaves a saved empty list.
 
+## Likely rejects
+
+An optional pass over the day's lowest-scored stacks (DAN-480), the port of the web page's `vPreGrid` and
+`vPreCard`. The link sits at the end of the goal's line and shows only when a scored day has some left.
+
+- Grid: a tap marks or spares a stack, a hold shows it large, and each scene has its own Reject and Undo. Nothing
+  rejects the whole day. Scenes decided before the pass are left out.
+- Cards: hold Before, After or Look-alike to see it in the photo's place. Not sure leaves a stack for the normal cull.
+- The normal cull gets a "Suggested" badge, a "Look-alike" pill (only when the look-alike is not the next or previous
+  photo), and "Best scenes first" in the day grid.
+- The rules are in `RejectsPass.swift` and `CullSessionModel+Rejects.swift`; decisions are sent with `via: precull`.
+- The web page's "Soft" tag was left out: its cutoff flags nearly everything on some days.
+
 ## Phases
 
 | Phase | Contents | State |

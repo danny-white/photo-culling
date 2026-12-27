@@ -95,6 +95,19 @@ struct CullRejectsTests {
         #expect(Set(rows[1].items.map(\.id)).count == rows[1].items.count)
     }
 
+    /// A scene whose likely rejects were all decided before the pass is not listed again; one
+    /// decided in the pass stays, so it can be undone.
+    @Test func scenesDecidedEarlierAreLeftOut() async {
+        var early = stacks
+        early[0] = stack(0, scene: 0, reject: true, rank: 12, decision: Decision(flag: .reject, state: .draft))
+        let (model, _) = await open(early)
+        model.openRejects()
+        #expect(model.rejectRows.map(\.id) == [lead(2)])
+        model.rejectRow(lead(2))
+        #expect(model.likelyRejectCount == 0 && model.rejectRows.map(\.id) == [lead(2)])
+        #expect(model.rejectRows.first?.canUndo == true)
+    }
+
     @Test func markingAndSparingDecideNothing() async {
         let (model, rig) = await open()
         model.openRejects()
