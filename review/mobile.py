@@ -42,7 +42,7 @@ import previews
 import region_decode
 import search
 import stacks
-from review import decode_memory, gpu_export, raw_render, hdr_render, panorama, scores, waiting
+from review import compare, decode_memory, gpu_export, raw_render, hdr_render, panorama, scores, waiting
 
 log = logging.getLogger(__name__)
 
@@ -2326,6 +2326,61 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
             return None
         finally:
             offline_slots.release()
+
+    pairs = compare.Pairs(cache_dir / "compare", memory.reserve)
+
+    @bp.route("/api/compare/<int:merge_id>/<int:raw_id>")
+    def api_compare(merge_id, raw_id):
+        """An HDR merge and one of its RAWs, developed alike (review/compare.py). warm=1 makes them in the
+        background; otherwise the first request for a pair waits for it, some 10 s."""
+        with contextlib.closing(db_ro()) as con:
+            paths = dict(con.execute("SELECT rowid, path FROM images WHERE rowid IN (?, ?)", (merge_id, raw_id)))
+            merge, raw = Path(paths.get(merge_id, "")), Path(paths.get(raw_id, ""))
+            kind = MERGED_DNG.search(merge.name)
+            if (not kind or kind[1].lower() != "hdr" or raw.parent != merge.parent or MERGED_DNG.search(raw.name)
+                    or raw.suffix.lower() not in stacks.RAW_EXTENSIONS):
+                return jsonify(error="not an HDR and one of its RAWs"), 404
+            try:
+                face = con.execute("SELECT x0, y0, x1, y1 FROM faces WHERE path = ? "
+                                   "ORDER BY (x1 - x0) * (y1 - y0) DESC LIMIT 1", (str(raw),)).fetchone()
+            except sqlite3.OperationalError:        # no faces have been looked for yet
+                face = None
+        try:
+            if request.args.get("warm") == "1":
+                pairs.warm(merge, raw)
+                return "", 202
+            with perf.stage("compare"):
+                key, about = pairs.get(merge, raw)
+        except Exception as e:
+            return decode_failed(pc, merge_id, str(merge), e)
+        spots = {k: about[k] for k in ("highlights", "shadows")}
+        spots["face"] = [round((face[0] + face[2]) / 2, 4), round((face[1] + face[3]) / 2, 4)] if face else None
+        scale = {k: about[k] for k in ("floor", "slope", "range", "map_low", "map_high")}
+        return jsonify(key=key, width=about["width"], height=about["height"], clipped_pct=about["clipped_pct"],
+                       spots=spots, scale=scale)
+
+    @bp.route("/api/compare/<key>/<side>/<what>.jxl")
+    def api_compare_picture(key, side, what):
+        """fit (the whole photo), map (its base map), or crop (x, y, w, h as for /api/crop)."""
+        folder = pairs.named(key)
+        if folder is None or side not in ("raw", "merge") or what not in ("fit", "map", "crop"):
+            return jsonify(error="no such comparison"), 404
+        headers = {"Cache-Control": "private, max-age=604800, immutable"}
+        if what != "crop":
+            return Response((folder / side / f"{what}.jxl").read_bytes(), mimetype="image/jxl", headers=headers)
+        try:
+            x, y = float(request.args["x"]), float(request.args["y"])
+            w, h = (max(64, min(compare.MAX_CROP, int(request.args[k]))) for k in ("w", "h"))
+        except (KeyError, ValueError):
+            return jsonify(error="numeric x, y, w and h are required"), 400
+        if not math.isfinite(x) or not math.isfinite(y):
+            return jsonify(error="x and y must be finite"), 400
+        about = pairs.about(folder)
+        with perf.stage("compare_crop"):
+            data, (left, top) = compare.crop(folder, side, about, x, y, w, h)
+        headers["X-Crop-Box"] = (f"{left},{top},{min(w, about['width'])},{min(h, about['height'])} "
+                                 f"of {about['width']}x{about['height']}")
+        return Response(data, mimetype="image/jxl", headers=headers)
 
     @bp.route("/api/gps-health")
     def api_gps_health():

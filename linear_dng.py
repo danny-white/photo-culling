@@ -50,8 +50,9 @@ def noise_model(iso) -> tuple[float, float]:
     return electrons, (read / electrons) ** 2 + 1.8e-4 ** 2
 
 
-def camera_rgb(raw, neutral, half_size: bool = False, flip: int | None = None) -> np.ndarray:
-    """Demosaic an open rawpy RAW to float32 camera RGB. 0 = black level, 1.0 = sensor clip in every channel.
+def camera_rgb16(raw, neutral, half_size: bool = False, flip: int | None = None) -> tuple[np.ndarray, np.ndarray]:
+    """Demosaic an open rawpy RAW to uint16 camera RGB. Less PEDESTAL and times the scale it comes with, 0 is the
+    black level and 1.0 the sensor's clip point in every channel. Values past 1 have to be cut off.
 
     Demosaicing compares the colours with each other, so it needs white-balanced data. On unbalanced
     data it left teal and pink speckles in foliage that nothing can remove later. The balance is
@@ -80,9 +81,16 @@ def camera_rgb(raw, neutral, half_size: bool = False, flip: int | None = None) -
                           half_size=half_size, no_auto_bright=True, output_bps=16, gamma=(1, 1),
                           output_color=rawpy.ColorSpace.raw, adjust_maximum_thr=0.0,
                           highlight_mode=rawpy.HighlightMode.Ignore, user_flip=flip,
-                          demosaic_algorithm=rawpy.DemosaicAlgorithm.DHT).astype(np.float32)
+                          demosaic_algorithm=rawpy.DemosaicAlgorithm.DHT)
+    return rgb, (1 / share / (65535 - PEDESTAL)).astype(np.float32)
+
+
+def camera_rgb(raw, neutral, half_size: bool = False, flip: int | None = None) -> np.ndarray:
+    """camera_rgb16 as float32: 0 = black level, 1.0 = sensor clip in every channel."""
+    rgb, scale = camera_rgb16(raw, neutral, half_size, flip)
+    rgb = rgb.astype(np.float32)
     rgb -= PEDESTAL
-    rgb *= (1 / share / (65535 - PEDESTAL)).astype(np.float32)
+    rgb *= scale
     return np.minimum(rgb, 1.0, out=rgb)
 
 

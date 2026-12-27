@@ -622,6 +622,27 @@ or failed). Reload the day on completion. Only a successful render replaces
 the staged DNG. Re-stitching changes neither source membership nor cull
 decisions. The ingest worker and review server share `trial_out/mobile/pano-jobs`.
 
+## Comparing an HDR merge with a RAW
+
+For the RAW or merge card. Both sides are developed the same way: the merge's colours, equal brightness, no tone
+curve, full range. The app tones both alike. Works for our merges and Lightroom's.
+
+* `GET /m/api/compare/<merge-id>/<raw-id>` returns `{key, width, height, clipped_pct, spots, scale}`. The first
+  request for a pair takes about 10 s (it is then kept on disk); `?warm=1` starts that in the background and
+  answers 202. 404 unless the two are an HDR and a RAW of the same folder; 415 or 503 when it can't be made.
+  `spots` are places worth a close look, `[x, y]` as fractions or null: `highlights` (detail the merge has where the
+  RAW is clipped), `shadows` (the darkest area with detail) and `face` (the largest). `clipped_pct` is how much
+  of the RAW is clipped.
+* `GET /m/api/compare/<key>/<side>/fit.jxl`, side `raw` or `merge`: 1616 px, 16-bit JPEG XL. The RAW is moved to
+  lie exactly on the merge.
+* `GET /m/api/compare/<key>/<side>/map.jxl`: one channel, the same size. How bright each area is.
+* `GET /m/api/compare/<key>/<side>/crop.jxl?x=&y=&w=&h=`: full resolution, 64 to 1600 px a side, `X-Crop-Box` as for
+  `crop`. The same request gives the same spot on both sides.
+
+The numbers are not colours to show. With `v` = code / 65535, light is `(2^(v * range) - 1) / slope - floor`, linear
+sRGB with white at 1 and highlights above it. The map is `map_low + v * (map_high - map_low)` stops from middle grey
+(0.18). Pictures never change under a key.
+
 ## HDR inspection
 
 An HDR stack with a matched pair has `merged.hdr_value.inspection`. Use its
