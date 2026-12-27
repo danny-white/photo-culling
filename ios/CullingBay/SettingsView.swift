@@ -29,7 +29,6 @@ struct SettingsView: View {
                     } label: {
                         LabeledContent("Server address", value: services.serverURL.absoluteString)
                     }
-                    Text(services.importStatus.lastImportText)
                 } footer: {
                     Text("The photo server on your PC, reached over Tailscale. The PC must be on and in Ubuntu.")
                 }

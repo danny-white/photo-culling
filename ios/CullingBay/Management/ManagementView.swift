@@ -643,7 +643,7 @@ private struct TaskRow: View {
         if lower.contains("fail") || lower.contains("error") {
             return .red
         }
-        if lower.contains("incomplete") || lower.contains("interrupt") || lower.contains("warn") || lower.contains("skip") {
+        if lower.contains("incomplete") || lower.contains("interrupt") || lower.contains("warn") || lower.contains("skip") || lower.contains("stall") {
             return .orange
         }
         if lower.contains("done") || lower.contains("complete") || lower.contains("success") || lower.contains("ok") {
@@ -657,7 +657,7 @@ private struct TaskRow: View {
         if lower.contains("fail") || lower.contains("error") {
             return "xmark.circle.fill"
         }
-        if lower.contains("incomplete") || lower.contains("interrupt") || lower.contains("warn") {
+        if lower.contains("incomplete") || lower.contains("interrupt") || lower.contains("warn") || lower.contains("stall") {
             return "exclamationmark.circle.fill"
         }
         if lower.contains("done") || lower.contains("complete") || lower.contains("success") || lower.contains("ok") {
