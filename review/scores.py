@@ -33,7 +33,8 @@ ROOT = Path(__file__).resolve().parent.parent
 CACHE = Path(__file__).resolve().parent / "cache"
 DEFAULT_DB = ROOT / "trial_out" / "trial.db"
 DEFAULT_ANNO = ROOT / "trial_out" / "annotations.db"
-DEFAULT_MODEL_DIR = Path.home() / "danny-MS-7C37" / "photo-intelligence" / "models"
+# clip/ and heads/, not in git. In the container this is the read-only models mount.
+DEFAULT_MODEL_DIR = Path(__file__).resolve().parents[1] / "models" / "laion"
 
 LAION_MODEL_VERSION = "laion:clip-l14-ava1:v1"
 CLIP_EMBED_VERSION = "clip:ViT-B-32__openai:v1"

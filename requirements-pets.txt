@@ -10,3 +10,5 @@
 ultralytics
 timm
 huggingface_hub
+# review/scores.py (Likely rejects) loads CLIP ViT-L/14 with it, in the ingest image.
+transformers>=5.27,<6

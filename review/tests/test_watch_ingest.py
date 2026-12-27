@@ -549,6 +549,25 @@ class RetryBackoff(WatcherCase):
         self.assertEqual({s["step_total"] for s in steps}, {11})
         self.assertEqual(self.marker_text(d), self.signature(d))
 
+    def test_the_scores_step_uses_the_pets_python_unless_told_otherwise(self):
+        d = self.folder("2026-10-01")
+        (self.root / "review").mkdir(exist_ok=True)
+        (self.root / "review" / "scores.py").write_text("# stub\n")
+        self.assertEqual(self.poll(PETS_PY=self.py).returncode, 0)
+        self.assertIn(f"review/scores.py score --db {self.db} --folder {d}", self.calls())
+        self.assertEqual(self.log_lines("scores skipped for "), [])
+
+    def test_without_the_scores_python_the_step_is_skipped_with_a_log_line(self):
+        d = self.folder("2026-10-01")
+        (self.root / "review").mkdir(exist_ok=True)
+        (self.root / "review" / "scores.py").write_text("# stub\n")
+        gone = self.root / "no-such-venv" / "python"
+        self.assertEqual(self.poll(PETS_PY=self.py, SCORE_PY=gone).returncode, 0)
+        self.assertNotIn("review/scores.py", self.step_names())
+        self.assertEqual(self.log_lines("scores skipped for "),
+                         [f"scores skipped for {d}: no {gone} or review/scores.py"])
+        self.assertEqual(self.marker_text(d), self.signature(d))
+
     def test_a_failed_scores_step_is_logged_and_the_folder_still_finishes(self):
         d = self.folder("2026-10-01")
         (self.root / "review").mkdir(exist_ok=True)

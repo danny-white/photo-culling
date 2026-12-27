@@ -58,7 +58,7 @@ MARKERS=${MARKERS:-$PROJ/trial_out/ingest_markers}     # one file per shoot fold
 LOG=${LOG:-$PROJ/trial_out/ingest_watch.log}
 PY=${PY:-./venv/bin/python}                            # run from $PROJ, so this is the venv's Python
 PETS_PY=${PETS_PY:-./venv-pets/bin/python}             # the venv with torch, for the `pets` step (skipped if absent)
-SCORE_PY=${SCORE_PY:-/home/danny/danny-MS-7C37/photo-intelligence/.venv/bin/python}  # venv with torch + transformers, for `scores` (skipped if absent)
+SCORE_PY=${SCORE_PY:-$PETS_PY}                         # the same venv, for the `scores` step (skipped if absent)
 CHECK_MOUNT=${CHECK_MOUNT:-1}                          # 0 skips both mount guards: for tests only
 STABLE_MINUTES=${STABLE_MINUTES:-15}                   # a folder must be quiet this long before we touch it
 DRY_RUN=${DRY_RUN:-0}                                  # 1: log what would happen, run nothing, write nothing
@@ -507,6 +507,8 @@ for folder in "${todo[@]}"; do
         if ! run_step scores "$SCORE_PY" review/scores.py score --db "$DB" --folder "$folder"; then
             log "scores FAILED for $folder (non-fatal, continuing)"
         fi
+    else
+        log "scores skipped for $folder: no $SCORE_PY or review/scores.py"
     fi
 
     # Best-effort auto HDR + Pano merging (stages 16-bit Linear DNGs into $INBOX/merges and builds
