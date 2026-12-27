@@ -32,6 +32,8 @@ public final class GroupModel {
     public private(set) var ending: Ending?
     /// A write is in flight, so the buttons should wait.
     public private(set) var isWorking = false
+    /// The group went to an existing person (not a new name): says "Added to" rather than "Named".
+    @ObservationIgnored private var addedToExisting = false
 
     @ObservationIgnored private let client: CullingBayClient
     @ObservationIgnored private var generation = 0
@@ -57,6 +59,16 @@ public final class GroupModel {
 
     /// `"Is this Alex?"`
     public var question: String? { maybe.map { "Is this \($0.name)?" } }
+
+    /// What to tell Danny once the group is decided, shown on the next screen: "Named Alex", "Added to
+    /// Alex" or "Hid this group". Nil until it has ended.
+    public var endingNotice: String? {
+        switch ending {
+        case .named(let person): return addedToExisting ? "Added to \(person.name)" : "Named \(person.name)"
+        case .hidden: return "Hid this group"
+        case nil: return nil
+        }
+    }
 
     // MARK: Loading
 
@@ -115,6 +127,7 @@ public final class GroupModel {
     public func add(to person: PersonRef) async -> Bool {
         guard let changed = await write({ try await self.client.addFaces(to: person.id, group: self.key) })
         else { return false }
+        addedToExisting = true
         ending = .named(changed)
         return true
     }

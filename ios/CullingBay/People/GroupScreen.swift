@@ -30,8 +30,8 @@ struct GroupScreen: View {
         .task { await model.load() }
         .onChange(of: model.ending) { _, ending in
             switch ending {
-            case .named(let person): router.replaceTop(with: .person(person.id))
-            case .hidden: router.pop()
+            case .named(let person): router.leaveGroup(key, notice: model.endingNotice, person: person.id)
+            case .hidden: router.leaveGroup(key, notice: model.endingNotice, person: nil)
             case nil: break
             }
         }
@@ -94,9 +94,14 @@ struct GroupScreen: View {
                 .controlSize(.large)
                 .disabled(model.isWorking)
                 .padding(.top, 4)
-                Button("Not someone I know", role: .destructive) { confirmsHide = true }
-                    .font(.subheadline)
-                    .disabled(model.isWorking)
+                HStack(spacing: 32) {
+                    if router.hasNextGroup(after: key) {
+                        Button("Skip") { router.leaveGroup(key, notice: nil, person: nil) }
+                    }
+                    Button("Not someone I know", role: .destructive) { confirmsHide = true }
+                }
+                .font(.subheadline)
+                .disabled(model.isWorking)
             }
             if !model.message.isEmpty {
                 Text(model.message)

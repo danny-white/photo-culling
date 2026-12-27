@@ -10,6 +10,8 @@ struct PersonToast: Identifiable {
     let text: String
     /// Nil for a toast with nothing to undo.
     let undo: (() -> Void)?
+    /// What the button says; Undo unless the toast offers something else (See photos).
+    var actionTitle = "Undo"
 }
 
 /// Shows a `PersonToast`. It goes after about 4 s, or on a tap; one with Undo stays while VoiceOver is
@@ -29,7 +31,7 @@ struct PersonToastView: View {
                         .foregroundStyle(.primary)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     if let undo = toast.undo {
-                        Button("Undo") {
+                        Button(toast.actionTitle) {
                             dismiss()
                             undo()
                         }
