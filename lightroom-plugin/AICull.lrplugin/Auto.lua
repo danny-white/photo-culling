@@ -55,22 +55,23 @@ end
 
 -- Ask to run. Returns { run = true, job_id, token }, { run = false, busy = boolean }, or nil when no
 -- agent answered.
-function M.ask()
+function M.ask(kind)
     local token = agentToken()
     if not token then return nil end
     local ok, response, headers = LrTasks.pcall(function()
         return LrHttp.post(string.format('http://127.0.0.1:%d/internal/auto-begin', M.PORT),
-            JsonEncode.encode({ version = Core.VERSION, catalog_path = LrApplication.activeCatalog():getPath() }),
+            JsonEncode.encode({ kind = kind, version = Core.VERSION, catalog_path = LrApplication.activeCatalog():getPath() }),
             { { field = 'Content-Type', value = 'application/json' }, { field = 'X-Plugin-Token', value = token } },
             'POST', 10)
     end)
     if not ok or type(response) ~= 'string' or not headers or tonumber(headers.status) ~= 200 then return nil end
+    local track = response:find('"mirror_tracking":%s*true') ~= nil
     if response:find('"run":%s*true') then
         local job, jobToken = response:match('"job_id":%s*"([%w_%-]+)"'), response:match('"token":%s*"([%w_%-]+)"')
-        if job and jobToken then return { run = true, job_id = job, token = jobToken } end
+        if job and jobToken then return { run = true, job_id = job, token = jobToken, track = track } end
         return nil
     end
-    return { run = false, busy = response:find('"busy":%s*true') ~= nil }
+    return { run = false, track = track, busy = response:find('"busy":%s*true') ~= nil }
 end
 
 -- A quick sync reports only the shoots it touched. So that what Danny flags in Lightroom itself still
@@ -94,7 +95,20 @@ function M.tick(Sync, Mirror)
         M.sendFlags(Sync)
     end
     if LrPrefs.prefsForPlugin().mirrorAuto and not (answer and answer.busy) then
-        Mirror.run(Sync, { interactive = false })
+        -- With the new agent, take the job lock again after the cull and report this separate task.
+        if answer and answer.track then
+            local grant = M.ask('mirror')
+            if not (grant and grant.run) then return end
+            local ok, result = LrTasks.pcall(function() return Mirror.run(Sync, { interactive = false }) end)
+            local event = ok and result.ok and not result.queued and 'completed' or 'failed'
+            local summary = ok and Mirror.summary(result) or tostring(result)
+            LrHttp.post(string.format('http://127.0.0.1:%d/internal/plugin-event', M.PORT),
+                JsonEncode.encode({ event = event, job_id = grant.job_id, summary = summary }),
+                { { field = 'Content-Type', value = 'application/json' },
+                  { field = 'X-Plugin-Token', value = grant.token } }, 'POST', 10)
+        else
+            Mirror.run(Sync, { interactive = false })
+        end
     end
 end
 
