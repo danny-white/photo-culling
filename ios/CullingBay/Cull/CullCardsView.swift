@@ -168,14 +168,18 @@ struct CullCardsView: View {
         VStack(spacing: 0) {
             cardsHeader
             CullProgressBar(fraction: session.progressFraction)
-            HStack(spacing: 0) {
+            // At large text the goal wraps and the link goes under it, so neither is cut short.
+            let goalLayout = typeSize.isAccessibilitySize
+                ? AnyLayout(VStackLayout(alignment: .leading, spacing: 0)) : AnyLayout(HStackLayout(spacing: 0))
+            goalLayout {
                 if let bar = session.budgetBar {
                     CullBudgetBarView(bar: bar) { session.explainGoal() }
-                } else {
+                } else if !typeSize.isAccessibilitySize {
                     Spacer(minLength: 0)
                 }
                 if let link = session.likelyRejectsLink { likelyRejects(link) }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             CullOfflineBanner(queue: session.queue)
         }
         .transition(.opacity)
@@ -597,6 +601,7 @@ struct CullProgressBar: View {
 /// `Kept 4 of 5`, with a bar that fills as stacks are kept and turns amber over the goal. A tap
 /// says what the goal is based on, in a toast; it decides nothing.
 struct CullBudgetBarView: View {
+    @Environment(\.dynamicTypeSize) private var typeSize
     let bar: CullBudgetBar
     let onExplain: () -> Void
 
@@ -611,12 +616,18 @@ struct CullBudgetBarView: View {
     }
 
     private var content: some View {
-        HStack(spacing: 10) {
+        // At large text the words wrap whole and the bar goes under them.
+        let layout = typeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4)) : AnyLayout(HStackLayout(spacing: 10))
+        return layout {
             Text(bar.text)
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(bar.isOver ? Color.yellow : Color.primary)
-                .lineLimit(1)
+                .lineLimit(typeSize.isAccessibilitySize ? nil : 1)
                 .minimumScaleFactor(0.8)
+                .fixedSize(horizontal: false, vertical: true)
+                .multilineTextAlignment(.leading)
+                .layoutPriority(1)
             GeometryReader { geometry in
                 ZStack(alignment: .leading) {
                     Capsule().fill(Color.white.opacity(0.2))
