@@ -176,6 +176,18 @@ class Routes(unittest.TestCase):
         self.assertEqual(got["spots"], {"highlights": [.1, .2], "shadows": None, "face": None})
         self.assertEqual(got["scale"], {"floor": 1, "slope": 2, "range": 3, "map_low": -10, "map_high": 6})
 
+    def test_the_face_is_a_persons(self):
+        import photo_cull as pc
+        for version, box, score in ((pc.PET_VERSION, (.1, .1, .9, .9), .95), (pc.FACE_VERSION, (.5, .5, .7, .7), .6),
+                                    (pc.FACE_VERSION, (.2, .3, .3, .4), .9), (pc.FACE_VERSION, (.8, .8, .85, .85), .9)):
+            self.w.con.execute("INSERT INTO faces(path, face_version, x0, y0, x1, y1, score) VALUES(?,?,?,?,?,?,?)",
+                               (f"{FOLDER}/a.ARW", version, *box, score))
+        self.w.commit()
+        about = dict.fromkeys(("width", "height", "clipped_pct", "highlights", "shadows", "floor", "slope", "range",
+                               "map_low", "map_high"))
+        with mock.patch.object(compare.Pairs, "get", return_value=("k" * 24, about)):
+            self.assertEqual(self.ask("a-HDR.dng", "a.ARW").get_json()["spots"]["face"], [.25, .35])
+
     def test_warm_answers_at_once(self):
         with mock.patch.object(compare.Pairs, "warm") as warm:
             self.assertEqual(self.ask("a-HDR.dng", "a.ARW", "?warm=1").status_code, 202)

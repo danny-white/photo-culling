@@ -2341,8 +2341,10 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
                     or raw.suffix.lower() not in stacks.RAW_EXTENSIONS):
                 return jsonify(error="not an HDR and one of its RAWs"), 404
             try:
-                face = con.execute("SELECT x0, y0, x1, y1 FROM faces WHERE path = ? "
-                                   "ORDER BY (x1 - x0) * (y1 - y0) DESC LIMIT 1", (str(raw),)).fetchone()
+                # Pets are in this table too, as whole bodies, and a dog's face can pass for a doubtful one.
+                face = con.execute("SELECT x0, y0, x1, y1 FROM faces WHERE path = ? AND face_version = ? "
+                                   "ORDER BY score >= 0.75 DESC, (x1 - x0) * (y1 - y0) DESC LIMIT 1",
+                                   (str(raw), pc.FACE_VERSION)).fetchone()
             except sqlite3.OperationalError:        # no faces have been looked for yet
                 face = None
         try:

@@ -631,7 +631,7 @@ curve, full range. The app tones both alike. Works for our merges and Lightroom'
   request for a pair takes about 10 s (it is then kept on disk); `?warm=1` starts that in the background and
   answers 202. 404 unless the two are an HDR and a RAW of the same folder; 415 or 503 when it can't be made.
   `spots` are places worth a close look, `[x, y]` as fractions or null: `highlights` (detail the merge has where the
-  RAW is clipped), `shadows` (the darkest area with detail) and `face` (the largest). `clipped_pct` is how much
+  RAW is clipped), `shadows` (the darkest area with detail) and `face` (the largest one of a person). `clipped_pct` is how much
   of the RAW is clipped.
 * `GET /m/api/compare/<key>/<side>/fit.jxl`, side `raw` or `merge`: 1616 px, 16-bit JPEG XL. The RAW is moved to
   lie exactly on the merge.
