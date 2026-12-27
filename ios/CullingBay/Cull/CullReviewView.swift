@@ -407,8 +407,6 @@ struct CullReviewView: View {
     }
 
     private func reviewFooter(_ summary: CullSummary) -> some View {
-        let layout = typeSize.isAccessibilitySize
-            ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout(spacing: 8))
         // With nothing to send, the way to the stacks left is the main button. With something
         // to send, Send stays the main button and the way to them is the row above it.
         let goesToOpen = summary.goToOpenLabel != nil && !summary.canSend
@@ -427,10 +425,9 @@ struct CullReviewView: View {
                     router.replaceCurrent(with: next.day, services: services)
                 }
             }
-            layout {
-                Button("Back to days") { dismiss() }
-                    .buttonStyle(CullFooterStyle(isPrimary: false))
-                refreshButton
+            // At large text the main button has the row to itself and the other two share the one
+            // below it, so the three take two rows rather than three.
+            let main = Group {
                 if goesToOpen, let label = summary.goToOpenLabel {
                     Button(label) { session.goToFirstOpen() }
                         .buttonStyle(CullFooterStyle(isPrimary: true))
@@ -451,6 +448,23 @@ struct CullReviewView: View {
                     .buttonStyle(CullFooterStyle(isPrimary: true))
                     .disabled(!summary.canSend || session.isSending)
                     .accessibilityLabel(session.isSending ? "Sending" : summary.sendLabel)
+                }
+            }
+            let back = Button("Back to days") { dismiss() }
+                .buttonStyle(CullFooterStyle(isPrimary: false))
+            if typeSize.isAccessibilitySize {
+                VStack(spacing: 8) {
+                    main
+                    HStack(spacing: 8) {
+                        back
+                        refreshButton
+                    }
+                }
+            } else {
+                HStack(spacing: 8) {
+                    back
+                    refreshButton
+                    main
                 }
             }
         }
