@@ -59,6 +59,7 @@ targets:
           - processing
         BGTaskSchedulerPermittedIdentifiers:
           - co.dannywhite.cullingbay.highlights-sync
+          - co.dannywhite.cullingbay.workflow-refresh
         UILaunchScreen: {}
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait

@@ -204,3 +204,15 @@ To try source updates, add http://100.82.57.4:8000/m/ios/source.json in SideStor
 SideStore may refuse a plain-HTTP source; check this on the phone. Check installation,
 launching, and update detection after a later build too. The source uses the latest build's
 version and build number; older kept files remain linked from the download page.
+
+## Management
+
+Settings → Management uses the mini PC's Photo Workflow over Tailscale independently of the PC photo server.
+Publish is manual. Taildrop normally checks every 30 seconds and the mini PC reader starts on insertion.
+Import SD Card on the Mac is a separate manual action. The automatic Lightroom loop must be installed
+and enabled on the Mac. Larger changes still ask for approval. An uncertain response never replays a write.
+
+Turn on Card and import alerts in Management and allow iPhone notifications. The app checks while active
+and schedules an iOS app refresh while away. Background scheduling is opportunistic. Check the time and
+reader on each alert. Keep the card until backed up. Use -CBStartTab management -CBReadOnly 1 in the
+simulator to inspect the screen without sending actions.

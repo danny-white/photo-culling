@@ -13,31 +13,21 @@ struct RootView: View {
         ? Tab.highlights : LaunchOptions.startsOnPeople
         ? Tab.people : LaunchOptions.startsOnPractice
         ? Tab.practice : LaunchOptions.startsOnCull ? Tab.cull : Tab.gallery
+    @AppStorage(WorkflowNotifications.enabledKey) private var alertsEnabled = false
     @State private var linkedCullDay: String?
 
     var body: some View {
         @Bindable var services = services
-        let importStatus = services.importStatus
-        let canMonitorImport = scenePhase == .active && services.link.isOnline
-        VStack(spacing: 0) {
-            // Reserve a row so the banner cannot cover the tabs' navigation bars.
-            if let banner = importStatus.banner {
-                Label(banner, systemImage: "square.and.arrow.down")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 5)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity)
-                    .background(.thinMaterial)
-            }
-            tabs
+        tabs
+        .task(id: scenePhase == .active && alertsEnabled) {
+            if scenePhase == .active && alertsEnabled { await WorkflowNotifications.shared.monitor() }
         }
-        .task(id: canMonitorImport ? ObjectIdentifier(importStatus) : nil) {
-            if canMonitorImport { await importStatus.monitor() }
+        .onChange(of: WorkflowNotifications.shared.openManagement, initial: true) { _, open in
+            if open { services.showsSettings = true }
         }
-        .sheet(isPresented: $services.showsSettings) {
+        .sheet(isPresented: $services.showsSettings, onDismiss: {
+            WorkflowNotifications.shared.openManagement = false
+        }) {
             SettingsView()
         }
         .onOpenURL { url in

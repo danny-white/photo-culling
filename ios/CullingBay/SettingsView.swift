@@ -15,15 +15,20 @@ struct SettingsView: View {
     @AppStorage(HighlightsPreferences.autoSyncToPhotosKey) private var highlightsAutoSyncToPhotos = false
 
     var body: some View {
+        @Bindable var notifications = WorkflowNotifications.shared
         NavigationStack {
             Form {
+                Section {
+                    Button { notifications.openManagement = true } label: {
+                        Label("Management", systemImage: "slider.horizontal.3")
+                    }
+                }
                 Section {
                     NavigationLink {
                         ServerAddressView(url: services.serverURL)
                     } label: {
                         LabeledContent("Server address", value: services.serverURL.absoluteString)
                     }
-                    Text(services.importStatus.lastImportText)
                 } footer: {
                     Text("The photo server on your PC, reached over Tailscale. The PC must be on and in Ubuntu.")
                 }
@@ -44,6 +49,7 @@ struct SettingsView: View {
                     }
                 }
             }
+            .navigationDestination(isPresented: $notifications.openManagement) { ManagementView() }
             // Offline settings apply at once, like the AF switch: each one syncs again, after a pause.
             .onChange(of: offlineEnabled) { services.offline.settingsChanged() }
             .onChange(of: offlineLimit) { services.offline.settingsChanged() }

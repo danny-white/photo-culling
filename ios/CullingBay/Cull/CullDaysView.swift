@@ -8,16 +8,13 @@ struct CullDaysView: View {
 
     private var model: CullDaysModel { services.cullDays }
     @AppStorage(CullPreferences.daysGrouping) private var groupingRaw = CullDaysModel.Grouping.date.rawValue
+    @State private var selectedFilter: CullDaysModel.DaysFilter = .all
     @State private var sendAll: CullSendAllLaunch?
     @State private var openingSendAll = false
     /// The row a day was opened from, so the list can come back to it (see `scrollBack`).
     @State private var openedFrom: OpenedFrom?
     @State private var openPlaces: Set<String> = []
     @State private var initializedPlaces = false
-    @State private var showAllFavorites = false
-    @State private var showAllStarted = false
-    @State private var showAllNearlyDone = false
-    private let previewCount = 3
 
     private var grouping: CullDaysModel.Grouping {
         CullDaysModel.Grouping(rawValue: groupingRaw) ?? .date
@@ -51,12 +48,6 @@ struct CullDaysView: View {
                     if showsUnreachable {
                         UnreachableBanner(hasSavedDays: OfflinePreferences.isEnabled)
                     }
-                    if days.phase == .loaded {
-                        Toggle("Show completed cull days", isOn: $days.showCompleted)
-                            .font(.subheadline)
-                            .padding(.horizontal, 4)
-                            .frame(minHeight: 44)
-                    }
                     content(proxy: proxy)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -74,10 +65,42 @@ struct CullDaysView: View {
                     openPlaces = Set(days.places.prefix(3).map(\.name))
                     initializedPlaces = true
                 }
+                reconcileFilter()
                 await scrollBack(proxy)
                 if LaunchOptions.openSendAll && sendAll == nil { openSendAll() }
             }
             .task { await services.people.load() }
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button { services.showsSettings = true } label: {
+                        Label("Settings", systemImage: "gearshape")
+                    }
+                }
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Picker("Group by", selection: $groupingRaw) {
+                        Text("Date").tag(CullDaysModel.Grouping.date.rawValue)
+                        Text("Place").tag(CullDaysModel.Grouping.place.rawValue)
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(width: 118)
+
+                    Menu {
+                        Toggle("Show completed days", isOn: $days.showCompleted)
+                        if grouping == .date && selectedFilter == .all && model.years.count > 1 {
+                            Menu("Jump to year") {
+                                ForEach(model.years) { year in
+                                    Button(year.year) {
+                                        jumpToYear(year.year, proxy: proxy)
+                                    }
+                                }
+                            }
+                        }
+                    } label: {
+                        Image(systemName: days.showCompleted ? "ellipsis.circle.fill" : "ellipsis.circle")
+                            .accessibilityLabel("Display options")
+                    }
+                }
+            }
         }
         .navigationTitle("Days")
         .searchable(
@@ -86,21 +109,6 @@ struct CullDaysView: View {
         .searchSuggestions {
             ForEach(NameSuggestions.completions(for: days.searchText, names: services.people.people.map(\.name)), id: \.self) { s in
                 Text(s).searchCompletion(s)
-            }
-        }
-        .toolbar {
-            ToolbarItem(placement: .topBarLeading) {
-                Button { services.showsSettings = true } label: {
-                    Label("Settings", systemImage: "gearshape")
-                }
-            }
-            ToolbarItem(placement: .topBarTrailing) {
-                Picker("Group by", selection: $groupingRaw) {
-                    Text("Date").tag(CullDaysModel.Grouping.date.rawValue)
-                    Text("Place").tag(CullDaysModel.Grouping.place.rawValue)
-                }
-                .pickerStyle(.segmented)
-                .frame(width: 128)
             }
         }
         .onChange(of: router.dismissModalsToken) { _, _ in
@@ -112,12 +120,28 @@ struct CullDaysView: View {
                 initializedPlaces = true
             }
         }
+        .onChange(of: days.availableFilters) { _, _ in
+            reconcileFilter()
+        }
         .sheet(item: $sendAll) { launch in
             CullSendAllView(model: launch.model, onSent: {
                 await services.cullDays.refresh()
                 // What was sent no longer needs keeping, which may make room for other days.
                 services.offline.sync()
             })
+        }
+    }
+
+    private func reconcileFilter() {
+        if selectedFilter != .all && !model.availableFilters.contains(selectedFilter) {
+            selectedFilter = .all
+        }
+    }
+
+    private func jumpToYear(_ year: String, proxy: ScrollViewProxy) {
+        withAnimation(.easeInOut(duration: 0.25)) {
+            model.openYear(year)
+            proxy.scrollTo(YearHeaderID(year: year), anchor: .top)
         }
     }
 
@@ -130,9 +154,9 @@ struct CullDaysView: View {
 
     // MARK: Coming back
 
-    /// Back from a day, culling may have moved its row (into In progress, or out of it when the
-    /// day is finished) while the list kept its old offset, so the day is off screen. Take the
-    /// list to the row's new place; a row that did not move leaves the list as it was.
+    /// Back from a day, culling may have moved its row out of its queue while the list kept its old
+    /// offset. Keep the position if the row is still in the active view; otherwise return to top or
+    /// its year row when viewing All.
     private func scrollBack(_ proxy: ScrollViewProxy) async {
         guard let from = openedFrom else { return }
         openedFrom = nil
@@ -143,46 +167,62 @@ struct CullDaysView: View {
         case .stay: break
         case .top: proxy.scrollTo(Self.topID, anchor: .top)
         case .row(let section):
-            if section == .inProgress && !model.inProgress.prefix(previewCount).contains(where: { $0.id == from.day }) {
-                showAllStarted = true
-                await Task.yield()
+            if selectedFilter == .all {
+                if case .year = section {
+                    proxy.scrollTo(RowID(section: section, day: from.day), anchor: .center)
+                } else {
+                    let year = String(from.day.prefix(4))
+                    if model.isYearOpen(year) {
+                        proxy.scrollTo(RowID(section: .year(year), day: from.day), anchor: .center)
+                    } else {
+                        proxy.scrollTo(Self.topID, anchor: .top)
+                    }
+                }
+            } else {
+                proxy.scrollTo(Self.topID, anchor: .top)
             }
-            proxy.scrollTo(RowID(section: section, day: from.day), anchor: .center)
         }
     }
 
     // MARK: Send all
 
-    /// Send to Lightroom for every day with decisions not yet sent; shown when there are some.
+    /// Compact single-line Send to Lightroom bar shown when decisions are waiting to be sent.
     @ViewBuilder
     private var sendAllRow: some View {
         let waiting = model.unsentDays
         if !waiting.isEmpty {
             Button { openSendAll() } label: {
-                HStack(spacing: 12) {
+                HStack(spacing: 10) {
                     Image(systemName: "paperplane.fill")
-                        .font(.title3)
+                        .font(.subheadline)
                         .foregroundStyle(Color.accentColor)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Send to Lightroom").font(.subheadline.weight(.semibold))
-                        Text("\(waiting.count) day" + (waiting.count == 1 ? "" : "s") + " with decisions not sent yet")
-                            .font(.caption)
+                    HStack(spacing: 5) {
+                        Text("Send to Lightroom")
+                            .font(.subheadline.weight(.semibold))
+                        Text("· \(waiting.count) day" + (waiting.count == 1 ? "" : "s") + " ready")
+                            .font(.caption.weight(.medium))
                             .foregroundStyle(.secondary)
                     }
+                    .lineLimit(1)
                     Spacer(minLength: 0)
                     if openingSendAll {
                         ProgressView()
+                            .controlSize(.small)
                     } else {
-                        Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(.tertiary)
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.tertiary)
                     }
                 }
-                .padding(12)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .frame(minHeight: 44)
                 .background(CullStyle.panel, in: RoundedRectangle(cornerRadius: 12))
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .disabled(openingSendAll)
-            .padding(.top, 8)
+            .padding(.bottom, 8)
         }
     }
 
@@ -233,84 +273,112 @@ struct CullDaysView: View {
                 .foregroundStyle(.secondary)
                 .padding(.vertical, 6)
         }
-        if grouping == .date && model.years.count > 1 {
-            yearJumpBar(proxy: proxy)
-        }
+        filterChipBar
         sendAllRow
-        preview("Favorites", model.favorites, in: .favorites, expanded: $showAllFavorites)
-        preview("Nearly done", model.nearlyDone, in: .nearlyDone, expanded: $showAllNearlyDone)
-        preview("In progress", model.inProgress, in: .inProgress, expanded: $showAllStarted)
-        if grouping == .date {
-            if !model.onThisDay.isEmpty {
-                sectionLabel("On this day · earlier years")
-                rows(model.onThisDay, in: .onThisDay)
+
+        if selectedFilter == .all {
+            if grouping == .date {
+                ForEach(Array(model.years.enumerated()), id: \.element.id) { index, year in
+                    yearSection(year, isFirst: index == 0, proxy: proxy)
+                }
+            } else {
+                ForEach(model.places) { group in
+                    placeSection(group)
+                }
             }
-            ForEach(model.years) { year in
-                yearSection(year)
+            if model.years.isEmpty && model.places.isEmpty {
+                Text(model.showCompleted ? "No days found." : "No unfinished days.")
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 60)
             }
         } else {
-            ForEach(model.places) { group in
-                placeSection(group)
+            let filtered = model.rows(for: selectedFilter)
+            sectionLabel(filterHeading(selectedFilter, count: filtered.count))
+            if filtered.isEmpty {
+                Text("No days in this view.")
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 40)
+            } else {
+                rows(filtered, in: listSection(for: selectedFilter))
             }
         }
-        if model.inProgress.isEmpty && model.onThisDay.isEmpty && model.years.isEmpty && model.places.isEmpty {
-            Text(model.showCompleted ? "No days found." : "No unfinished days.")
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity)
-                .padding(.top, 60)
-        }
     }
+
+    // MARK: Filter chips
 
     @ViewBuilder
-    private func preview(
-        _ title: String, _ items: [CullDayRow], in section: CullDaysModel.ListSection, expanded: Binding<Bool>
-    ) -> some View {
-        if !items.isEmpty {
-            HStack(alignment: .firstTextBaseline) {
-                sectionLabel("\(title) · \(items.count)")
-                Spacer()
-                if items.count > previewCount {
-                    Button(expanded.wrappedValue ? "Show less" : "Show all") {
-                        expanded.wrappedValue.toggle()
+    private var filterChipBar: some View {
+        let filters = model.availableFilters
+        if filters.count > 1 {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 7) {
+                    ForEach(filters) { filter in
+                        let isSelected = selectedFilter == filter
+                        Button {
+                            selectedFilter = filter
+                        } label: {
+                            HStack(spacing: 5) {
+                                Text(filterTitle(filter))
+                                    .font(.caption.weight(.semibold))
+                                if let count = model.count(for: filter) {
+                                    Text("\(count)")
+                                        .font(.caption2.weight(.bold))
+                                        .monospacedDigit()
+                                        .foregroundStyle(isSelected ? Color.white.opacity(0.85) : Color.secondary)
+                                }
+                            }
+                            .foregroundStyle(isSelected ? Color.white : Color.primary)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .frame(minHeight: 36)
+                            .background(
+                                isSelected ? Color.accentColor : Color(.secondarySystemBackground),
+                                in: Capsule()
+                            )
+                            .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
                     }
-                    .font(.subheadline.weight(.medium))
-                    .frame(minHeight: 44)
-                    .accessibilityLabel((expanded.wrappedValue ? "Show fewer " : "Show all ") + title.lowercased())
                 }
+                .padding(.top, 2)
+                .padding(.bottom, 8)
             }
-            rows(expanded.wrappedValue ? items : Array(items.prefix(previewCount)), in: section)
         }
     }
 
-    private func yearJumpBar(proxy: ScrollViewProxy) -> some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
-                ForEach(model.years) { year in
-                    let isOpen = model.isYearOpen(year.year)
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.25)) {
-                            model.openYear(year.year)
-                            proxy.scrollTo(YearHeaderID(year: year.year), anchor: .top)
-                        }
-                    } label: {
-                        Text(year.year)
-                            .font(.caption.weight(.semibold))
-                            .monospacedDigit()
-                            .foregroundStyle(isOpen ? Color.white : Color.primary)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(
-                                isOpen ? Color.accentColor : Color(.secondarySystemBackground),
-                                in: Capsule()
-                            )
-                            .frame(minHeight: 36)
-                            .contentShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Jump to \(year.year)")
-                }
-            }
-            .padding(.vertical, 6)
+    private func filterTitle(_ filter: CullDaysModel.DaysFilter) -> String {
+        switch filter {
+        case .all: "All"
+        case .inProgress: "In progress"
+        case .nearlyDone: "Nearly done"
+        case .favorites: "Favorites"
+        case .onThisDay: "On this day"
+        case .completed: "Completed"
+        }
+    }
+
+    private func filterHeading(_ filter: CullDaysModel.DaysFilter, count: Int) -> String {
+        switch filter {
+        case .all: "All days"
+        case .inProgress: "In progress · \(count)"
+        case .nearlyDone: "Nearly done · \(count)"
+        case .favorites: "Favorites · \(count)"
+        case .onThisDay: "On this day · earlier years"
+        case .completed: "Completed · \(count)"
+        }
+    }
+
+    private func listSection(for filter: CullDaysModel.DaysFilter) -> CullDaysModel.ListSection? {
+        switch filter {
+        case .all: nil
+        case .inProgress: .inProgress
+        case .nearlyDone: .nearlyDone
+        case .favorites: .favorites
+        case .onThisDay: .onThisDay
+        case .completed: .completed
         }
     }
 
@@ -382,26 +450,54 @@ struct CullDaysView: View {
 
     // MARK: Years, months, days
 
-    private func yearSection(_ year: CullYear) -> some View {
+    private func yearSection(_ year: CullYear, isFirst: Bool, proxy: ScrollViewProxy) -> some View {
         let open = model.isYearOpen(year.year)
         return VStack(alignment: .leading, spacing: 0) {
-            Button {
-                withAnimation(.easeInOut(duration: 0.2)) { model.toggleYear(year.year) }
-            } label: {
-                HStack(alignment: .firstTextBaseline, spacing: 10) {
-                    Text(year.year).font(.title.weight(.heavy)).monospacedDigit()
-                    Text(year.subtitle)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                    Spacer(minLength: 0)
-                    Image(systemName: open ? "minus" : "plus").foregroundStyle(.secondary)
+            HStack(alignment: .center, spacing: 8) {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.2)) { model.toggleYear(year.year) }
+                } label: {
+                    HStack(alignment: .firstTextBaseline, spacing: 10) {
+                        Text(year.year).font(.title.weight(.heavy)).monospacedDigit()
+                        Text(year.subtitle)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
+                        if !(isFirst && model.years.count > 1) {
+                            Image(systemName: open ? "minus" : "plus").foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.vertical, 8)
+                    .contentShape(Rectangle())
                 }
-                .padding(.vertical, 10)
-                .contentShape(Rectangle())
+                .buttonStyle(.plain)
+                .accessibilityValue(open ? "Open" : "Closed")
+
+                if isFirst && model.years.count > 1 {
+                    Menu {
+                        ForEach(model.years) { item in
+                            Button {
+                                jumpToYear(item.year, proxy: proxy)
+                            } label: {
+                                Text("\(item.year) · \(item.subtitle)")
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text("Years")
+                            Image(systemName: "chevron.down")
+                                .font(.caption2.weight(.bold))
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Color.accentColor)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color(.secondarySystemBackground), in: Capsule())
+                    }
+                    .accessibilityLabel("Jump to year")
+                }
             }
-            .buttonStyle(.plain)
-            .accessibilityValue(open ? "Open" : "Closed")
             .id(YearHeaderID(year: year.year))
             Divider()
             if open {
@@ -439,8 +535,8 @@ struct CullDaysView: View {
             .textCase(.uppercase)
             .tracking(0.8)
             .foregroundStyle(.secondary)
-            .padding(.top, 16)
-            .padding(.bottom, 8)
+            .padding(.top, 12)
+            .padding(.bottom, 6)
             .padding(.horizontal, 4)
             .accessibilityAddTraits(.isHeader)
     }

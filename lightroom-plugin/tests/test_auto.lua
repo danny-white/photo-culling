@@ -177,6 +177,13 @@ eq('Passport away: reported', tick(RUN), 'accepted,failed')
 F.drive.mounted = true
 eq('never a dialog', #F.dialog.messages + #F.dialog.confirms, 0)
 
+prefs.mirrorAuto = true
+local tracked = RUN:gsub('{', '{"mirror_tracking":true,', 1)
+tick(tracked)
+eq('mirror gets a separate grant', #asked, 2)
+eq('second grant is for mirror', asked[2].body:find('"kind":"mirror"', 1, true) ~= nil, true)
+eq('mirror reports back', events[#events], 'completed')
+
 local info = dofile('lightroom-plugin/AICull.lrplugin/Info.lua')
 eq('the running and the installed version are the same number', Core.VERSION,
     string.format('%d.%d.%d', info.VERSION.major, info.VERSION.minor, info.VERSION.revision))

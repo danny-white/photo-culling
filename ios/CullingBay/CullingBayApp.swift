@@ -6,6 +6,8 @@ struct CullingBayApp: App {
     @State private var services = AppServices()
     @Environment(\.scenePhase) private var scenePhase
 
+    init() { WorkflowNotifications.shared.register() }
+
     var body: some Scene {
         WindowGroup {
             RootView()
@@ -24,6 +26,7 @@ struct CullingBayApp: App {
                         services.highlightsPhotosSync.cancel()
                         services.link.setActive(false)
                         HighlightsBackgroundSync.scheduleIfNeeded()
+                        WorkflowNotifications.shared.schedule()
                     }
                     // Back at the front, the PC is probed again. A tap that failed while the app was
                     // away is tried at once, not after the 4 s wait.

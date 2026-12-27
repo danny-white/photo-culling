@@ -661,6 +661,34 @@ struct CullDaysModelTests {
         #expect(model.returnTarget(for: "2025/2025-03-03", openedFrom: .inProgress) == .top)
         #expect(model.returnTarget(for: "2024/2024-01-01", openedFrom: .year("2024")) == .top)
     }
+
+    @Test func filterChipsExposeOnlyPopulatedQueuesAndCompletedDays() async {
+        let fresh = listDay("2026-10-17")
+        let near = Day(
+            day: "2026/2026-10-12", folder: "2026-10-12", date: "2026-10-12",
+            frames: 40, stacks: 20, thumbs: [1], lastTs: 1_700_000_000, place: nil, places: [],
+            gpsFrames: 0, summary: nil, decided: 36, sent: 0, landed: 0,
+            conflicts: 0, lrDone: 0, finished: false, sentAt: nil, openStacks: 2)
+        let done = listDay("2026-10-01", decided: 80, finished: true)
+        let old = listDay("2025-10-16")
+        let (model, _) = makeModel([fresh, near, done, old])
+        await model.load()
+        model.toggleFavorite(fresh.id)
+
+        #expect(model.availableFilters == [.all, .inProgress, .nearlyDone, .favorites, .onThisDay, .completed])
+        #expect(model.count(for: .all) == nil)
+        #expect(model.rows(for: .inProgress).map(\.id) == [near.id])
+        #expect(model.rows(for: .nearlyDone).map(\.id) == [near.id])
+        #expect(model.rows(for: .favorites).map(\.id) == [fresh.id])
+        #expect(model.rows(for: .onThisDay).map(\.id) == [old.id])
+        #expect(model.rows(for: .completed).map(\.id) == [done.id])
+        #expect(model.returnTarget(for: done.id, openedFrom: .completed) == .stay)
+
+        // When no days match a queue, that chip is omitted.
+        let (minimal, _) = makeModel([fresh])
+        await minimal.load()
+        #expect(minimal.availableFilters == [.all])
+    }
 }
 
 func listDay(
