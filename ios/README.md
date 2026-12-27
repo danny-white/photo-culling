@@ -80,6 +80,15 @@ Tap the heart beside a day to add or remove it. Favorites appear above In progre
 Show completed cull days applies to Favorites, date and place groups, and search. The phone
 remembers both choices. Hidden days with drafts still appear in Send to Lightroom.
 
+Cull progress counts decided stacks across Lightroom and Culling Bay. Completed days show
+a full bar. For mixed days, the server's open stack count already accounts for overlap.
+The orange part estimates pending phone work until the PC confirms it. In progress includes
+both apps and those days also remain in their date and place groups.
+
+Review counts individual photos from both apps. A stack with a pick may still contain
+unflagged frames. LR marks a manual Lightroom decision. Sync and reset use only Culling Bay
+decisions, and protected Lightroom flags stay editable in Lightroom.
+
 Keep days on this phone skips completed days even when pinned. Among unfinished days, Always
 keep comes first, then favorites, other started days and finally untouched days. Never overrides
 a heart. A successful online sync removes downloads outside the plan. The write queue is separate.

@@ -142,22 +142,24 @@ struct CullPickerModelTests {
         #expect(p.frames[0].badges.isEmpty && p.frames[0].mark == nil && !p.frames[0].isSharpest)
         #expect(p.frames[1].badges == [CullBadge(text: "Sharpest", style: .hint), CullBadge(text: "Dark", style: .measured)])
         #expect(p.frames[1].isSharpest)
-        #expect(p.frames[2].mark?.text == "Picked in Lightroom")
+        #expect(p.frames[2].mark?.text == "Kept · LR")
+        #expect(p.selected == [103])
+        #expect(model.decisions.isEmpty)
         #expect(p.title == "Burst of 3" && p.subtitle == "Tick the keepers")
         #expect(p.note.hasPrefix("A dot marks the sharpest frame."))
     }
 
-    @Test func aLightroomFlagIsBadgedOnlyWhenTheMarkDoesNotSayItAlready() async throws {
-        // Frame 1: the mark says "Rejected in Lightroom". Frame 2 was kept on the phone, so its
-        // mark says "Kept", and the badge adds that you had picked it in Lightroom too.
+    @Test func matchingLightroomAndPhoneMarksAreShownOnce() async throws {
+        // Frame 1: the mark says "Rejected · LR". Frame 2 was kept on the phone, so its
+        // mark says "Kept", without a second badge for the matching pick.
         let (model, _) = await open(day(3, decisions: [102: draft(.pick)], lr: [101: lrByYou(pick: -1), 102: lrByYou(pick: 1)]))
         model.go(-1)
         model.openPicker()
         let p = try picker(model)
-        #expect(p.frames[0].mark?.text == "Rejected in Lightroom")
+        #expect(p.frames[0].mark?.text == "Rejected · LR")
         #expect(p.frames[0].badges == [CullBadge(text: "Sharpest", style: .hint)])
         #expect(p.frames[1].mark?.text == "Kept")
-        #expect(p.frames[1].badges == [CullBadge(text: "Picked in Lightroom", style: .lightroom)])
+        #expect(p.frames[1].badges.isEmpty)
     }
 
     @Test func swipingMovesBetweenFramesAndStopsAtTheEnds() async throws {

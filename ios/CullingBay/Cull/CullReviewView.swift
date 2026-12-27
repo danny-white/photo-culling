@@ -137,7 +137,7 @@ struct CullReviewView: View {
                 .padding(.horizontal, 4)
             }
         } else if !summary.keptStacks.isEmpty {
-            sectionLabel("Kept")
+            sectionLabel("Kept stacks")
         }
         if !summary.keptStacks.isEmpty {
             grid {
@@ -151,7 +151,8 @@ struct CullReviewView: View {
                     } label: {
                         CullReviewThumb(
                             frame: kept.frame, label: kept.label,
-                            style: trimMode ? .dropTarget : .kept)
+                            style: trimMode ? .dropTarget : .kept,
+                            fromLightroom: session.frameMark(kept.frame)?.fromLightroom == true)
                     }
                     .buttonStyle(.plain)
                     .contextMenu {
@@ -204,7 +205,7 @@ struct CullReviewView: View {
         }
         let allRejects = summary.rejectsFromBursts + summary.rejectsFromMerges + summary.rejectsOutright
         if allRejects.isEmpty {
-            noteText("No rejects today.")
+            if summary.rejected == 0 { noteText("No rejects today.") }
         } else {
             Button {
                 rescueLaunch = RejectRescueLaunch(frames: allRejects, startIndex: 0)
@@ -215,9 +216,6 @@ struct CullReviewView: View {
                     Text("Review \(allRejects.count) reject\(allRejects.count == 1 ? "" : "s") large")
                         .font(.subheadline.weight(.semibold))
                     Spacer(minLength: 0)
-                    Text("Rescue")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
                     Image(systemName: "chevron.right")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.tertiary)
@@ -257,7 +255,7 @@ struct CullReviewView: View {
             }
         }
         if !summary.isFinished { unflaggedSection(summary) }
-        if (summary.kept + summary.hero + summary.rejected) > 0 && summary.landed == 0 {
+        if !session.decisions.isEmpty && summary.landed == 0 && summary.conflicts == 0 {
             Button(role: .destructive) {
                 confirmsReset = true
             } label: {
@@ -288,6 +286,9 @@ struct CullReviewView: View {
     private func unflaggedSection(_ summary: CullSummary) -> some View {
         if !summary.unflaggedFrames.isEmpty {
             sectionLabel("Unflagged")
+            if summary.isFinished {
+                noteText("All stacks are decided. These photos have no individual flag or rating.")
+            }
             grid {
                 ForEach(summary.unflaggedFrames) { item in
                     Button { openCard(of: item.frame) } label: {
@@ -314,11 +315,12 @@ struct CullReviewView: View {
         grid {
             ForEach(frames) { frame in
                 Button { openCard(of: frame) } label: {
-                    CullReviewThumb(frame: frame, label: nil, style: .rejected)
+                    CullReviewThumb(frame: frame, label: nil, style: .rejected,
+                                    fromLightroom: session.frameMark(frame)?.fromLightroom == true)
                 }
                 .buttonStyle(.plain)
                 .contextMenu {
-                    Button("View large / Rescue") {
+                    Button("View large") {
                         let start = allRejects.firstIndex(where: { $0.id == frame.id }) ?? 0
                         rescueLaunch = RejectRescueLaunch(frames: allRejects, startIndex: start)
                     }
@@ -454,6 +456,7 @@ private struct CullRejectRescueView: View {
                 if let frame = current {
                     let decision = session.decisions[frame.id]
                     let isRescued = decision?.flag == .pick
+                    let fromLR = session.frameMark(frame)?.fromLightroom == true
                     ZStack {
                         Color.black
                         RescueLargePhoto(
@@ -489,7 +492,11 @@ private struct CullRejectRescueView: View {
                                     .font(.system(.caption, design: .monospaced).weight(.semibold))
                                     .foregroundStyle(.white)
                                     .lineLimit(1)
-                                if let note = decision?.note, !note.isEmpty {
+                                if fromLR {
+                                    Text("Rejected · LR. Change this flag in Lightroom.")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                } else if let note = decision?.note, !note.isEmpty {
                                     Text(note)
                                         .font(.caption2)
                                         .foregroundStyle(.secondary)
@@ -518,7 +525,7 @@ private struct CullRejectRescueView: View {
                             .accessibilityLabel("Previous reject")
 
                             Button {
-                                if isRescued {
+                                if isRescued || fromLR {
                                     onOpenCard(frame)
                                 } else {
                                     session.rescue(frameID: frame.id)
@@ -526,8 +533,8 @@ private struct CullRejectRescueView: View {
                                 }
                             } label: {
                                 Label(
-                                    isRescued ? "Rescued · Open card" : "Rescue",
-                                    systemImage: isRescued ? "checkmark.circle.fill" : "arrow.uturn.up")
+                                    fromLR ? "Open card" : isRescued ? "Rescued · Open card" : "Rescue",
+                                    systemImage: fromLR ? "photo" : isRescued ? "checkmark.circle.fill" : "arrow.uturn.up")
                                     .font(.subheadline.weight(.semibold))
                                     .foregroundStyle(isRescued ? Color.green : Color.black)
                                     .frame(maxWidth: .infinity, minHeight: 50)
@@ -613,7 +620,7 @@ private struct CullRejectRescueView: View {
 
     private func advanceToNextRejected() {
         for candidate in (index + 1)..<frames.count {
-            if session.decisions[frames[candidate].id]?.flag == .reject {
+            if session.frameMark(frames[candidate])?.verdict == .reject {
                 step(candidate - index)
                 return
             }
@@ -719,6 +726,7 @@ private struct CullReviewThumb: View {
     let frame: Frame
     let label: String?
     let style: Style
+    var fromLightroom = false
 
     var body: some View {
         Color.black
@@ -726,6 +734,9 @@ private struct CullReviewThumb: View {
             .overlay {
                 RemoteImage(url: services.client.imageURL(id: frame.id, size: .thumb))
                     .opacity(style == .rejected ? 0.55 : style == .won ? 0.8 : 1)
+            }
+            .overlay(alignment: .topLeading) {
+                if fromLightroom { LightroomSourceBadge() }
             }
             .overlay(alignment: .topTrailing) {
                 if style == .kept {
@@ -769,7 +780,7 @@ private struct CullReviewThumb: View {
             .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
             .clipShape(RoundedRectangle(cornerRadius: 4))
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel(accessibilityText)
+            .accessibilityLabel(accessibilityText + (fromLightroom ? ", Lightroom" : ""))
             .accessibilityHint(style == .dropTarget ? "Drops this stack to trim over budget" : "Opens its card")
             .accessibilityAddTraits(.isButton)
     }

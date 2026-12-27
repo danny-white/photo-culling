@@ -54,10 +54,7 @@ public final class CullPickerModel {
     ) {
         self.stack = stack
         self.warmer = warmer
-        let picked = stack.frames.filter {
-            if stack.merged?.kind == "pano", let mark = board.frameMark($0) { return mark.verdict != .reject }
-            return CullBoard.isPick(board.decisions[$0.id])
-        }
+        let picked = stack.frames.filter { board.markOf($0) == .pick }
         frames = stack.frames.enumerated().map { index, frame in
             var badges: [CullBadge] = []
             let sharpest = stack.merged == nil && frame.id == stack.lead
@@ -70,7 +67,7 @@ public final class CullPickerModel {
             }
             badges += frame.badges.map { CullBadge(text: $0, style: .measured) }
             let mark = board.frameMark(frame)
-            if let word = board.lrWord(frame), !(mark?.text.hasSuffix("in Lightroom") ?? false) {
+            if let word = board.lrBadge(frame) {
                 badges.append(CullBadge(text: word, style: .lightroom))
             }
             return CullPickerFrame(

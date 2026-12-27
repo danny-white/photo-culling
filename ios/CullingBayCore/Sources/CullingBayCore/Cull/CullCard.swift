@@ -7,7 +7,7 @@ public struct CullBadge: Sendable, Hashable {
         case hint
         /// A measured hint from the server: `Blown`, `Dark`, `Softer`.
         case measured
-        /// What you set in Lightroom: `Picked in Lightroom`, `★3 in Lightroom`.
+        /// An opposing Lightroom mark, such as `Rejected in LR`.
         case lightroom
     }
 
@@ -106,8 +106,7 @@ public struct CullSummary: Sendable, Hashable {
         public var id: Int { frame.id }
     }
 
-    /// Frames kept (not hero), hero (5 stars), rejected, and not decided (a frame in a stack
-    /// you had already culled in Lightroom is not counted).
+    /// Frames kept, hero (5 stars), rejected, and unflagged across both apps.
     public let kept: Int
     public let hero: Int
     public let rejected: Int
@@ -126,7 +125,7 @@ public struct CullSummary: Sendable, Hashable {
     public let landed: Int
     public let conflicts: Int
     /// `12 in Lightroom`, `3 waiting for the next Sync AI Cull Data`, `1 not found in the last
-    /// sync, will go again`, `2 stacks were already flagged or rated in Lightroom and skipped`.
+    /// sync, will go again`.
     public let lightroomLines: [String]
 
     /// "Your Lightroom flag won": frames whose decision lost to your own flag in Lightroom.
@@ -139,9 +138,9 @@ public struct CullSummary: Sendable, Hashable {
     public struct Kept: Sendable, Hashable, Identifiable {
         /// Its position in the day, what `CullSessionModel.open(stackAt:)` takes.
         public let stackIndex: Int
-        /// The frame to show: the first one kept, or the lead when Lightroom decided it.
+        /// The frame to show: the pick that represents the stack.
         public let frame: Frame
-        /// `Hero`, `2 of 6` for a burst, `Lightroom` when you culled it there; nil for a single.
+        /// `Hero`, `2 of 6` for a burst; nil for a single.
         public let label: String?
 
         public var id: Int { stackIndex }
@@ -153,8 +152,7 @@ public struct CullSummary: Sendable, Hashable {
     /// An undecided frame, for the "Unflagged" section.
     public struct Unflagged: Sendable, Hashable, Identifiable {
         public let frame: Frame
-        /// Your own flag in Lightroom (`Picked in LR`), else `HDR` or `Pano` for a merge; nil for
-        /// any other photo.
+        /// `HDR` or `Pano` for a merge, nil for any other photo.
         public let label: String?
 
         public var id: Int { frame.id }
@@ -176,7 +174,7 @@ public struct CullSummary: Sendable, Hashable {
 
     /// How many stacks are kept beyond the budget; 0 when within it or without one.
     public let overBudget: Int
-    /// `Kept · 7 of 5` over the stacks to trim; nil unless over budget.
+    /// `Kept stacks · 7 of 5` over the stacks to trim; nil unless over budget.
     public let budgetHeading: String?
     /// `2 over this shoot’s goal of 11 (a third of 33 stacks).` when over, else `Kept 4 of this
     /// shoot’s goal of 11 (a third of 33 stacks).`; from a server that does not say what set the

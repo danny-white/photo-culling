@@ -15,7 +15,21 @@ enum CullStyle {
     static let panel = Color(.systemGray6)
 }
 
-/// Badges at the top left of the photo: `Sharpest`, `Blown`, `Picked in Lightroom`.
+/// Source only. The ordinary checkmark or cross still shows the decision.
+struct LightroomSourceBadge: View {
+    var body: some View {
+        Text("LR")
+            .font(.system(size: 9, weight: .bold))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 4)
+            .padding(.vertical, 2)
+            .background(.black.opacity(0.7), in: RoundedRectangle(cornerRadius: 4))
+            .padding(3)
+            .accessibilityLabel("Lightroom")
+    }
+}
+
+/// Badges at the top left of the photo: `Sharpest`, `Blown`, `Rejected in LR`.
 struct CullBadgesView: View {
     let badges: [CullBadge]
 

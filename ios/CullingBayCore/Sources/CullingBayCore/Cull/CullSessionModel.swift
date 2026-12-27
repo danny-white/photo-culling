@@ -373,6 +373,9 @@ public final class CullSessionModel {
     public var stacks: [Stack] { board.stacks }
     /// The phone's decision on each frame, by `Frame.id`.
     public var decisions: [Int: Decision] { board.decisions }
+    /// The effective mark for review thumbnails and the large reject viewer. Never queued.
+    public func frameMark(_ frame: Frame) -> FrameMark? { board.frameMark(frame) }
+
     /// The stack the cursor is on.
     public var currentStack: Stack? {
         board.stacks.indices.contains(cursor) ? board.stacks[cursor] : nil
@@ -449,8 +452,10 @@ public final class CullSessionModel {
             if isBurst && frame.id == stack.lead { badges.append(CullBadge(text: "Sharpest", style: .hint)) }
         }
         badges += frame.badges.map { CullBadge(text: $0, style: .measured) }
-        if st.source != .lightroom, let word = board.lrWord(frame) {
+        if let word = board.lrBadge(frame) {
             badges.append(CullBadge(text: word, style: .lightroom))
+        } else if !st.isDone, let mark = board.frameMark(frame), mark.fromLightroom {
+            badges.append(CullBadge(text: mark.text, style: .lightroom))
         }
 
         let chip: CullChip? = isBurst
@@ -462,20 +467,20 @@ public final class CullSessionModel {
             }.joined(separator: " + "))
 
         // The button that made the decision shows pressed when you come back to the stack.
-        let kept = stack.frames.filter { CullBoard.isPick(board.decisions[$0.id]) }.count
+        let kept = stack.frames.count { board.markOf($0) == .pick }
         func pressed(_ button: PressedButton) -> Bool {
             guard let verdict = st.verdict else { return false }
             if button == .reject { return verdict == .reject }
             if verdict == .reject { return false }
             switch button {
             case .hero: return verdict == .hero
-            case .keepAll: return st.source != .lightroom && kept == stack.frames.count
-            default: return verdict != .hero && (st.source == .lightroom || !isBurst || kept < stack.frames.count)
+            case .keepAll: return kept == stack.frames.count
+            default: return verdict != .hero && (!isBurst || kept < stack.frames.count)
             }
         }
         let keepPressed: Bool
         if stack.merged != nil {
-            keepPressed = CullBoard.isPick(board.decisions[frame.id]) && kept == 1
+            keepPressed = board.markOf(frame) == .pick && kept == 1
         } else {
             keepPressed = pressed(.keep) || (!isBurst && pressed(.hero))
         }
@@ -499,45 +504,40 @@ public final class CullSessionModel {
     /// `vSummary`: the end-of-day review.
     public var summary: CullSummary {
         let all = board.stacks.flatMap(\.frames)
-        let inLightroom = Set(
-            board.stacks.filter { board.status($0).source == .lightroom }.flatMap { $0.frames.map(\.id) })
         let mergeLabels = Dictionary(
             board.stacks.compactMap(\.merged).map { ($0.id, $0.label) }, uniquingKeysWith: { first, _ in first })
         var kept = 0, hero = 0, rejected = 0
         var unflagged: [CullSummary.Unflagged] = [], sources: [Frame] = []
-        for frame in all {
-            let d = board.decisions[frame.id]
-            if CullBoard.isSource(d) {
-                sources.append(frame)
-            } else if d == nil || d?.flag == .clear {
-                if !inLightroom.contains(frame.id) {
-                    let label = board.lrMark(frame) != nil ? board.lrShort(frame)
-                        : frame.isMerged == true ? mergeLabels[frame.id] : nil
-                    unflagged.append(CullSummary.Unflagged(frame: frame, label: label))
-                }
-            } else if d?.flag == .reject {
-                rejected += 1
-            } else if d?.stars == 5 {
-                hero += 1
-            } else {
-                kept += 1
-            }
-        }
         var burstRejects: [Frame] = [], mergeRejects: [Frame] = [], outright: [Frame] = []
         for stack in board.stacks {
+            let hasPick = stack.frames.contains { board.markOf($0) == .pick }
             for frame in stack.frames {
-                guard let d = board.decisions[frame.id], d.flag == .reject, d.state != .conflict else { continue }
-                if stack.merged != nil {
-                    mergeRejects.append(frame)
-                } else if !d.note.isEmpty {
-                    burstRejects.append(frame)
-                } else {
-                    outright.append(frame)
+                let decision = board.decisions[frame.id]
+                switch board.frameMark(frame)?.verdict {
+                case .keep: kept += 1
+                case .hero: hero += 1
+                case .reject:
+                    rejected += 1
+                    // Conflicts have their own review section and must not offer Rescue.
+                    if decision?.state == .conflict { continue }
+                    if stack.merged != nil {
+                        mergeRejects.append(frame)
+                    } else if hasPick || decision?.note.isEmpty == false {
+                        burstRejects.append(frame)
+                    } else {
+                        outright.append(frame)
+                    }
+                case nil:
+                    if CullBoard.isSource(decision) {
+                        sources.append(frame)
+                    } else {
+                        let label = frame.isMerged == true ? mergeLabels[frame.id] : nil
+                        unflagged.append(CullSummary.Unflagged(frame: frame, label: label))
+                    }
                 }
             }
         }
         let won = all.filter { board.decisions[$0.id]?.state == .conflict }
-        let skipped = board.lrDone
         let decided = all.compactMap { board.decisions[$0.id] }
         func by(_ state: DecisionState) -> Int { decided.filter { $0.state == state }.count }
         let missing = by(.missing)
@@ -550,11 +550,6 @@ public final class CullSessionModel {
         if queued > 0 { lines.append("\(queued) waiting for the next Sync AI Cull Data") }
         if overdue > 0 { lines.append("\(overdue) with overdue receipts, ready to send again") }
         if missing > 0 { lines.append("\(missing) not found in the last sync, will go again") }
-        if skipped > 0 {
-            lines.append(
-                "\(skipped) stack" + (skipped > 1 ? "s were" : " was")
-                    + " already flagged or rated in Lightroom and skipped")
-        }
 
         let limit = board.budget
         let keptStacks = board.keptCount
@@ -564,7 +559,7 @@ public final class CullSessionModel {
         var dropHint: String?
         let basis = day.flatMap { Self.basis(of: $0.budget) }
         if over > 0, let budget = day?.budget {
-            heading = "Kept · \(keptStacks) of \(limit)"
+            heading = "Kept stacks · \(keptStacks) of \(limit)"
             note = "\(over) over this shoot’s goal of \(limit) (\(basis ?? "\(budget.perHour) stacks an hour of shooting"))."
             dropHint = "Tap a stack to drop it."
         } else if limit > 0 {
@@ -573,18 +568,14 @@ public final class CullSessionModel {
 
         let keptList: [CullSummary.Kept] = board.stacks.enumerated().compactMap { index, stack in
             let st = board.status(stack)
-            guard st.isDone, st.verdict != .reject, let first = stack.frames.first else { return nil }
-            // A keep that lost to your own Lightroom flag is listed under "Your Lightroom flag won".
-            let picks = stack.frames.filter { frame in
-                guard let d = board.decisions[frame.id] else { return false }
-                return d.flag != .reject && d.flag != .clear && d.state != .conflict
+            guard st.isDone, st.verdict != .reject else { return nil }
+            let picks = stack.frames.filter {
+                board.markOf($0) == .pick && board.decisions[$0.id]?.state != .conflict
             }
-            guard !picks.isEmpty || st.source == .lightroom else { return nil }
-            let shown = picks.first ?? stack.frames.first { $0.id == stack.lead } ?? first
+            let representative = st.frame ?? board.shown(stack)
+            guard let shown = picks.first(where: { $0.id == representative.id }) ?? picks.first else { return nil }
             let label: String?
-            if st.source == .lightroom {
-                label = "Lightroom"
-            } else if picks.contains(where: { board.decisions[$0.id]?.stars == 5 }) {
+            if picks.contains(where: { board.frameMark($0)?.verdict == .hero }) {
                 label = "Hero"
             } else if stack.frames.count > 1 {
                 label = "\(picks.count) of \(stack.frames.count)"
@@ -608,7 +599,7 @@ public final class CullSessionModel {
             rejectsFromBursts: burstRejects, rejectsFromMerges: mergeRejects, rejectsOutright: outright,
             overBudget: max(0, over), budgetHeading: heading, budgetNote: note, budgetDropHint: dropHint,
             sendLabel: unsent > 0 ? "Send \(unsent) to Lightroom" : queued > 0 ? "Waiting for Lightroom"
-                : landed > 0 ? "In Lightroom" : "Send to Lightroom",
+                : landed > 0 || (decided.isEmpty && board.lrDone > 0) ? "In Lightroom" : "Send to Lightroom",
             canSend: unsent > 0)
     }
 
@@ -1047,7 +1038,7 @@ public final class CullSessionModel {
     /// Pulls a rejected frame back from the reject pile as a pick (`via: .rescue`) and stays on
     /// the review so you can keep stepping through rejects.
     public func rescue(frameID: Int) {
-        guard board.decisions[frameID]?.flag == .reject,
+        guard board.decisions[frameID]?.flag == .reject, board.decisions[frameID]?.state != .conflict,
               let index = stackIndex(of: frameID), let frame = board.frame(id: frameID)
         else { return }
         let label = "Rescued " + CullFormat.stem(frame.file)

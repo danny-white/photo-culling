@@ -15,6 +15,7 @@ struct CullDaysView: View {
     @State private var openPlaces: Set<String> = []
     @State private var initializedPlaces = false
     @State private var showAllFavorites = false
+    @State private var showAllStarted = false
     private let previewCount = 3
 
     private var grouping: CullDaysModel.Grouping {
@@ -140,7 +141,12 @@ struct CullDaysView: View {
         switch model.returnTarget(for: from.day, openedFrom: from.section) {
         case .stay: break
         case .top: proxy.scrollTo(Self.topID, anchor: .top)
-        case .row(let section): proxy.scrollTo(RowID(section: section, day: from.day), anchor: .center)
+        case .row(let section):
+            if section == .inProgress && !model.inProgress.prefix(previewCount).contains(where: { $0.id == from.day }) {
+                showAllStarted = true
+                await Task.yield()
+            }
+            proxy.scrollTo(RowID(section: section, day: from.day), anchor: .center)
         }
     }
 
@@ -230,25 +236,8 @@ struct CullDaysView: View {
             yearJumpBar(proxy: proxy)
         }
         sendAllRow
-        if !model.favorites.isEmpty {
-            HStack(alignment: .firstTextBaseline) {
-                sectionLabel("Favorites · \(model.favorites.count)")
-                Spacer()
-                if model.favorites.count > previewCount {
-                    Button(showAllFavorites ? "Show less" : "Show all") {
-                        showAllFavorites.toggle()
-                    }
-                    .font(.subheadline.weight(.medium))
-                    .frame(minHeight: 44)
-                    .accessibilityLabel(showAllFavorites ? "Show fewer favorites" : "Show all favorites")
-                }
-            }
-            rows(showAllFavorites ? model.favorites : Array(model.favorites.prefix(previewCount)), in: .favorites)
-        }
-        if !model.inProgress.isEmpty {
-            sectionLabel("In progress")
-            rows(model.inProgress, in: .inProgress)
-        }
+        preview("Favorites", model.favorites, in: .favorites, expanded: $showAllFavorites)
+        preview("In progress", model.inProgress, in: .inProgress, expanded: $showAllStarted)
         if grouping == .date {
             if !model.onThisDay.isEmpty {
                 sectionLabel("On this day · earlier years")
@@ -267,6 +256,27 @@ struct CullDaysView: View {
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity)
                 .padding(.top, 60)
+        }
+    }
+
+    @ViewBuilder
+    private func preview(
+        _ title: String, _ items: [CullDayRow], in section: CullDaysModel.ListSection, expanded: Binding<Bool>
+    ) -> some View {
+        if !items.isEmpty {
+            HStack(alignment: .firstTextBaseline) {
+                sectionLabel("\(title) · \(items.count)")
+                Spacer()
+                if items.count > previewCount {
+                    Button(expanded.wrappedValue ? "Show less" : "Show all") {
+                        expanded.wrappedValue.toggle()
+                    }
+                    .font(.subheadline.weight(.medium))
+                    .frame(minHeight: 44)
+                    .accessibilityLabel((expanded.wrappedValue ? "Show fewer " : "Show all ") + title.lowercased())
+                }
+            }
+            rows(expanded.wrappedValue ? items : Array(items.prefix(previewCount)), in: section)
         }
     }
 

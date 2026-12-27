@@ -108,6 +108,9 @@ struct CullDayGridView: View {
                     .id(item.frame.id)
                     .opacity(verdict == .reject ? 0.42 : 1)
             }
+            .overlay(alignment: .topLeading) {
+                if item.status.source == .lightroom { LightroomSourceBadge() }
+            }
             .overlay(alignment: .topTrailing) {
                 if let verdict {
                     Image(systemName: verdict == .reject ? "xmark" : (verdict == .hero ? "star.fill" : "checkmark"))
@@ -182,6 +185,7 @@ struct CullDayGridView: View {
         } else {
             parts.append("unflagged")
         }
+        if item.status.source == .lightroom { parts.append("Lightroom") }
         if item.isCurrent { parts.append("current") }
         return parts.joined(separator: ", ")
     }

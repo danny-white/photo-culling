@@ -28,9 +28,23 @@ public struct StackStatus: Sendable, Hashable {
 /// One frame's mark: the phone's decision, else your Lightroom flag or stars (`frameMark`).
 public struct FrameMark: Sendable, Hashable {
     public let verdict: StackStatus.Verdict
-    /// `Rejected`, `Hero`, `Kept`, `Rejected in Lightroom`, `Picked in Lightroom` or `Rated in Lightroom`.
-    public let text: String
     public let stars: Int
+    public let fromLightroom: Bool
+
+    init(verdict: StackStatus.Verdict, stars: Int, fromLightroom: Bool = false) {
+        self.verdict = verdict
+        self.stars = stars
+        self.fromLightroom = fromLightroom
+    }
+
+    public var text: String {
+        let label = switch verdict {
+        case .keep: "Kept"
+        case .hero: "Hero"
+        case .reject: "Rejected"
+        }
+        return label + (fromLightroom ? " · LR" : "")
+    }
 }
 
 /// What you set by hand in Lightroom (`lrMark`).
@@ -75,7 +89,7 @@ struct CullBoard: Sendable {
     /// A merged card always previews the DNG that Keep and the star row act on.
     func shown(_ stack: Stack) -> Frame {
         if stack.merged != nil || stack.frames.count == 1 { return stack.frames[0] }
-        return stack.frames.first { Self.isPick(decisions[$0.id]) } ?? leadOf(stack)
+        return stack.frames.first { Self.isPick(displayDecision($0)) } ?? status(stack).frame ?? leadOf(stack)
     }
 
     /// A flag you set in Lightroom by hand (reported back by the plug-in's catalog file). Flags
@@ -90,13 +104,22 @@ struct CullBoard: Sendable {
         return nil
     }
 
-    func lrWord(_ frame: Frame) -> String? {
-        switch lrMark(frame) {
-        case .pick: "Picked in Lightroom"
-        case .reject: "Rejected in Lightroom"
-        case .rated: "★\(frame.lr?.rating ?? 0) in Lightroom"
-        case nil: nil
+    /// A confirmed conflict means the manual flag won. Keep the original receipt in
+    /// decisions for sync, Undo and the conflict list.
+    private func displayDecision(_ frame: Frame) -> Decision? {
+        let decision = decisions[frame.id]
+        if decision?.state == .conflict, let mark = lrMark(frame), mark != .rated { return nil }
+        return decision
+    }
+
+    /// Only call out a disagreement. A matching flag needs no second badge.
+    func lrBadge(_ frame: Frame) -> String? {
+        guard let mark = lrMark(frame) else { return nil }
+        let flag = displayDecision(frame)?.flag
+        if (flag == .pick && mark == .reject) || (flag == .reject && mark != .reject) {
+            return lrShort(frame)
         }
+        return nil
     }
 
     func lrShort(_ frame: Frame) -> String {
@@ -109,21 +132,24 @@ struct CullBoard: Sendable {
     }
 
     func status(_ stack: Stack) -> StackStatus {
-        let ds = stack.frames.map { decisions[$0.id] }
+        let ds = stack.frames.map(displayDecision)
         if ds.contains(where: Self.isPick) {
-            let hero = ds.contains { Self.isPick($0) && $0?.stars == 5 }
+            let hero = stack.frames.contains { frameMark($0)?.verdict == .hero }
             return StackStatus(verdict: hero ? .hero : .keep, source: .phone, frame: nil)
         }
         if ds.allSatisfy({ $0?.flag == .reject }) {
             return StackStatus(verdict: .reject, source: .phone, frame: nil)
         }
-        let marks = stack.frames.map(lrMark)
-        if marks.contains(.pick) || marks.contains(.rated) {
-            let frame = stack.frames.first { lrMark($0) == .pick }
-                ?? stack.frames.first { lrMark($0) == .rated }
-            return StackStatus(verdict: .keep, source: .lightroom, frame: frame)
+        let marks = stack.frames.map { frame -> LightroomMark? in
+            let d = displayDecision(frame)
+            return d?.flag == .reject || Self.isSource(d) ? nil : lrMark(frame)
         }
-        if marks.allSatisfy({ $0 == .reject }) {
+        if let index = marks.firstIndex(of: .pick) ?? marks.firstIndex(of: .rated) {
+            let frame = stack.frames[index]
+            let hero = stack.frames.contains { frameMark($0)?.verdict == .hero }
+            return StackStatus(verdict: hero ? .hero : .keep, source: .lightroom, frame: frame)
+        }
+        if marks.contains(.reject) && stack.frames.allSatisfy({ markOf($0) == .reject }) {
             return StackStatus(verdict: .reject, source: .lightroom, frame: nil)
         }
         // Sources whose merge is no longer in their stack: nothing here is waiting for a decision.
@@ -135,24 +161,27 @@ struct CullBoard: Sendable {
 
     /// One frame's decision for the marks on a photo.
     func frameMark(_ frame: Frame) -> FrameMark? {
-        let d = decisions[frame.id]
+        let d = displayDecision(frame)
+        if Self.isSource(d) { return nil }
         let lrStars = frame.lr?.rating ?? 0
-        if d?.flag == .reject { return FrameMark(verdict: .reject, text: "Rejected", stars: 0) }
+        if d?.flag == .reject { return FrameMark(verdict: .reject, stars: 0) }
         if let d, d.flag == .pick {
-            let hero = d.stars == 5
             let stars = (d.stars ?? 0) > 0 ? d.stars ?? 0 : lrStars
-            return FrameMark(verdict: hero ? .hero : .keep, text: hero ? "Hero" : "Kept", stars: stars)
+            return FrameMark(verdict: stars == 5 ? .hero : .keep, stars: stars)
         }
         switch lrMark(frame) {
-        case .reject: return FrameMark(verdict: .reject, text: "Rejected in Lightroom", stars: 0)
-        case .pick: return FrameMark(verdict: .keep, text: "Picked in Lightroom", stars: lrStars)
-        case .rated: return FrameMark(verdict: .keep, text: "Rated in Lightroom", stars: lrStars)
+        case .reject: return FrameMark(verdict: .reject, stars: 0, fromLightroom: true)
+        case .pick, .rated:
+            return FrameMark(verdict: lrStars == 5 ? .hero : .keep, stars: lrStars, fromLightroom: true)
         case nil: return nil
         }
     }
 
     /// The decision's flag for the strip under a burst card, `.clear` for none (`markOf`).
-    func markOf(_ frame: Frame) -> CullFlag { decisions[frame.id]?.flag ?? .clear }
+    func markOf(_ frame: Frame) -> CullFlag {
+        guard let mark = frameMark(frame) else { return .clear }
+        return mark.verdict == .reject ? .reject : .pick
+    }
 
     // MARK: Whole day
 
@@ -223,9 +252,16 @@ struct CullBoard: Sendable {
         var text: String
         var stars = 0
         if st.source == .lightroom {
-            let mark = frameMark(st.frame ?? f) ?? FrameMark(verdict: .reject, text: "Rejected in Lightroom", stars: 0)
-            text = verdict == .reject && n > 1 ? "Rejected in Lightroom · all \(n) frames" : mark.text
-            stars = mark.stars
+            let count = stack.frames.count { markOf($0) == .pick }
+            if verdict == .reject {
+                text = n > 1 ? "Rejected · all \(n) frames" : "Rejected"
+            } else if n > 1 {
+                text = count == n ? "Kept all \(n)" : "Kept \(count) of \(n)"
+            } else {
+                text = verdict == .hero ? "Hero" : "Kept"
+            }
+            text += " · LR"
+            stars = st.frame.flatMap(frameMark)?.stars ?? 0
         } else if let merged = stack.merged {
             if verdict == .reject {
                 text = merged.rejectedText
@@ -241,7 +277,8 @@ struct CullBoard: Sendable {
         } else if verdict == .reject {
             text = n > 1 ? "Rejected · all \(n) frames" : "Rejected"
         } else {
-            let k = stack.frames.filter { Self.isPick(decisions[$0.id]) }.count
+            let k = stack.frames.count { markOf($0) == .pick }
+            let rejected = stack.frames.count { markOf($0) == .reject }
             if k == 0 {
                 text = n == 1 ? "Merge source" : "Merge sources"
             } else if n == 1 {
@@ -249,6 +286,8 @@ struct CullBoard: Sendable {
             } else if k == n {
                 text = "Kept all \(n)"
                     + (stack.kind == .bracket ? " · bracket" : stack.kind == .pano ? " · panorama" : "")
+            } else if rejected != n - k {
+                text = "Kept \(k) of \(n)"
             } else if k > 1 {
                 text = "Kept \(k) of \(n) · \(n - k) rejected"
             } else {

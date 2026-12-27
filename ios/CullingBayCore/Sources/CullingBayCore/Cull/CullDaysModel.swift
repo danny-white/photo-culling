@@ -40,12 +40,12 @@ public struct CullDayRow: Sendable, Hashable, Identifiable {
     /// Up to three photos for the row. For a search hit its matching photos come first.
     public let thumbs: [Int]
     public internal(set) var tag: Tag?
-    /// Percent of frames decided, 0 to 100: on the PC and, once `CullDaysModel.row(_:pending:)` has
+    /// Percent of the cull decided, 0 to 100: on the PC and, once `CullDaysModel.row(_:pending:)` has
     /// laid them over the row, on the phone.
     public internal(set) var percent: Int
-    /// Whether to draw the progress bar: some frames are decided, on the PC or on the phone.
+    /// Whether any cull progress is visible.
     public internal(set) var showsBar: Bool
-    /// The share of frames the PC has decided, 0 to 1: the bar's green part.
+    /// Confirmed progress across both apps, 0 to 1: the bar's green part.
     public internal(set) var pcFraction: Double
     /// The share of frames decided on this phone and not saved to the PC yet, 0 to 1: the orange
     /// part that follows the green one. Zero until `CullDaysModel.row(_:pending:)`.
@@ -59,13 +59,12 @@ public struct CullDayRow: Sendable, Hashable, Identifiable {
 
     public var id: String { day.day }
 
-    /// What VoiceOver reads for the bar: `4% on the PC, 50% on this phone, 54% in all`, or
-    /// `25% on the PC` with nothing on the phone.
+    /// VoiceOver distinguishes pending offline work from the combined confirmed progress.
     public var barDescription: String {
         let pc = Int((pcFraction * 100).rounded())
-        guard phoneFraction > 0 else { return "\(pc)% on the PC" }
+        guard phoneFraction > 0 else { return "\(percent)% decided" }
         let phone = Int((phoneFraction * 100).rounded())
-        return "\(pc)% on the PC, \(phone)% on this phone, \(percent)% in all"
+        return "\(pc)% decided, \(phone)% pending on this phone, \(percent)% in all"
     }
 }
 
@@ -151,9 +150,9 @@ public final class CullDaysModel {
     public private(set) var inProgress: [CullDayRow] = []
     /// Unculled days from this week in earlier years, at most four.
     public private(set) var onThisDay: [CullDayRow] = []
-    /// The rest, by year and then month, in the order the server lists them.
+    /// All visible days, by year and then month, in the order the server lists them.
     public private(set) var years: [CullYear] = []
-    /// The rest, grouped by place (most days first, `No location` last).
+    /// All visible days, grouped by place (most days first, `No location` last).
     public private(set) var places: [CullPlaceGroup] = []
     /// Years that are open. The newest starts open; keep it between launches if you like.
     public private(set) var openYears: Set<String>
@@ -335,7 +334,7 @@ public final class CullDaysModel {
         days = list
         savedDecided = [:]
         dayByID = Dictionary(list.map { ($0.day, $0) }, uniquingKeysWith: { first, _ in first })
-        inProgress = list.filter { $0.decided > 0 && !$0.isCullComplete }.map { row($0) }
+        inProgress = list.filter(\.cullInProgress).map { row($0) }
         onThisDay = earlierYears().map { row($0) }
         rebuildSections()
         hasLoaded = true
@@ -350,9 +349,10 @@ public final class CullDaysModel {
 
     private func rebuildSections() {
         rebuildFavorites()
-        let rest = days.filter { $0.isCullComplete ? showCompleted : $0.decided == 0 }
-        years = group(rest)
-        places = groupByPlace(rest)
+        // In progress is a shortcut. Partially culled trips remain browsable by date and place.
+        let visible = showCompleted ? days : days.filter { !$0.isCullComplete }
+        years = group(visible)
+        places = groupByPlace(visible)
         if !hasOpenState, let newest = years.first {
             openYears = [newest.year]
             hasOpenState = true
@@ -444,7 +444,7 @@ public final class CullDaysModel {
         let target = Self.ordinal(month: month, day: dayOfMonth)
         let found = days.filter { day in
             guard let parts = day.isoDate, let y = parts.year, let m = parts.month, let d = parts.day,
-                  y < thisYear, day.decided == 0, !day.isCullComplete
+                  y < thisYear, !day.cullInProgress, !day.isCullComplete
             else { return false }
             let gap = abs(Self.ordinal(month: m, day: d) - target)
             return min(gap, 366 - gap) <= 3
@@ -489,13 +489,14 @@ public final class CullDaysModel {
         return decided
     }
 
-    /// The PC's share of the day's frames, the phone's after it (never past the whole day), and
-    /// the two together in percent.
+    /// Confirmed stack progress plus the existing orange estimate for pending frames.
+    /// The server reconciles those frames into stacks once the writes arrive.
     private func progress(_ day: Day, phoneFrames: Int) -> (pc: Double, phone: Double, percent: Int) {
         guard day.frames > 0 else { return (0, 0, 0) }
-        let pc = min(1, Double(day.decided) / Double(day.frames))
+        let pc = day.cullFraction
         let phone = min(Double(phoneFrames) / Double(day.frames), 1 - pc)
-        return (pc, phone, Int(((pc + phone) * 100).rounded()))
+        let percent = Int(((pc + phone) * 100).rounded())
+        return (pc, phone, pc + phone < 1 ? min(99, percent) : 100)
     }
 
     /// The tag at the end of a row. Decisions on the phone count like the PC's for the percent.
@@ -506,12 +507,10 @@ public final class CullDaysModel {
             return .init(text: "Synced", style: .quiet)
         } else if let sentAt = day.sentAt, !sentAt.isEmpty {
             return .init(text: "Sent", style: .quiet)
-        } else if day.finished {
-            return .init(text: "Done", style: .quiet)
-        } else if day.decided > 0 || onPhone {
-            return .init(text: "\(percent)%", style: .normal)
         } else if day.isCullComplete {
-            return .init(text: "In Lightroom", style: .quiet)
+            return .init(text: "Done", style: .quiet)
+        } else if day.cullInProgress || onPhone {
+            return .init(text: "\(percent)%", style: .normal)
         } else if resting(day) {
             return .init(text: "Resting", style: .quiet)
         }
@@ -523,8 +522,8 @@ public final class CullDaysModel {
         let percent = progress.percent
         let tag = tag(day, percent: percent, onPhone: false)
         var meta = ["\(day.frames) frames", "\(day.stacks) stacks"]
-        if day.lrDone > 0 && day.lrDone < day.stacks { meta.append("\(day.lrDone) done in Lightroom") }
-        if let open = day.openStacks, open > 0, !day.finished { meta.append(CullFormat.needDecision(open)) }
+        let remaining = day.openStacks ?? (day.decided == 0 ? day.stacks - day.lrDone : nil)
+        if day.cullInProgress, let remaining, remaining > 0 { meta.append(CullFormat.needDecision(remaining)) }
         if day.date?.isEmpty ?? true { meta.append(day.day) }
         // A search hit shows its matching photos first, topped up from the day's own.
         var thumbs = day.thumbs
@@ -537,7 +536,7 @@ public final class CullDaysModel {
         return CullDayRow(
             day: day, title: CullFormat.dayTitle(date: day.date, folder: day.folder),
             meta: meta.joined(separator: " · "), place: day.place.flatMap(Self.placeLine),
-            thumbs: Array(thumbs.prefix(3)), tag: tag, percent: percent, showsBar: day.decided > 0,
+            thumbs: Array(thumbs.prefix(3)), tag: tag, percent: percent, showsBar: progress.pc > 0,
             pcFraction: progress.pc, phoneFraction: 0, why: why, summary: summary, match: match)
     }
 
@@ -630,9 +629,16 @@ extension OfflineStore {
               let saved = try? JSONDecoder().decode(CullDay.self, from: data)
         else { return nil }
         var decided = Set<Int>()
-        for frame in saved.stacks.flatMap(\.frames) where frame.decision != nil {
-            decided.insert(frame.id)
-            decided.formUnion(frame.partnerIDs)
+        let frames = saved.stacks.flatMap(\.frames)
+        let decisions = Dictionary(frames.compactMap { f in f.decision.map { (f.id, $0) } },
+                                   uniquingKeysWith: { first, _ in first })
+        let board = CullBoard(stacks: saved.stacks, decisions: decisions, budget: 0)
+        for stack in saved.stacks {
+            let done = board.status(stack).isDone
+            for frame in stack.frames where done || board.frameMark(frame) != nil {
+                decided.insert(frame.id)
+                decided.formUnion(frame.partnerIDs)
+            }
         }
         return decided
     }

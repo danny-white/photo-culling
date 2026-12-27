@@ -61,6 +61,7 @@ struct OfflinePlannerTests {
         let culled = planDay("2026-09-28", frames: 40, stacks: 40, lrDone: 40)
         let partly = planDay("2026-09-27", frames: 40, stacks: 40, lrDone: 12)
         #expect(ids(plan([culled, partly])) == [partly.day])
+        #expect(plan([d5, partly]).kept.map(\.reason) == [.inProgress, .newest])
     }
 
     @Test func aPartlyCulledDayStaysInProgressEvenIfLightroomDidItsStacks() {

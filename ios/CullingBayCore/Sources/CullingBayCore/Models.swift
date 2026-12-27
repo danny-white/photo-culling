@@ -41,6 +41,21 @@ public struct Day: Codable, Sendable, Hashable, Identifiable {
         finished || (decided == 0 && stacks > 0 && lrDone >= stacks)
     }
 
+    var cullInProgress: Bool { !isCullComplete && (decided > 0 || lrDone > 0) }
+
+    /// The day screen advances by stack. For mixed days the server already reconciles
+    /// overlapping decisions in open_stacks. Older lists only provide separate totals.
+    var cullFraction: Double {
+        if isCullComplete { return 1 }
+        guard stacks > 0 else { return 0 }
+        if let openStacks {
+            return 1 - Double(min(stacks, max(0, openStacks))) / Double(stacks)
+        }
+        let lr = Double(lrDone) / Double(stacks)
+        let app = frames > 0 ? Double(decided) / Double(frames) : 0
+        return min(1, max(lr, app))
+    }
+
     /// `date` parsed into year, month and day; nil when absent or malformed.
     public var isoDate: DateComponents? { parseISODate(date) }
 

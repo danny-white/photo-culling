@@ -80,18 +80,18 @@ struct CullCardTests {
         #expect(card.strip.map(\.mark) == [.clear, .pick, .reject])
     }
 
-    @Test func yourLightroomFlagShowsAsABadgeWhenThePhoneDecidedOtherwise() async throws {
+    @Test func draftDisagreementsShowTheProtectedLightroomFlag() async throws {
         let model = await open(cullDay([
-            cullStack(0, .single, [cullFrame(1, lr: lrByYou(pick: -1), decision: draft(.pick, state: .conflict))]),
+            cullStack(0, .single, [cullFrame(1, lr: lrByYou(pick: -1), decision: draft(.pick))]),
             cullStack(1, .single, [cullFrame(2)]),
         ]))
         model.go(-1)
-        #expect(try #require(model.card).badges == [CullBadge(text: "Rejected in Lightroom", style: .lightroom)])
+        #expect(try #require(model.card).badges == [CullBadge(text: "Rejected in LR", style: .lightroom)])
         // a stack decided in Lightroom only already says so on the photo: no badge
         let only = await open(cullDay([cullStack(0, .single, [cullFrame(3, lr: lrByYou(pick: 1))]), cullStack(1, .single, [cullFrame(4)])]))
         only.go(-1)
         let card = try #require(only.card)
-        #expect(card.badges.isEmpty && card.statusLine?.text == "Picked in Lightroom")
+        #expect(card.badges.isEmpty && card.statusLine?.text == "Kept · LR")
     }
 
     @Test func thePressedButtonShowsWhereTheDecisionWasMade() async throws {
@@ -198,12 +198,38 @@ struct CullCardTests {
 
     @Test func theSummaryCountsFramesByWhatBecameOfThem() async {
         let summary = await open(reviewDay()).summary
-        #expect(summary.kept == 3)            // 100, 111 and 150 (a conflict is still a keep on the phone)
+        #expect(summary.kept == 3)            // 100, 111 and 130 from Lightroom
         #expect(summary.hero == 1)
-        #expect(summary.rejected == 3)        // 110, 120, 160
+        #expect(summary.rejected == 4)        // 110, 120, 150 (Lightroom won), 160
         #expect(summary.unflagged == 1)       // 140; 130 was culled in Lightroom, so it is not "unflagged"
         #expect(summary.subtitle == "Rejects so far")           // 140 is still open
         #expect(summary.daySummary == "Dune walk\nand sunset")
+    }
+
+    @Test func mixedReviewCountsEachFrameOnceAndShowsTheActualLightroomPick() async throws {
+        let model = await open(cullDay([
+            cullStack(0, .burst, [
+                cullFrame(1, lr: lrByYou(pick: -1)), cullFrame(2, lr: lrByYou(pick: 1)), cullFrame(3),
+            ], lead: 1),
+            cullStack(1, .single, [cullFrame(4, lr: lrByYou(rating: 5))]),
+            cullStack(2, .single, [cullFrame(5, lr: lrByYou(pick: 1), decision: draft(.pick))]),
+            cullStack(3, .single, [cullFrame(6, lr: lrByYou(pick: -1))]),
+        ]))
+        let summary = model.summary
+        #expect(summary.isFinished && summary.kept == 2 && summary.hero == 1)
+        #expect(summary.rejected == 2 && summary.unflagged == 1)
+        #expect(summary.keptStacks.map(\.frame.id) == [2, 4, 5])
+        #expect(summary.rejectsFromBursts.map(\.id) == [1])
+        #expect(summary.rejectsOutright.map(\.id) == [6])
+        #expect(summary.unsent == 1 && model.decisions.count == 1)
+        #expect(model.gridItems(filter: .picks).first?.frame.id == 2)
+        #expect(model.stackVerdict(at: 1) == .hero)
+        model.rescue(frameID: 6)
+        #expect(model.decisions[6] == nil)
+        model.open(stackAt: 0)
+        let card = try #require(model.card)
+        #expect(card.frame.id == 2 && card.statusLine?.text == "Kept 1 of 3 · LR")
+        #expect(card.strip.map(\.mark) == [.reject, .pick, .clear])
     }
 
     @Test func theSummaryShowsWhereTheDecisionsHaveGotTo() async {
@@ -213,19 +239,18 @@ struct CullCardTests {
         #expect(summary.lightroomLines == [
             "2 in Lightroom", "1 waiting for the next Sync AI Cull Data",
             "1 not found in the last sync, will go again",
-            "1 stack was already flagged or rated in Lightroom and skipped",
         ])
         #expect(summary.sendLabel == "Send 3 to Lightroom" && summary.canSend)
     }
 
-    @Test func theLightroomLinesPluraliseTheSkippedStacks() async {
+    @Test func lightroomDecisionsHaveNoPhoneReceipts() async {
         let day = cullDay([
             cullStack(0, .single, [cullFrame(1, lr: lrByYou(pick: 1))]), cullStack(1, .single, [cullFrame(2, lr: lrByYou(pick: -1))]),
         ])
         let summary = await open(day).summary
-        #expect(summary.lightroomLines == ["2 stacks were already flagged or rated in Lightroom and skipped"])
+        #expect(summary.lightroomLines.isEmpty)
         #expect(summary.subtitle == "Day finished")
-        #expect(!summary.canSend && summary.sendLabel == "Send to Lightroom")
+        #expect(!summary.canSend && summary.sendLabel == "In Lightroom")
     }
 
     @Test func yourLightroomFlagWonListsTheFramesWithTheirLabels() async {
@@ -250,7 +275,7 @@ struct CullCardTests {
         // your Lightroom reject, so it is not kept.
         #expect(summary.keptStacks.map(\.stackIndex) == [0, 1, 2, 4])
         #expect(summary.keptStacks.map(\.frame.id) == [100, 101, 111, 130])
-        #expect(summary.keptStacks.map(\.label) == [nil, "Hero", "1 of 2", "Lightroom"])
+        #expect(summary.keptStacks.map(\.label) == [nil, "Hero", "1 of 2", nil])
     }
 
     @Test func aReviewThumbnailOpensItsStacksCard() async {
@@ -281,11 +306,11 @@ struct CullCardTests {
         let session = await open(reviewDay())
         let counts = session.gridCounts()
         #expect(counts.all == 8)
-        #expect(counts.picks == 5)
-        #expect(counts.rejects == 2)
+        #expect(counts.picks == 4)
+        #expect(counts.rejects == 3)
         #expect(counts.unflagged == 1)
         #expect(session.gridItems(filter: .unflagged).map(\.stackIndex) == [5])
-        #expect(session.gridItems(filter: .rejects).map(\.stackIndex) == [3, 7])
+        #expect(session.gridItems(filter: .rejects).map(\.stackIndex) == [3, 6, 7])
 
         session.jump(toStackAt: 2)
         #expect(session.screen == .cards && session.cursor == 2)
@@ -325,8 +350,8 @@ struct CullCardTests {
             stack(1, merge: 91, raw: 2, kind: "hdr"), stack(2, merge: 92, raw: 3, kind: "pano"),
         ])).summary
         #expect(summary.isFinished && summary.subtitle == "Day finished")
-        #expect(summary.unflagged == 3 && summary.unflaggedFrames.map(\.id) == [90, 91, 92])
-        #expect(summary.unflaggedFrames.map(\.label) == ["Picked in LR", "HDR", "Pano"])
+        #expect(summary.unflagged == 2 && summary.unflaggedFrames.map(\.id) == [91, 92])
+        #expect(summary.unflaggedFrames.map(\.label) == ["HDR", "Pano"])
     }
 
     @Test func backFromACardOpenedOnTheReviewReturnsToTheReview() async {
@@ -370,14 +395,14 @@ struct CullCardTests {
     }
 
     @Test func theBudgetNoteSaysHowFarOverOrHowMuchIsLeft() async {
-        let over = await open(reviewDay(budget: 2)).summary       // five stacks kept (100, 101, 111's, 130, 150)
-        #expect(over.overBudget == 3)
-        #expect(over.budgetHeading == "Kept · 5 of 2")
-        #expect(over.budgetNote == "3 over this shoot’s goal of 2 (10 stacks an hour of shooting).")
+        let over = await open(reviewDay(budget: 2)).summary       // four kept stacks, since the Lightroom reject won on 150
+        #expect(over.overBudget == 2)
+        #expect(over.budgetHeading == "Kept stacks · 4 of 2")
+        #expect(over.budgetNote == "2 over this shoot’s goal of 2 (10 stacks an hour of shooting).")
         #expect(over.budgetDropHint == "Tap a stack to drop it.")
         let within = await open(reviewDay(budget: 9)).summary
         #expect(within.overBudget == 0 && within.budgetHeading == nil && within.budgetDropHint == nil)
-        #expect(within.budgetNote == "Kept 5 of this shoot’s goal of 9.")
+        #expect(within.budgetNote == "Kept 4 of this shoot’s goal of 9.")
         #expect(await open(reviewDay(budget: 0)).summary.budgetNote == nil)
     }
 
@@ -391,9 +416,9 @@ struct CullCardTests {
 
     @Test func theGoalSaysWhatItIsBasedOn() async throws {
         let over = await open(goal(reviewDay(), 2, basis: "a third of 6 stacks")).summary
-        #expect(over.budgetNote == "3 over this shoot’s goal of 2 (a third of 6 stacks).")
+        #expect(over.budgetNote == "2 over this shoot’s goal of 2 (a third of 6 stacks).")
         let within = await open(goal(reviewDay(), 11, basis: "a third of 33 stacks")).summary
-        #expect(within.budgetNote == "Kept 5 of this shoot’s goal of 11 (a third of 33 stacks).")
+        #expect(within.budgetNote == "Kept 4 of this shoot’s goal of 11 (a third of 33 stacks).")
 
         let cards = await open(goal(cullDay((0..<4).map { cullStack($0, .single, [cullFrame(10 + $0)]) }), 11,
                                     basis: "a third of 33 stacks"))
@@ -413,7 +438,7 @@ struct CullCardTests {
             let bar = try #require(cards.budgetBar)
             #expect(bar.detail == "10 stacks an hour of shooting (1.2 h)")
             #expect(bar.explanation == "Goal 5: 10 stacks an hour of shooting (1.2 h). A pano or bracket counts as one.")
-            #expect(await open(goal(reviewDay(), 9, basis: basis)).summary.budgetNote == "Kept 5 of this shoot’s goal of 9.")
+            #expect(await open(goal(reviewDay(), 9, basis: basis)).summary.budgetNote == "Kept 4 of this shoot’s goal of 9.")
         }
     }
 

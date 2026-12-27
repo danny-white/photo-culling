@@ -461,7 +461,7 @@ private struct CullStripPhoto: View {
     }
 }
 
-/// A frame's mark as a pill: `Kept ★★★`, `Hero`, `Rejected`, `Picked in Lightroom`.
+/// A frame's mark as a pill: `Kept ★★★`, `Hero`, `Rejected`, `Kept · LR`.
 struct CullMarkPill: View {
     let mark: FrameMark
 

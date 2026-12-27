@@ -54,8 +54,8 @@ struct CullDaysModelTests {
         #expect(model.returnTarget(for: done.id, openedFrom: .favorites) == .top)
         #expect(model.inProgress.map(\.id) == [busy.id])
         #expect(model.onThisDay.isEmpty)
-        #expect(model.years.map(\.id) == ["2024"])
-        #expect(model.places.map(\.id) == ["London"])
+        #expect(model.years.map(\.id) == ["2025", "2024"])
+        #expect(model.places.map(\.id) == ["London", "No location"])
         #expect(model.unsentDays.contains(done))
         model.showCompleted = true
         #expect(model.favorites.map(\.id) == [done.id, lr.id, busy.id, fresh.id])
@@ -127,8 +127,8 @@ struct CullDaysModelTests {
         #expect(model.years.map(\.year) == ["2026", "2025", "misc"])
         let y2026 = model.years[0]
         #expect(y2026.months.map(\.name) == ["October", "September"])
-        #expect(y2026.months.map(\.title) == ["October · 1", "September · 2"])
-        #expect(y2026.months[0].rows.map(\.day.day) == ["2026/2026-10-10"])
+        #expect(y2026.months.map(\.title) == ["October · 2", "September · 2"])
+        #expect(y2026.months[0].rows.map(\.day.day) == ["2026/2026-10-12", "2026/2026-10-10"])
         #expect(y2026.months[1].rows.map(\.day.day) == ["2026/2026-09-30", "2026/2026-09-03"])
         #expect(model.years[2].months.map(\.name) == ["Other folders"])
     }
@@ -194,7 +194,7 @@ struct CullDaysModelTests {
         model.showCompleted = true
         await model.load()
         #expect(model.inProgress.first?.meta == "100 frames · 80 stacks · 1 stack needs a decision")
-        #expect(model.years.first?.months.first?.rows.first?.meta == "100 frames · 80 stacks")   // finished: no reason
+        #expect(model.years.first?.months.first?.rows.last?.meta == "100 frames · 80 stacks")   // finished: no reason
     }
 
     @Test func theNewestYearStartsOpenAndTheRestAreToggled() async {
@@ -268,12 +268,31 @@ struct CullDaysModelTests {
         await model.load()
         let row = model.inProgress[0]
         #expect(row.title == "Thu, 1 Oct 2026")
-        #expect(row.meta == "120 frames · 84 stacks · 20 done in Lightroom")
+        #expect(row.meta == "120 frames · 84 stacks")
         #expect(row.place == "greenwood, washington")
         #expect(row.thumbs == [9, 8, 7])
         #expect(row.percent == 25 && row.showsBar)
         #expect(row.tag == .init(text: "25%", style: .normal))
         #expect(row.summary == "Dune walk\nand sunset" && row.why == nil && row.match == nil)
+    }
+
+    @Test func completeDaysHaveFullBarsAndPartialDaysUseCombinedStackProgress() async throws {
+        let done = listDay("2025-10-09", frames: 498, stacks: 229, decided: 136, finished: true, lrDone: 191)
+        let lr = listDay("2025-10-08", stacks: 20, lrDone: 20)
+        let started = listDay("2025-10-07", stacks: 20, lrDone: 8)
+        var mixed = listDay("2025-10-06", frames: 1000, stacks: 20, decided: 600, lrDone: 12)
+        mixed.openStacks = 5
+        let (model, _) = makeModel([done, lr, started, mixed])
+        model.showCompleted = true
+        await model.load()
+        let rows = try #require(model.years.first?.months.first?.rows)
+        #expect(rows.prefix(2).allSatisfy { $0.showsBar && $0.percent == 100 && $0.pcFraction == 1 })
+        #expect(model.inProgress.map(\.percent) == [40, 75])
+        #expect(model.inProgress.first?.meta.hasSuffix("12 stacks need a decision") == true)
+        #expect(model.inProgress.last?.meta.hasSuffix("5 stacks need a decision") == true)
+        #expect(model.row(rows[0], pending: [100]).phoneFraction == 0)
+        model.toggleFavorite(mixed.id)
+        #expect(model.favorites.first?.percent == 75)
     }
 
     // MARK: The bar: the PC's decisions, then the phone's
@@ -298,8 +317,8 @@ struct CullDaysModelTests {
         #expect(laid.percent == 54)
         #expect(laid.tag == .init(text: "54%", style: .normal))
         #expect(laid.showsBar)
-        #expect(laid.barDescription == "4% on the PC, 50% on this phone, 54% in all")
-        #expect(row.barDescription == "4% on the PC")
+        #expect(laid.barDescription == "4% decided, 50% pending on this phone, 54% in all")
+        #expect(row.barDescription == "4% decided")
         // The queue drained: the phone's part is gone.
         #expect(model.row(laid, pending: []).phoneFraction == 0)
         #expect(model.row(laid, pending: []).tag == .init(text: "4%", style: .normal))
@@ -330,7 +349,7 @@ struct CullDaysModelTests {
         let laid = model.row(row, pending: Set(1..<11))
         #expect(laid.showsBar && laid.pcFraction == 0 && laid.phoneFraction == 0.1)
         #expect(laid.tag == .init(text: "10%", style: .normal))
-        #expect(laid.barDescription == "0% on the PC, 10% on this phone, 10% in all")
+        #expect(laid.barDescription == "0% decided, 10% pending on this phone, 10% in all")
     }
 
     @Test func anUndoOnlyDayCountsAsPendingByDaySays() async {
@@ -367,12 +386,13 @@ struct CullDaysModelTests {
             cullStack(0, .single, [cullFrame(1, decision: draft(.pick))]),
             cullStack(1, .single, [cullFrame(2, decision: draft(.reject), partners: ["DSC00002.JPG"])]),
             cullStack(2, .single, [cullFrame(3)]),
+            cullStack(3, .burst, [cullFrame(4), cullFrame(5, lr: lrByYou(pick: 1))]),
         ])
         #expect(store.decidedFrames(in: day.day) == nil)                       // not saved
-        try store.begin(day: day.day, frames: 3, photos: [1, 2, 3])
+        try store.begin(day: day.day, frames: 5, photos: [1, 2, 3, 4, 5])
         try store.writeDay(day.day, Data(cullJSON(day).utf8))
         try store.finish(day: day.day)
-        #expect(store.decidedFrames(in: day.day) == [1, 2, 90_002])
+        #expect(store.decidedFrames(in: day.day) == [1, 2, 90_002, 4, 5])
     }
 
     @Test func anUndatedRowShowsItsFolderAndId() async {
@@ -389,7 +409,7 @@ struct CullDaysModelTests {
         #expect(await tag(listDay("2026-10-01", decided: 5, landed: 3)) == .init(text: "Synced", style: .quiet))
         #expect(await tag(listDay("2026-10-01", decided: 5, sentAt: "2026-10-02T08:30:00")) == .init(text: "Sent", style: .quiet))
         #expect(await tag(listDay("2026-10-01", decided: 5, finished: true)) == .init(text: "Done", style: .quiet))
-        #expect(await tag(listDay("2026-10-01", stacks: 10, lrDone: 10)) == .init(text: "In Lightroom", style: .quiet))
+        #expect(await tag(listDay("2026-10-01", stacks: 10, lrDone: 10)) == .init(text: "Done", style: .quiet))
         #expect(await tag(listDay("2026-10-01", decided: 5)) == .init(text: "5%", style: .normal))
         #expect(await tag(listDay("2026-10-01")) == nil)
         #expect(await tag(listDay("2026-10-01", decided: 1, conflicts: 1))?.text == "1 conflict")
@@ -591,11 +611,11 @@ struct CullDaysModelTests {
         return model
     }
 
-    @Test func aDayCulledFromItsYearComesBackInProgress() async {
+    @Test func aDayStartedFromItsYearStaysThereAndAppearsInProgress() async {
         let model = await comingBack(
             before: [listDay("2026-10-10"), listDay("2026-09-03")],
             after: [listDay("2026-10-10", decided: 5), listDay("2026-09-03")])
-        #expect(model.returnTarget(for: "2026/2026-10-10", openedFrom: .year("2026")) == .row(.inProgress))
+        #expect(model.returnTarget(for: "2026/2026-10-10", openedFrom: .year("2026")) == .stay)
     }
 
     @Test func aDayThatDidNotMoveLeavesTheListWhereItIs() async {
