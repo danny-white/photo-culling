@@ -93,3 +93,52 @@ struct CullTrimTests {
         #expect(model.decisions[100]?.flag == .reject)
     }
 }
+
+@MainActor
+@Suite("Cull: the way on from the review")
+struct CullReviewWayOnTests {
+    private func open(_ day: CullDay) async -> CullSessionModel {
+        let model = CullRig(day: day).session()
+        await model.load()
+        return model
+    }
+
+    /// Two decided stacks (one in Lightroom already, so nothing to send) and two open.
+    private func partDay() -> CullDay {
+        cullDay([
+            cullStack(0, .single, [cullFrame(100, lr: lrByYou(pick: 1))]),
+            cullStack(1, .single, [cullFrame(101)]),
+            cullStack(2, .single, [cullFrame(102, lr: lrByYou(pick: 1))]),
+            cullStack(3, .single, [cullFrame(103)]),
+        ])
+    }
+
+    @Test func nothingToSendWithStacksLeftGoesToTheFirstOne() async {
+        let model = await open(partDay())
+        model.openReview()
+        let summary = model.summary
+        #expect(!summary.canSend && summary.openStacks == 2)
+        #expect(summary.goToOpenLabel == "Go to the 2 left" && summary.statusText == nil)
+        model.goToFirstOpen()
+        #expect(model.screen == .cards && model.cursor == 1 && !model.openedFromReview)
+    }
+
+    @Test func somethingToSendKeepsSendAndStillOffersTheStacksLeft() async {
+        let day = cullDay([
+            cullStack(0, .single, [cullFrame(100, decision: draft(.pick))]),
+            cullStack(1, .single, [cullFrame(101)]),
+        ])
+        let model = await open(day)
+        model.openReview()
+        let summary = model.summary
+        #expect(summary.canSend && summary.sendLabel == "Send 1 to Lightroom")
+        #expect(summary.goToOpenLabel == "Go to the 1 left")
+    }
+
+    @Test func aFinishedDayWithNothingToSendSaysSoAsText() async {
+        let day = cullDay([cullStack(0, .single, [cullFrame(100, lr: lrByYou(pick: 1))])])
+        let summary = await open(day).summary
+        #expect(summary.goToOpenLabel == nil && !summary.canSend)
+        #expect(summary.statusText == "This day is in Lightroom.")
+    }
+}

@@ -195,6 +195,13 @@ public struct CullSummary: Sendable, Hashable {
     public let sendLabel: String
     /// Whether there is anything to send. The button is also off while a send is running.
     public let canSend: Bool
+    /// Stacks with no decision yet.
+    public let openStacks: Int
+    /// `Go to the 5 left`: the way to the first of them; nil when none is left.
+    public let goToOpenLabel: String?
+    /// Plain text for a finished day with nothing to send (`This day is in Lightroom.`, `Nothing to send.`);
+    /// nil while stacks are open or there is something to send.
+    public let statusText: String?
 }
 
 /// Trim mode on the review: the kept stacks that can be dropped one tap at a time, and the ones

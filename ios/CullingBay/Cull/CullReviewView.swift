@@ -408,31 +408,73 @@ struct CullReviewView: View {
     private func reviewFooter(_ summary: CullSummary) -> some View {
         let layout = typeSize.isAccessibilitySize
             ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout(spacing: 8))
-        return layout {
-            Button("Back to days") { dismiss() }
-                .buttonStyle(CullFooterStyle(isPrimary: false))
-            refreshButton
-            Button {
-                Task {
-                    await session.send()
-                    // A sent day may no longer need keeping on the phone.
-                    services.offline.sync()
-                }
-            } label: {
-                if session.isSending {
-                    ProgressView().tint(.black)
-                } else {
-                    Text(summary.sendLabel)
+        // With nothing to send, the way to the stacks left is the main button. With something
+        // to send, Send stays the main button and the way to them is the row above it.
+        let goesToOpen = summary.goToOpenLabel != nil && !summary.canSend
+        return VStack(spacing: 8) {
+            if let text = summary.statusText {
+                Text(text)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 2)
+            }
+            if let label = summary.goToOpenLabel, summary.canSend {
+                onwardRow(title: label, detail: nil) { session.goToFirstOpen() }
+            }
+            layout {
+                Button("Back to days") { dismiss() }
+                    .buttonStyle(CullFooterStyle(isPrimary: false))
+                refreshButton
+                if goesToOpen, let label = summary.goToOpenLabel {
+                    Button(label) { session.goToFirstOpen() }
+                        .buttonStyle(CullFooterStyle(isPrimary: true))
+                } else if summary.canSend {
+                    Button {
+                        Task {
+                            await session.send()
+                            // A sent day may no longer need keeping on the phone.
+                            services.offline.sync()
+                        }
+                    } label: {
+                        if session.isSending {
+                            ProgressView().tint(.black)
+                        } else {
+                            Text(summary.sendLabel)
+                        }
+                    }
+                    .buttonStyle(CullFooterStyle(isPrimary: true))
+                    .disabled(!summary.canSend || session.isSending)
+                    .accessibilityLabel(session.isSending ? "Sending" : summary.sendLabel)
                 }
             }
-            .buttonStyle(CullFooterStyle(isPrimary: true))
-            .disabled(!summary.canSend || session.isSending)
-            .accessibilityLabel(session.isSending ? "Sending" : summary.sendLabel)
         }
         .padding(.horizontal, 12)
         .padding(.top, 10)
         .padding(.bottom, 6)
         .background(Color.black)
+    }
+
+    /// A full-width row above the footer buttons that leads on: to the stacks left, or to the next day.
+    private func onwardRow(title: String, detail: String?, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title).font(.subheadline.weight(.semibold))
+                    if let detail { Text(detail).font(.caption).foregroundStyle(.secondary) }
+                }
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.right")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(Color.accentColor)
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 14)
+            .frame(maxWidth: .infinity, minHeight: 50, alignment: .leading)
+            .background(CullStyle.panel, in: RoundedRectangle(cornerRadius: 14))
+            .contentShape(RoundedRectangle(cornerRadius: 14))
+        }
+        .buttonStyle(.plain)
     }
 
     /// Loads the day again for the receipts, after waiting for the taps to be saved (the messages

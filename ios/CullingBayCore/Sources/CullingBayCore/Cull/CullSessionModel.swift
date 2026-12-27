@@ -616,6 +616,9 @@ public final class CullSessionModel {
                 lightroomPicked: stack.frames.contains { board.lrMark($0) == .pick })
         }
         let isFinished = board.firstOpen() == nil
+        let openStacks = board.stacks.count - board.doneCount
+        let sendLabel = unsent > 0 ? "Send \(unsent) to Lightroom" : queued > 0 ? "Waiting for Lightroom"
+            : landed > 0 || (decided.isEmpty && board.lrDone > 0) ? "In Lightroom" : "Send to Lightroom"
         return CullSummary(
             kept: kept, hero: hero, rejected: rejected, unflagged: unflagged.count,
             subtitle: isFinished ? "Day finished" : "Rejects so far", isFinished: isFinished,
@@ -629,9 +632,11 @@ public final class CullSessionModel {
             keptStacks: keptList, unflaggedFrames: unflagged, mergeSources: sources,
             rejectsFromBursts: burstRejects, rejectsFromMerges: mergeRejects, rejectsOutright: outright,
             overBudget: max(0, over), budgetHeading: heading, trimLabel: trimLabel, budgetNote: note,
-            sendLabel: unsent > 0 ? "Send \(unsent) to Lightroom" : queued > 0 ? "Waiting for Lightroom"
-                : landed > 0 || (decided.isEmpty && board.lrDone > 0) ? "In Lightroom" : "Send to Lightroom",
-            canSend: unsent > 0)
+            sendLabel: sendLabel, canSend: unsent > 0, openStacks: openStacks,
+            goToOpenLabel: openStacks > 0 ? "Go to the \(openStacks) left" : nil,
+            statusText: openStacks > 0 || unsent > 0 ? nil
+                : sendLabel == "In Lightroom" ? "This day is in Lightroom."
+                : sendLabel == "Waiting for Lightroom" ? "Waiting for Lightroom’s next sync." : "Nothing to send.")
     }
 
     // MARK: Moving
@@ -695,6 +700,19 @@ public final class CullSessionModel {
             return
         }
         picker = nil
+        screen = .cards
+        saveProgress(browsing: true)
+        warmCards()
+    }
+
+    /// From the review, the cards at the first stack with no decision.
+    public func goToFirstOpen() {
+        guard screen == .summary, let i = board.firstOpen() else { return }
+        endTrim()
+        cursor = i
+        openedFromReview = false
+        pickerReturnsToReview = false
+        reviewFrameID = nil
         screen = .cards
         saveProgress(browsing: true)
         warmCards()
