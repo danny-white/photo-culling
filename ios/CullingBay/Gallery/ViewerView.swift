@@ -42,6 +42,11 @@ struct ViewerView: View {
                     bottomBar
                 }
                 .transition(.opacity)
+            } else if quickSave.notice != nil {
+                VStack {
+                    Spacer()
+                    saveNotice.padding(.horizontal, 16).padding(.bottom, 16)
+                }
             }
         }
         .preferredColorScheme(.dark)
@@ -121,6 +126,7 @@ struct ViewerView: View {
 
     private var bottomBar: some View {
         VStack(alignment: .leading, spacing: 6) {
+            saveNotice.padding(.bottom, 2)
             Text(viewer.whenText).font(.subheadline.weight(.bold))
             if !viewer.whereText.isEmpty {
                 Text(viewer.whereText).font(.footnote).opacity(0.85)
@@ -129,11 +135,15 @@ struct ViewerView: View {
                 Text(viewer.caption).font(.footnote).opacity(0.7)
             }
             HStack(spacing: 8) {
-                ViewerButton(title: "Save", systemImage: "square.and.arrow.down") {
-                    if let photo = viewer.current {
-                        export = services.makeExport([photo], action: .save)
-                    }
+                ViewerButton(
+                    title: saveIsRunning ? "Saving…" : "Save", systemImage: "square.and.arrow.down",
+                    longPress: { openSaveSheet() },
+                    longPressName: "Choose format and options"
+                ) {
+                    quickSaveCurrent()
                 }
+                .disabled(saveIsRunning)
+                .accessibilityLabel("Save")
                 ViewerButton(title: "Share", systemImage: "square.and.arrow.up") {
                     if let photo = viewer.current {
                         export = services.makeExport([photo], action: .share)
@@ -173,6 +183,35 @@ struct ViewerView: View {
             LinearGradient(colors: [.clear, .black.opacity(0.7)], startPoint: .top, endPoint: .bottom)
                 .ignoresSafeArea()
                 .allowsHitTesting(false))
+    }
+
+    // MARK: Save
+
+    private var quickSave: QuickSaveModel { services.quickSave }
+
+    private var saveIsRunning: Bool {
+        guard let id = viewer.current?.id else { return false }
+        return quickSave.saving.contains(id)
+    }
+
+    @ViewBuilder
+    private var saveNotice: some View {
+        if let notice = quickSave.notice {
+            SaveNoticeView(
+                text: notice.text(current: viewer.current?.id), failed: notice.actionTitle == "Try again",
+                actionTitle: notice.actionTitle, id: notice.id,
+                perform: { quickSave.perform(notice) }, dismiss: { quickSave.dismiss(notice.id) })
+        }
+    }
+
+    /// Saves in the format used last. The first save of a RAW opens the sheet, where the choice is made.
+    private func quickSaveCurrent() {
+        guard let photo = viewer.current else { return }
+        if quickSave.save(photo) == .needsSheet { openSaveSheet() }
+    }
+
+    private func openSaveSheet() {
+        if let photo = viewer.current { export = services.makeExport([photo], action: .save) }
     }
 
     // MARK: Actions
@@ -264,24 +303,97 @@ private struct ViewerNeighbour: View {
     }
 }
 
-/// An icon over a short label, for the viewer's bottom row.
+/// An icon over a short label, for the viewer's bottom row. `longPress` adds a second action for a
+/// press and hold, and for VoiceOver under `longPressName`.
 private struct ViewerButton: View {
     let title: String
     let systemImage: String
+    var longPress: (() -> Void)?
+    var longPressName = ""
     let action: () -> Void
+    @Environment(\.isEnabled) private var isEnabled
+
+    init(
+        title: String, systemImage: String, longPress: (() -> Void)? = nil, longPressName: String = "",
+        action: @escaping () -> Void
+    ) {
+        self.title = title
+        self.systemImage = systemImage
+        self.longPress = longPress
+        self.longPressName = longPressName
+        self.action = action
+    }
 
     var body: some View {
-        Button(action: action) {
-            VStack(spacing: 4) {
-                Image(systemName: systemImage).font(.title3)
-                // One size for the whole row: scaling each label to fit made the same word a
-                // different size from one photo to the next, as the row gained or lost a button.
-                Text(title).font(.caption2).lineLimit(1)
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 8)
-            .background(Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 10))
+        if let longPress {
+            face
+                .onTapGesture { if isEnabled { action() } }
+                .onLongPressGesture(minimumDuration: 0.5) { if isEnabled { longPress() } }
+                .accessibilityElement(children: .combine)
+                .accessibilityAddTraits(.isButton)
+                .accessibilityAction { action() }
+                .accessibilityAction(named: longPressName) { longPress() }
+        } else {
+            Button(action: action) { face }
+                .buttonStyle(.plain)
         }
-        .buttonStyle(.plain)
+    }
+
+    private var face: some View {
+        VStack(spacing: 4) {
+            Image(systemName: systemImage).font(.title3)
+            // One size for the whole row: scaling each label to fit made the same word a
+            // different size from one photo to the next, as the row gained or lost a button.
+            Text(title).font(.caption2).lineLimit(1)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 8)
+        .background(Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 10))
+        .opacity(isEnabled ? 1 : 0.6)
+        .contentShape(RoundedRectangle(cornerRadius: 10))
+    }
+}
+
+/// What the last one-tap Save did, over the viewer's bottom bar, with its one follow-up button.
+/// A success goes after a few seconds (and stays while VoiceOver runs, so the button can be reached);
+/// a failure stays until it is tapped or tried again.
+private struct SaveNoticeView: View {
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverRunning
+    let text: String
+    let failed: Bool
+    let actionTitle: String?
+    let id: Int
+    let perform: () -> Void
+    let dismiss: () -> Void
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: failed ? "exclamationmark.triangle.fill" : "checkmark")
+                .foregroundStyle(failed ? Color.orange : Color.green)
+                .font(.body.weight(.semibold))
+            Text(text)
+                .font(.subheadline)
+                .foregroundStyle(.white)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .onTapGesture { dismiss() }
+            if let actionTitle {
+                Button(actionTitle) {
+                    perform()
+                }
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(Color.accentColor)
+                .frame(minHeight: 44)
+            }
+        }
+        .padding(.horizontal, 16)
+        .frame(minHeight: 48)
+        .background(Color(white: 0.17), in: RoundedRectangle(cornerRadius: 14))
+        .id(id)
+        .task(id: id) {
+            if failed || (actionTitle != nil && voiceOverRunning) { return }
+            do { try await Task.sleep(for: .seconds(5)) } catch { return }
+            dismiss()
+        }
+        .onAppear { AccessibilityNotification.Announcement(text).post() }
     }
 }
