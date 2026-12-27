@@ -136,6 +136,19 @@ public final class CullDaysModel {
         case place
     }
 
+    /// Filter chips for the Cull tab's Days list (Option A): `all` shows the chronological
+    /// timeline immediately; the other chips surface focused queues on demand.
+    public enum DaysFilter: String, CaseIterable, Sendable, Hashable, Identifiable {
+        case all
+        case inProgress
+        case nearlyDone
+        case favorites
+        case onThisDay
+        case completed
+
+        public var id: String { rawValue }
+    }
+
     public private(set) var phase: Phase = .idle
     private static let favoritesKey = "cullFavoriteDays"
     private static let completedKey = "cullShowCompleted"
@@ -197,6 +210,8 @@ public final class CullDaysModel {
 
     /// Unculled days from this week in earlier years, at most four.
     public private(set) var onThisDay: [CullDayRow] = []
+    /// Completed days, newest first, for the Completed filter chip.
+    public private(set) var completedDays: [CullDayRow] = []
     /// All visible days, by year and then month, in the order the server lists them.
     public private(set) var years: [CullYear] = []
     /// All visible days, grouped by place (most days first, `No location` last).
@@ -312,6 +327,35 @@ public final class CullDaysModel {
         if changed { onOpenYearsChanged?(openYears) }
     }
 
+    /// Rows for a non-`all` filter chip.
+    public func rows(for filter: DaysFilter) -> [CullDayRow] {
+        switch filter {
+        case .all: []
+        case .inProgress: inProgress
+        case .nearlyDone: nearlyDone
+        case .favorites: favorites
+        case .onThisDay: onThisDay
+        case .completed: completedDays
+        }
+    }
+
+    /// Badge count for a filter chip; nil for `all`.
+    public func count(for filter: DaysFilter) -> Int? {
+        switch filter {
+        case .all: nil
+        default: rows(for: filter).count
+        }
+    }
+
+    /// Filters with rows to show, always starting with `all`.
+    public var availableFilters: [DaysFilter] {
+        var result: [DaysFilter] = [.all]
+        for filter in [DaysFilter.inProgress, .nearlyDone, .favorites, .onThisDay, .completed] {
+            if !rows(for: filter).isEmpty { result.append(filter) }
+        }
+        return result
+    }
+
     // MARK: Coming back from a day
 
     /// A part of the list that holds day rows.
@@ -320,6 +364,7 @@ public final class CullDaysModel {
         case nearlyDone
         case inProgress
         case onThisDay
+        case completed
         /// The months of one year (`2026`).
         case year(String)
         /// One place group (`greenwood, washington` or `No location`).
@@ -353,6 +398,7 @@ public final class CullDaysModel {
         case .nearlyDone: nearlyDone.contains { $0.day.day == day }
         case .inProgress: inProgress.contains { $0.day.day == day }
         case .onThisDay: onThisDay.contains { $0.day.day == day }
+        case .completed: completedDays.contains { $0.day.day == day }
         case .year(let year):
             years.first { $0.year == year }?.months.contains { $0.rows.contains { $0.day.day == day } } ?? false
         case .place(let name):
@@ -389,6 +435,7 @@ public final class CullDaysModel {
         dayByID = Dictionary(list.map { ($0.day, $0) }, uniquingKeysWith: { first, _ in first })
         inProgress = list.filter(\.cullInProgress).map { row($0) }
         onThisDay = earlierYears().map { row($0) }
+        completedDays = list.filter(\.isCullComplete).map { row($0) }
         rebuildSections()
         hasLoaded = true
         refreshError = nil
