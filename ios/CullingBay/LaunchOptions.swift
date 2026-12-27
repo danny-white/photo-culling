@@ -15,6 +15,7 @@ import Foundation
 /// - `-CBOpenFocus 1` opens the 1:1 focus check on the card (or on the picker's frame, with
 ///   `-CBOpenPicker`), `-CBLinked 1` turns linked zoom on, and `-CBFocusStep 1` steps on to the
 ///   next frame once the first page is in place, to show the same spot on it;
+/// - `-CBOpenRejects grid` opens the Likely rejects pass on its grid, and `card` on its first card;
 /// - `-CBReadOnly 1` refuses every request that is not a GET, so nothing can reach the server
 ///   (a decision, an undo, a saved position, a Send, or a timing report).
 enum LaunchOptions {
@@ -52,6 +53,7 @@ enum LaunchOptions {
     }
 
     static var openStack: Int? { integer("CBOpenStack") }
+    static var openRejects: String? { UserDefaults.standard.string(forKey: "CBOpenRejects") }
     static var openPicker: Bool { UserDefaults.standard.bool(forKey: "CBOpenPicker") }
     static var pickerFrame: Int? { integer("CBPickerFrame") }
     static var openFocus: Bool { UserDefaults.standard.bool(forKey: "CBOpenFocus") }
@@ -67,6 +69,10 @@ enum LaunchOptions {
     @MainActor
     static func apply(to session: CullSessionModel) {
         if let stack = openStack { session.look(at: stack) }
+        if let side = openRejects {
+            session.openRejects()
+            if side == "card" { session.showRejectCards() }
+        }
         if openPicker {
             session.openPicker()
             if let frame = pickerFrame { session.picker?.show(frame) }

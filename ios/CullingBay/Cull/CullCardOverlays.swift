@@ -43,7 +43,7 @@ struct CullBadgesView: View {
                     Text(badge.text)
                 }
                 .font(.caption2.weight(.semibold))
-                .foregroundStyle(badge.style == .lightroom ? Color.white : Color.yellow)
+                .foregroundStyle(ink(badge.style))
                 .padding(.horizontal, 8)
                 .padding(.vertical, 5)
                 .background(Color.black.opacity(0.62), in: Capsule())
@@ -53,6 +53,14 @@ struct CullBadgesView: View {
                     }
                 }
             }
+        }
+    }
+
+    private func ink(_ style: CullBadge.Style) -> Color {
+        switch style {
+        case .hint, .measured: .yellow
+        case .lightroom, .suggestion: .white
+        case .likelyReject: Color(red: 1, green: 0.54, blue: 0.51)
         }
     }
 }

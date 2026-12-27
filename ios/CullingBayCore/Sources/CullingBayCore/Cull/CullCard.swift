@@ -9,6 +9,10 @@ public struct CullBadge: Sendable, Hashable {
         case measured
         /// An opposing Lightroom mark, such as `Rejected in LR`.
         case lightroom
+        /// The day's scores: `Suggested`.
+        case suggestion
+        /// The day's lowest scores, in the Likely rejects pass.
+        case likelyReject
     }
 
     public let text: String

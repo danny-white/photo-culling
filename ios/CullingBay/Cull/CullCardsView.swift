@@ -164,12 +164,40 @@ struct CullCardsView: View {
         VStack(spacing: 0) {
             cardsHeader
             CullProgressBar(fraction: session.progressFraction)
-            if let bar = session.budgetBar {
-                CullBudgetBarView(bar: bar) { session.explainGoal() }
+            HStack(spacing: 0) {
+                if let bar = session.budgetBar {
+                    CullBudgetBarView(bar: bar) { session.explainGoal() }
+                } else {
+                    Spacer(minLength: 0)
+                }
+                if let link = session.likelyRejectsLink { likelyRejects(link) }
             }
             CullOfflineBanner(queue: session.queue)
         }
         .transition(.opacity)
+    }
+
+    /// The way into the Likely rejects pass, at the end of the goal's line. It is 44 pt tall to
+    /// touch, reaching over the lines around it, without making the bar taller.
+    private func likelyRejects(_ text: String) -> some View {
+        Button { session.openRejects() } label: {
+            HStack(spacing: 3) {
+                Text(text).monospacedDigit()
+                Image(systemName: "chevron.right").imageScale(.small)
+            }
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(Color.accentColor)
+            .lineLimit(1)
+            .fixedSize()
+            .padding(.leading, 4)
+            .padding(.trailing, 14)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.top, 6)
+        .padding(.vertical, -14)
+        .accessibilityHint("Goes through the lowest-scored photos together")
     }
 
     @ViewBuilder
@@ -290,6 +318,24 @@ struct CullCardsView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         // A card dragged or sent away is cut off at the edge of the stage, not drawn over the bars.
         .clipped()
+        .overlay(alignment: .bottomLeading) {
+            if chrome, let other = session.lookAlike, session.card?.status.isDone == false {
+                Button { move(.next) { session.showLookAlike() } } label: {
+                    Label("Look-alike", systemImage: "square.on.square")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color.black.opacity(0.7), in: Capsule())
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .padding(.leading, 8)
+                .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                .accessibilityHint("Goes to a similar photo from this day, in stack \(other.id + 1)")
+            }
+        }
         .overlay(alignment: .bottom) {
             CullToastView(session: session)
                 .padding(.horizontal, 12)

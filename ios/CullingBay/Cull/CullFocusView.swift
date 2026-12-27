@@ -70,7 +70,7 @@ struct CullFocusView: View {
                             PanoramaNavigator(
                                 pano: pano, id: focus.frame.id, zoom: zoom,
                                 showSeams: $showSeams, seamIndex: $seamIndex)
-                            if focus.returnScreen == .cards, let note = session.panoramaNote {
+                            if focus.returnScreen != .picker, let note = session.panoramaNote {
                                 Text(note).font(.caption).foregroundStyle(.secondary)
                             }
                         }
@@ -127,7 +127,7 @@ struct CullFocusView: View {
                     if focus.canStep {
                         compactStepPills
                     }
-                    if focus.returnScreen == .cards {
+                    if focus.returnScreen != .picker {
                         compactDecidePills
                     }
                 }
@@ -225,7 +225,7 @@ struct CullFocusView: View {
         VStack(spacing: 8) {
             if focus.isMergedHDR { evShiftBar }
             if focus.canStep { stepRow }
-            if focus.returnScreen == .cards { decideRow }
+            if focus.returnScreen != .picker { decideRow }
         }
         .padding(.horizontal, 14)
         .padding(.bottom, 8)

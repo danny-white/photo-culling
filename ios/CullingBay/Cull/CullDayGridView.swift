@@ -17,6 +17,17 @@ struct CullDayGridView: View {
         NavigationStack {
             VStack(spacing: 0) {
                 filterBar(counts: counts)
+                if session.canOrderByScore {
+                    Picker("Order", selection: Binding(
+                        get: { session.isBestFirst }, set: { session.setBestFirst($0) }
+                    )) {
+                        Text("Shot order").tag(false)
+                        Text("Best scenes first").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, 6)
+                }
                 if items.isEmpty {
                     Text(emptyMessage)
                         .font(.subheadline)
@@ -70,6 +81,9 @@ struct CullDayGridView: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
                 filterChip(.all, count: counts.all, tint: .white)
+                if session.likelyRejectCount > 0 || filter == .likelyRejects {
+                    filterChip(.likelyRejects, count: session.likelyRejectCount, tint: .white)
+                }
                 filterChip(.picks, count: counts.picks, tint: .green)
                 filterChip(.rejects, count: counts.rejects, tint: .red)
                 filterChip(.unflagged, count: counts.unflagged, tint: Color(.systemGray))
@@ -196,6 +210,7 @@ struct CullDayGridView: View {
         case .picks: "No picks yet."
         case .rejects: "No rejects yet."
         case .unflagged: "Every stack is decided."
+        case .likelyRejects: "No likely rejects left."
         }
     }
 }

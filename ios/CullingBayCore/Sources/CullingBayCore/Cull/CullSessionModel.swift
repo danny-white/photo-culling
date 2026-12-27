@@ -34,6 +34,9 @@ public final class CullSessionModel {
         case summary
         case picker
         case focus
+        /// The Likely rejects pass: its grid, and one stack beside its neighbours.
+        case rejectGrid
+        case rejectCard
     }
 
     /// A message for the toast, shown for about 2.8 s. It carries an Undo button when
@@ -64,7 +67,7 @@ public final class CullSessionModel {
 
     /// Filter for the day contact-sheet grid.
     public enum GridFilter: String, CaseIterable, Sendable, Hashable, Identifiable {
-        case all, picks, rejects, unflagged
+        case all, picks, rejects, unflagged, likelyRejects
 
         public var id: String { rawValue }
 
@@ -74,6 +77,7 @@ public final class CullSessionModel {
             case .picks: "Picks"
             case .rejects: "Rejects"
             case .unflagged: "Unflagged"
+            case .likelyRejects: "Likely rejects"
             }
         }
     }
@@ -102,18 +106,18 @@ public final class CullSessionModel {
     public private(set) var phase: Phase = .idle
     /// Why the last `refresh()` failed while the day is on screen; nil otherwise.
     public private(set) var refreshError: String?
-    public private(set) var day: CullDay?
+    public internal(set) var day: CullDay?
     public private(set) var isServedOffline = false
-    public private(set) var screen: Screen = .cards
+    public internal(set) var screen: Screen = .cards
     /// The burst picker, while `screen` is `.picker` (or `.focus` over it).
-    public private(set) var picker: CullPickerModel?
+    public internal(set) var picker: CullPickerModel?
     /// The focus check, while `screen` is `.focus`.
-    public private(set) var focus: CullFocusModel?
+    public internal(set) var focus: CullFocusModel?
     /// The stack on the card, an index into `stacks`.
-    public private(set) var cursor = 0
+    public internal(set) var cursor = 0
     /// Whether the cards were opened by tapping a photo on the review, so Back returns there
     /// instead of to the days.
-    public private(set) var openedFromReview = false
+    public internal(set) var openedFromReview = false
     /// Whether the burst/sources picker was opened directly from a review sub-frame tap, so its
     /// back button returns straight to the review.
     public private(set) var pickerReturnsToReview = false
@@ -126,16 +130,24 @@ public final class CullSessionModel {
     public private(set) var feedback: Feedback?
     public private(set) var isSending = false
     public private(set) var isResetting = false
+    /// Where the Likely rejects pass is, `.rejectGrid` or `.rejectCard`; nil outside it. It stays
+    /// set while the picker or the focus check is open over the pass.
+    public internal(set) var passScreen: Screen?
+    /// Counts the pass's moves, so a card that comes round to itself is drawn afresh.
+    public internal(set) var passStep = 0
+    /// The cards run best scene first instead of in shot order.
+    public internal(set) var isBestFirst = false
 
-    private var board = CullBoard()
-    private var history: [HistoryEntry] = []
+    var rejects = RejectsPass()
+    var board = CullBoard()
+    var history: [HistoryEntry] = []
 
     @ObservationIgnored private let client: CullingBayClient
     @ObservationIgnored private let match: CullMatch?
     @ObservationIgnored private let sleep: CullSleep
     @ObservationIgnored private let keepsDaysOffline: @MainActor () -> Bool
     @ObservationIgnored private let workingOffline: @MainActor () -> Bool
-    @ObservationIgnored private let warmer: CullWarmer?
+    @ObservationIgnored let warmer: CullWarmer?
     @ObservationIgnored private let newActionID: @Sendable () -> String
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var edits = 0
@@ -144,14 +156,18 @@ public final class CullSessionModel {
     @ObservationIgnored private var progressTask: Task<Void, Never>?
 
     /// One tap, kept for Undo: the decisions as they were, and where the cursor was.
-    private struct HistoryEntry {
+    struct HistoryEntry {
         let actionID: String
         let label: String
         var before: [UndoContext.FrameDecision]
         let changes: [CullChange]
-        let cursor: Int
+        var cursor: Int
         let pass: Int
         let returnScreen: Screen
+        /// The stacks a decision of the Likely rejects pass was about, by `Stack.lead`.
+        var passLeads: [Int] = []
+        /// "Not sure" in the pass: it decided nothing, so Undo has nothing to send.
+        var isSkip = false
     }
 
     /// `match` is the search hit the day was opened from: its stacks go first. `keepsDaysOffline`
@@ -274,10 +290,14 @@ public final class CullSessionModel {
                 matches = Matches(count: first.count, label: match.label)
             }
         }
+        if isBestFirst && matches == nil { stacks = RejectsPass.bestFirst(stacks) }
         return Arranged(stacks: stacks, decisions: decisions, matches: matches)
     }
 
     private func open(_ body: CullDay) {
+        passScreen = nil
+        rejects = RejectsPass()
+        isBestFirst = false
         let arranged = arrange(body)
         day = body
         var decisions = arranged.decisions
@@ -363,7 +383,7 @@ public final class CullSessionModel {
             picker = nil
             focus = nil
             pickerReturnsToReview = false
-            screen = board.stacks.isEmpty ? .summary : .cards
+            screen = board.stacks.isEmpty ? .summary : passScreen ?? .cards
         }
         warmCards()
     }
@@ -449,8 +469,12 @@ public final class CullSessionModel {
         case .pano: badges.append(CullBadge(text: "Looks like a panorama", style: .hint))
         case .bracket: badges.append(CullBadge(text: "Looks like a bracket", style: .hint))
         default:
-            if isBurst && frame.id == stack.lead { badges.append(CullBadge(text: "Sharpest", style: .hint)) }
+            // The pass asks whether to keep any of the burst, not which frame.
+            if isBurst && frame.id == stack.lead && passScreen == nil {
+                badges.append(CullBadge(text: "Sharpest", style: .hint))
+            }
         }
+        if let scores = scoreBadge(stack) { badges.insert(scores, at: 0) }
         badges += frame.badges.map { CullBadge(text: $0, style: .measured) }
         if let word = board.lrBadge(frame) {
             badges.append(CullBadge(text: word, style: .lightroom))
@@ -681,6 +705,10 @@ public final class CullSessionModel {
     public func dismissOverlaysForDeepLink() {
         if screen == .focus { closeFocus() }
         if screen == .picker { closePicker() }
+        if passScreen != nil {
+            endPass()
+            screen = .cards
+        }
     }
 
     /// Verdict of stack `index` for lightweight scrubber rendering.
@@ -704,6 +732,7 @@ public final class CullSessionModel {
             case .picks: guard st.isDone, st.verdict != .reject else { return nil }
             case .rejects: guard st.verdict == .reject else { return nil }
             case .unflagged: guard !st.isDone else { return nil }
+            case .likelyRejects: guard isMarked(stack) else { return nil }
             }
             let frame = board.shown(stack)
             let stars = st.isDone && st.verdict != .reject ? board.frameMark(frame)?.stars ?? 0 : 0
@@ -764,7 +793,7 @@ public final class CullSessionModel {
 
     /// Rejects every frame of the stack and moves on. From the picker this is Reject all.
     public func reject() {
-        guard screen == .cards || screen == .picker, let stack = currentStack else { return }
+        guard isOnCard || screen == .picker, let stack = currentStack else { return }
         picker = nil
         pickerReturnsToReview = false
         let label = stack.frames.count > 1
@@ -836,7 +865,7 @@ public final class CullSessionModel {
     /// Keeps the frame on the card, with `stars` (1 to 5) if given, and moves on. On a burst
     /// the other frames are rejected with a note naming the kept one.
     public func keep(stars: Int? = nil) {
-        guard screen == .cards, let stack = currentStack else { return }
+        guard isOnCard, let stack = currentStack else { return }
         let frame = board.shown(stack)
         let sources = panoramaSources
         var rates: [Int: Int] = [:]
@@ -853,7 +882,7 @@ public final class CullSessionModel {
     /// on the first frame; the strip under the card, on the frame the card shows
     /// (`fromStart: false`). Nothing is decided or saved by opening it. A single does not open.
     public func openPicker(fromStart: Bool = true, initialFrameID: Int? = nil) {
-        guard screen == .cards, let stack = currentStack, stack.frames.count > 1 else { return }
+        guard isOnCard, let stack = currentStack, stack.frames.count > 1 else { return }
         picker = CullPickerModel(
             stack: stack, board: board, fromStart: fromStart, initialFrameID: initialFrameID, warmer: warmer)
         pickerReturnsToReview = false
@@ -870,7 +899,7 @@ public final class CullSessionModel {
         if returnToReview {
             screen = .summary
         } else {
-            screen = .cards
+            screen = passScreen ?? .cards
             warmCards()
         }
     }
@@ -900,7 +929,7 @@ public final class CullSessionModel {
         let frames: [Frame]
         let index: Int
         switch screen {
-        case .cards:
+        case .cards, .rejectCard:
             frames = [board.shown(stack)]
             index = 0
         case .picker:
@@ -949,7 +978,7 @@ public final class CullSessionModel {
 
     /// A burst opens on the inspected frame. Choosing keepers is a separate action.
     public func keepFromFocus() {
-        guard screen == .focus, focus?.returnScreen == .cards, let stack = currentStack else { return }
+        guard screen == .focus, focus?.returnScreen != .picker, let stack = currentStack else { return }
         closeFocus()
         if stack.merged == nil && stack.frames.count > 1 {
             openPicker(fromStart: false)
@@ -960,7 +989,7 @@ public final class CullSessionModel {
 
     /// The Reject button of a focus check opened from the card.
     public func rejectFromFocus() {
-        guard screen == .focus, focus?.returnScreen == .cards else { return }
+        guard screen == .focus, focus?.returnScreen != .picker else { return }
         closeFocus()
         tapReject()
     }
@@ -1008,6 +1037,10 @@ public final class CullSessionModel {
 
     /// `commit`: saves the tap, says what happened (with the Lightroom and budget notes), moves on.
     private func commit(_ label: String, _ changes: [CullChange]) {
+        if passScreen != nil {
+            if let stack = currentStack { commitInPass(label, changes, stacks: [stack]) }
+            return
+        }
         act(label, changes)
         showToast(
             label + CullBoard.clashNote(board.lrClashes(changes), board.lrRatedRejects(changes))
@@ -1082,6 +1115,8 @@ public final class CullSessionModel {
             reviewFrameID = nil
             picker = nil
             focus = nil
+            passScreen = nil
+            rejects = RejectsPass()
             cursor = board.firstOpen() ?? 0
             screen = board.stacks.isEmpty ? .summary : .cards
             warmCards()
@@ -1097,12 +1132,12 @@ public final class CullSessionModel {
     }
 
     /// `act`: one tap. The decisions change at once; the write goes to the queue.
-    private func act(_ label: String, _ changes: [CullChange], cursor entryCursor: Int? = nil) {
+    func act(_ label: String, _ changes: [CullChange], cursor entryCursor: Int? = nil, passLeads: [Int] = []) {
         let returnScreen: Screen = screen == .summary ? .summary : .cards
         history.append(HistoryEntry(
             actionID: newActionID(), label: label,
             before: changes.map { .init(id: $0.id, decision: board.decisions[$0.id]) }, changes: changes,
-            cursor: entryCursor ?? cursor, pass: pass, returnScreen: returnScreen))
+            cursor: entryCursor ?? cursor, pass: pass, returnScreen: returnScreen, passLeads: passLeads))
         apply(changes)
         queue.enqueue(.decide(
             actionID: history[history.count - 1].actionID, day: day?.day ?? dayID, label: label,
@@ -1131,10 +1166,17 @@ public final class CullSessionModel {
     /// Takes back the last tap. The decisions return at once; if the server refuses (the tap
     /// already reached Lightroom) they are put back and a toast says so.
     public func undo() {
-        guard let entry = history.popLast() else {
+        guard !history.isEmpty else {
             showToast("Nothing to undo")
             return
         }
+        undo(entryAt: history.count - 1)
+    }
+
+    /// Takes back one tap. Only the newest, or one whose frames no later tap touched, may go.
+    func undo(entryAt index: Int) {
+        let entry = history.remove(at: index)
+        if entry.isSkip { return unskip(entry) }
         edits += 1
         for frame in entry.before { board.decisions[frame.id] = frame.decision }
         queue.enqueue(.undo(actionID: entry.actionID, context: UndoContext(
@@ -1142,10 +1184,15 @@ public final class CullSessionModel {
         pass = entry.pass
         showToast("Undone: " + entry.label)
         signal(.undone)
-        cursor = max(0, min(entry.cursor, board.stacks.count - 1))
         picker = nil
         focus = nil
         pickerReturnsToReview = false
+        if passScreen != nil, let lead = entry.passLeads.first {
+            returnToPass(at: lead)
+            return
+        }
+        if passScreen != nil { endPass() }
+        cursor = max(0, min(entry.cursor, board.stacks.count - 1))
         screen = entry.returnScreen
         saveProgress(finished: entry.returnScreen == .summary && board.firstOpen() == nil)
         warmCards()
@@ -1180,7 +1227,7 @@ public final class CullSessionModel {
                 let entry = history.remove(at: index)
                 for frame in entry.before { restore(frame, from: index) }
                 edits += 1
-                if board.stacks.indices.contains(entry.cursor),
+                if passScreen == nil, board.stacks.indices.contains(entry.cursor),
                    !board.status(board.stacks[entry.cursor]).isDone {
                     cursor = entry.cursor
                     picker = nil
@@ -1221,10 +1268,12 @@ public final class CullSessionModel {
     /// Asks the PC to decode what the 1:1 check will want: the frame the card on screen shows
     /// (the one `openFocus` opens) and the same for the next card in browse order. Nothing to ask
     /// when no card is on screen; the picker asks for its own frames.
-    private func warmCards() {
-        guard let warmer, screen == .cards, let stack = currentStack else { return }
+    func warmCards() {
+        guard let warmer, isOnCard, let stack = currentStack else { return }
         var frames = [board.shown(stack)]
-        if board.stacks.indices.contains(cursor + 1) { frames.append(board.shown(board.stacks[cursor + 1])) }
+        if passScreen != nil {
+            if let next = nextPending(after: stack) { frames.append(board.shown(next)) }
+        } else if board.stacks.indices.contains(cursor + 1) { frames.append(board.shown(board.stacks[cursor + 1])) }
         warmer.warm(frames)
     }
 
@@ -1236,7 +1285,7 @@ public final class CullSessionModel {
     /// A day opened from a search starts on its matches, not on where the last session stopped, so
     /// browsing through them (`browsing`) must not replace that saved place. A decision still
     /// saves it, as in any day.
-    private func saveProgress(finished: Bool = false, browsing: Bool = false) {
+    func saveProgress(finished: Bool = false, browsing: Bool = false) {
         guard day != nil, !(browsing && matches != nil) else { return }
         progressTask?.cancel()
         progressTask = nil
@@ -1296,12 +1345,12 @@ public final class CullSessionModel {
 
     // MARK: Toast and feedback
 
-    private func showToast(_ text: String, offersUndo: Bool = false) {
+    func showToast(_ text: String, offersUndo: Bool = false) {
         toastCount += 1
         toast = Toast(id: toastCount, text: text, offersUndo: offersUndo)
     }
 
-    private func signal(_ kind: Feedback.Kind) {
+    func signal(_ kind: Feedback.Kind) {
         feedbackCount += 1
         feedback = Feedback(id: feedbackCount, kind: kind)
     }

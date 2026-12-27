@@ -78,7 +78,7 @@ public enum CullFlag: OpenStringEnum {
     }
 }
 
-/// Where a decision was made (`CullChange.via`). The server accepts only these four.
+/// Where a decision was made (`CullChange.via`). The server accepts only these.
 public enum CullVia: OpenStringEnum {
     /// The web app no longer sends it.
     case sweep
@@ -88,6 +88,8 @@ public enum CullVia: OpenStringEnum {
     case burst
     /// A photo pulled back from the reject pile.
     case rescue
+    /// From the Likely rejects pass.
+    case precull
     case other(String)
 
     public init(rawValue: String) {
@@ -96,6 +98,7 @@ public enum CullVia: OpenStringEnum {
         case "card": self = .card
         case "burst": self = .burst
         case "rescue": self = .rescue
+        case "precull": self = .precull
         default: self = .other(rawValue)
         }
     }
@@ -106,6 +109,7 @@ public enum CullVia: OpenStringEnum {
         case .card: "card"
         case .burst: "burst"
         case .rescue: "rescue"
+        case .precull: "precull"
         case .other(let value): value
         }
     }
@@ -190,6 +194,8 @@ public struct CullDay: Codable, Sendable, Hashable, Identifiable {
     public let stacks: [Stack]
     /// Where the last session stopped; nil until the first progress save.
     public let progress: Progress?
+    /// What the scores say about the day; nil from an older server or saved copy.
+    public let precull: Precull?
 
     public var id: String { day }
 
@@ -198,7 +204,7 @@ public struct CullDay: Codable, Sendable, Hashable, Identifiable {
 
     public init(
         day: String, folder: String, date: String? = nil, summary: String? = nil,
-        budget: Budget, stacks: [Stack], progress: Progress? = nil
+        budget: Budget, stacks: [Stack], progress: Progress? = nil, precull: Precull? = nil
     ) {
         self.day = day
         self.folder = folder
@@ -207,7 +213,16 @@ public struct CullDay: Codable, Sendable, Hashable, Identifiable {
         self.budget = budget
         self.stacks = stacks
         self.progress = progress
+        self.precull = precull
     }
+}
+
+/// Whether a day has enough scores for Likely rejects (`precull` of a day).
+public struct Precull: Codable, Sendable, Hashable {
+    /// At least half of the day's stacks have scores.
+    public let scored: Bool
+
+    public init(scored: Bool) { self.scored = scored }
 }
 
 /// The soft limit of stacks to keep in a day: the goal, as the app calls it.
@@ -405,13 +420,38 @@ public struct Stack: Codable, Sendable, Hashable, Identifiable {
     /// In shot order, preceded by the merged DNG when present.
     public let frames: [Frame]
     public let merged: CullMerged?
+    /// Consecutive stacks of one scene share a number. This and the four below are nil from a
+    /// server, or a day saved on the phone, older than Likely rejects.
+    public let scene: Int?
+    /// The `Stack.id` of the closest look-alike shot around the same time.
+    public let closest: Int?
+    /// 1 for the day's best score; nil when the day isn't scored.
+    public let rank: Int?
+    /// Inside the day's goal by score. A hint only.
+    public let suggested: Bool?
+    /// In the day's lowest scores. A hint only: nothing is rejected without a tap.
+    public let likelyReject: Bool?
 
-    public init(id: Int, kind: StackKind, lead: Int, frames: [Frame], merged: CullMerged? = nil) {
+    public init(
+        id: Int, kind: StackKind, lead: Int, frames: [Frame], merged: CullMerged? = nil,
+        scene: Int? = nil, closest: Int? = nil, rank: Int? = nil, suggested: Bool? = nil,
+        likelyReject: Bool? = nil
+    ) {
         self.id = id
         self.kind = kind
         self.lead = lead
         self.frames = frames
         self.merged = merged
+        self.scene = scene
+        self.closest = closest
+        self.rank = rank
+        self.suggested = suggested
+        self.likelyReject = likelyReject
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, kind, lead, frames, merged, scene, closest, rank, suggested
+        case likelyReject = "likely_reject"
     }
 }
 

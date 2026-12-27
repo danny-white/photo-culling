@@ -31,7 +31,18 @@ struct CullDayView: View {
                 }
             case .loaded:
                 // The focus check sits over the screen it was opened from, which stays as it was.
+                // The Likely rejects grid stays under its card and the burst picker, so going back
+                // finds it where it was scrolled to.
+                if session.passScreen != nil {
+                    let onTop = session.baseScreen == .rejectGrid
+                    CullRejectsGridView(session: session)
+                        .opacity(onTop ? 1 : 0)
+                        .allowsHitTesting(onTop)
+                        .accessibilityHidden(!onTop)
+                }
                 switch session.baseScreen {
+                case .rejectGrid: EmptyView()
+                case .rejectCard: CullRejectCardView(session: session)
                 case .cards, .focus: CullCardsView(session: session)
                 case .summary: CullReviewView(session: session)
                 case .picker: CullPickerView(session: session)
