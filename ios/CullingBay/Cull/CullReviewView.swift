@@ -421,6 +421,10 @@ struct CullReviewView: View {
             }
             if let label = summary.goToOpenLabel, summary.canSend {
                 onwardRow(title: label, detail: nil) { session.goToFirstOpen() }
+            } else if summary.isFinished, let next = services.cullDays.nextDay(after: session.dayID) {
+                onwardRow(title: next.text, detail: nil) {
+                    router.replaceCurrent(with: next.day, services: services)
+                }
             }
             layout {
                 Button("Back to days") { dismiss() }

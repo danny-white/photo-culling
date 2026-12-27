@@ -227,11 +227,11 @@ struct CullRig {
     }
 
     /// `warmer`: the session asks the PC to decode ahead (see `warmer()`).
-    func session(match: CullMatch? = nil, warmer: CullWarmer? = nil) -> CullSessionModel {
+    func session(match: CullMatch? = nil, warmer: CullWarmer? = nil, startsAtFirstOpen: Bool = false) -> CullSessionModel {
         let ids = self.ids
         return CullSessionModel(
             day: "2026/2026-10-01", client: client, queue: queue, match: match,
-            sleep: sleeper.sleep, warmer: warmer, newActionID: { ids.next() })
+            startsAtFirstOpen: startsAtFirstOpen, sleep: sleeper.sleep, warmer: warmer, newActionID: { ids.next() })
     }
 
     func warmer() -> CullWarmer {

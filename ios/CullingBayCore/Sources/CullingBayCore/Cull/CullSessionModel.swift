@@ -151,6 +151,8 @@ public final class CullSessionModel {
     @ObservationIgnored private let sleep: CullSleep
     @ObservationIgnored private let keepsDaysOffline: @MainActor () -> Bool
     @ObservationIgnored private let workingOffline: @MainActor () -> Bool
+    /// Open on the first stack with no decision instead of the saved position (the next day Review offers).
+    @ObservationIgnored private let startsAtFirstOpen: Bool
     @ObservationIgnored let warmer: CullWarmer?
     @ObservationIgnored private let newActionID: @Sendable () -> String
     @ObservationIgnored private var generation = 0
@@ -182,6 +184,7 @@ public final class CullSessionModel {
     /// waiting for the taps that cannot go. `newActionID` makes the ids of `decide`; tests pin it.
     public init(
         day: String, client: CullingBayClient, queue: CullWriteQueue, match: CullMatch? = nil,
+        startsAtFirstOpen: Bool = false,
         sleep: @escaping CullSleep = CullClock.system,
         keepsDaysOffline: @escaping @MainActor () -> Bool = { false },
         workingOffline: @escaping @MainActor () -> Bool = { false },
@@ -192,6 +195,7 @@ public final class CullSessionModel {
         self.client = client
         self.queue = queue
         self.match = match
+        self.startsAtFirstOpen = startsAtFirstOpen
         self.sleep = sleep
         self.keepsDaysOffline = keepsDaysOffline
         self.workingOffline = workingOffline
@@ -326,6 +330,7 @@ public final class CullSessionModel {
             ?? board.stacks.firstIndex(where: { $0.id == queued.cursor }) {
             start = i
         }
+        if startsAtFirstOpen, matches == nil, let first = board.firstOpen() { start = first }
         cursor = start
         if board.stacks.isEmpty {
             screen = .summary

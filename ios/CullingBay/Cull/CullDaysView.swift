@@ -16,6 +16,7 @@ struct CullDaysView: View {
     @State private var initializedPlaces = false
     @State private var showAllFavorites = false
     @State private var showAllStarted = false
+    @State private var showAllNearlyDone = false
     private let previewCount = 3
 
     private var grouping: CullDaysModel.Grouping {
@@ -237,6 +238,7 @@ struct CullDaysView: View {
         }
         sendAllRow
         preview("Favorites", model.favorites, in: .favorites, expanded: $showAllFavorites)
+        preview("Nearly done", model.nearlyDone, in: .nearlyDone, expanded: $showAllNearlyDone)
         preview("In progress", model.inProgress, in: .inProgress, expanded: $showAllStarted)
         if grouping == .date {
             if !model.onThisDay.isEmpty {

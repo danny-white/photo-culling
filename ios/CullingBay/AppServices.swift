@@ -183,10 +183,10 @@ final class AppServices {
     }
 
     /// A session for one day of the Cull tab. `match` is the search hit it was opened from.
-    func makeCullSession(day: String, match: CullMatch? = nil) -> CullSessionModel {
+    func makeCullSession(day: String, match: CullMatch? = nil, startsAtFirstOpen: Bool = false) -> CullSessionModel {
         let link = link
         return CullSessionModel(
-            day: day, client: client, queue: cullQueue, match: match,
+            day: day, client: client, queue: cullQueue, match: match, startsAtFirstOpen: startsAtFirstOpen,
             keepsDaysOffline: { OfflinePreferences.isEnabled },
             workingOffline: { link.isWorkingOffline },
             warmer: CullWarmer(client: client, queue: cullQueue))
@@ -264,7 +264,8 @@ final class AppServices {
             },
             onOpenYearsChanged: { years in
                 UserDefaults.standard.set(Array(years).sorted(), forKey: CullPreferences.openYears)
-            })
+            },
+            isOffline: { !link.isOnline })
         // The downloader fetches through the link, not through the saved days, and only while the
         // link is online.
         let offline = OfflineManager(

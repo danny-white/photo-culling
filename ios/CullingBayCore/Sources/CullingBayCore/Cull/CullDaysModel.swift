@@ -68,6 +68,15 @@ public struct CullDayRow: Sendable, Hashable, Identifiable {
     }
 }
 
+/// The started day Review offers when a day is finished.
+public struct CullNextDay: Sendable, Hashable {
+    /// The `Day.day` to open, at its first undecided stack.
+    public let day: String
+    public let stacksLeft: Int
+    /// `Next: Tue, 7 Oct · 5 stacks left`.
+    public let text: String
+}
+
 /// A month in a year of the day list.
 public struct CullMonth: Sendable, Hashable, Identifiable {
     /// `October`, or `Other folders` for undated days.
@@ -148,6 +157,40 @@ public final class CullDaysModel {
 
     /// Days started but not finished, newest first.
     public private(set) var inProgress: [CullDayRow] = []
+    /// The most stacks a day can have left and still be in Nearly done.
+    public static let nearlyDoneLimit = 5
+
+    /// Started days with 1 to 5 stacks left, fewest first, then newest. They also stay in their other
+    /// groups. Without the PC only the days saved on the phone are offered.
+    public var nearlyDone: [CullDayRow] {
+        startedDays(limit: Self.nearlyDoneLimit).map { row($0) }
+    }
+
+    /// The started day with the fewest stacks left (newest on a tie) other than `current`, to
+    /// offer when a day is finished; nil when there is none that can be opened.
+    public func nextDay(after current: String) -> CullNextDay? {
+        guard let day = startedDays(limit: nil).first(where: { $0.day != current }),
+              let left = day.openStacks else { return nil }
+        let title = CullFormat.dayTitle(date: day.date, folder: day.folder)
+        let short = title.replacingOccurrences(of: #" \d{4}$"#, with: "", options: .regularExpression)
+        return CullNextDay(
+            day: day.day, stacksLeft: left,
+            text: "Next: \(short) · \(left) stack\(left == 1 ? "" : "s") left")
+    }
+
+    /// Days started and not finished that this phone can open, fewest stacks left first.
+    private func startedDays(limit: Int?) -> [Day] {
+        let offline = isServedOffline || isOffline()
+        return days.enumerated()
+            .filter { _, day in
+                guard !day.isCullComplete, let left = day.openStacks, left > 0, left <= (limit ?? .max)
+                else { return false }
+                return !offline || savedDecisions(day.day) != nil
+            }
+            .sorted { ($0.element.openStacks ?? 0, $0.offset) < ($1.element.openStacks ?? 0, $1.offset) }
+            .map(\.element)
+    }
+
     /// Unculled days from this week in earlier years, at most four.
     public private(set) var onThisDay: [CullDayRow] = []
     /// All visible days, by year and then month, in the order the server lists them.
@@ -173,6 +216,7 @@ public final class CullDaysModel {
     /// What the saved copy of each day says is decided, read once per days list.
     @ObservationIgnored private var savedDecided: [String: Set<Int>?] = [:]
     @ObservationIgnored private let now: () -> Date
+    @ObservationIgnored private let isOffline: @MainActor () -> Bool
     @ObservationIgnored private let timeZone: TimeZone
     @ObservationIgnored private let sleep: CullSleep
     @ObservationIgnored private var generation = 0
@@ -196,8 +240,10 @@ public final class CullDaysModel {
         now: @escaping () -> Date = { Date() }, timeZone: TimeZone = .current,
         sleep: @escaping CullSleep = CullClock.system,
         savedDecisions: @escaping @MainActor (String) -> Set<Int>? = { _ in nil },
-        onOpenYearsChanged: (@MainActor (Set<String>) -> Void)? = nil
+        onOpenYearsChanged: (@MainActor (Set<String>) -> Void)? = nil,
+        isOffline: @escaping @MainActor () -> Bool = { false }
     ) {
+        self.isOffline = isOffline
         self.client = client
         self.defaults = defaults
         // A saved empty array means the last heart was cleared. Never re-import it.
@@ -266,6 +312,7 @@ public final class CullDaysModel {
     /// A part of the list that holds day rows.
     public enum ListSection: Sendable, Hashable {
         case favorites
+        case nearlyDone
         case inProgress
         case onThisDay
         /// The months of one year (`2026`).
@@ -298,6 +345,7 @@ public final class CullDaysModel {
     private func hasRow(_ day: String, in section: ListSection) -> Bool {
         switch section {
         case .favorites: favorites.contains { $0.id == day }
+        case .nearlyDone: nearlyDone.contains { $0.day.day == day }
         case .inProgress: inProgress.contains { $0.day.day == day }
         case .onThisDay: onThisDay.contains { $0.day.day == day }
         case .year(let year):

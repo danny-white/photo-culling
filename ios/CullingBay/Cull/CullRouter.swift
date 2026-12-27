@@ -31,4 +31,10 @@ final class CullRouter {
         guard path.last?.session.dayID != day else { return }
         path.append(CullDayRoute(session: services.makeCullSession(day: day, match: match)))
     }
+
+    /// Swaps the open day for another, at its first undecided stack: Back from it goes to the days.
+    func replaceCurrent(with day: String, services: AppServices) {
+        guard !path.isEmpty else { return open(day, services: services) }
+        path[path.count - 1] = CullDayRoute(session: services.makeCullSession(day: day, startsAtFirstOpen: true))
+    }
 }
