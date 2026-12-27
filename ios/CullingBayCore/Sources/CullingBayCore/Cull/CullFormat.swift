@@ -16,15 +16,29 @@ public enum CullFormat {
     /// `1 frame`, `2 frames`.
     public static func count(_ n: Int, _ noun: String) -> String { "\(n) \(noun)" + (n == 1 ? "" : "s") }
 
-    /// `2 stacks need a decision` (a day row, a Send all row, the Day reopened toast).
-    public static func needDecision(_ stacks: Int) -> String {
-        "\(stacks) stack\(stacks == 1 ? " needs" : "s need") a decision"
+    /// `2 stacks need a decision` (a day row, a Send all row, the Day reopened toast); `22 new merges
+    /// need a decision` when `merges` of them are merges (see `left`).
+    public static func needDecision(_ stacks: Int, merges: Int = 0) -> String {
+        left(stacks: stacks, merges: merges) + (stacks == 1 ? " needs" : " need") + " a decision"
+    }
+
+    /// `22 new merges` or `1 new merge`.
+    public static func newMerges(_ n: Int) -> String { count(n, "new merge") }
+
+    /// What is left of a day, in words: `3 stacks`, `22 new merges` when every one is a merge, and
+    /// `3 stacks and 22 new merges` for a mix. `merges` is how many of the `stacks` are merges; an
+    /// older server that does not count them passes 0.
+    public static func left(stacks: Int, merges: Int) -> String {
+        let merges = min(max(0, merges), stacks)
+        if merges == 0 { return count(stacks, "stack") }
+        if merges == stacks { return newMerges(merges) }
+        return count(stacks - merges, "stack") + " and " + newMerges(merges)
     }
 
     /// The toast when an Undo takes the finished mark off a day; `open` nil when the server could
     /// not count the stacks.
     public static func dayReopened(openStacks open: Int?) -> String {
-        "Day reopened: " + (open.map(needDecision) ?? "some stacks may need a decision")
+        "Day reopened: " + (open.map { needDecision($0) } ?? "some stacks may need a decision")
     }
 
     static func customSelection(kept: Int, total: Int) -> String {

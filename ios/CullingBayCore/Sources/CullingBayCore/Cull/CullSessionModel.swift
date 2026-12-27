@@ -37,6 +37,8 @@ public final class CullSessionModel {
         /// The Likely rejects pass: its grid, and one stack beside its neighbours.
         case rejectGrid
         case rejectCard
+        /// The New merges grid: open merges whose sources were all rejected, decided together.
+        case mergeGrid
     }
 
     /// A message for the toast, shown for about 2.8 s. It carries an Undo button when
@@ -152,6 +154,8 @@ public final class CullSessionModel {
     public var gridAnchorStackID: Int?
 
     var rejects = RejectsPass()
+    /// New merges the grid marks to keep, by `Stack.lead`; the rest of the grid's stacks are rejected.
+    var keptMerges: Set<Int> = []
     var board = CullBoard()
     var history: [HistoryEntry] = []
 
@@ -536,7 +540,7 @@ public final class CullSessionModel {
         return CullCard(
             stack: stack, frame: frame, status: st, isBurst: isBurst,
             suggestsKeepAll: stack.merged == nil && (stack.kind == .pano || stack.kind == .bracket) && !st.isDone,
-            badges: badges, chip: chip, statusLine: board.statusLine(stack),
+            badges: badges, chip: chip, statusLine: board.statusLine(stack) ?? board.sourcesLine(stack),
             strip: isBurst
                 ? stack.frames.map { CullStripItem(frame: $0, mark: board.markOf($0), isViewed: $0.id == frame.id) } : [],
             scene: isBurst ? [] : sceneStrip(),
@@ -546,7 +550,8 @@ public final class CullSessionModel {
             stars: !isBurst && st.isDone && st.verdict != .reject ? board.frameMark(frame)?.stars ?? 0 : 0,
             keepAllLabel: stack.merged.map { "Sources (\($0.sourceCount))" } ?? "Keep all \(stack.frames.count)",
             keepLabel: isBurst ? "Keep this" : "Keep",
-            fileLine: ([frame.file] + frame.partners).joined(separator: " + ") + " · \(cursor + 1)/\(n)")
+            fileLine: ([frame.file] + frame.partners).joined(separator: " + ") + " · \(cursor + 1)/\(n)",
+            rawOrMerge: board.rawOrMerge(stack))
     }
 
     private enum PressedButton { case reject, keepAll, hero, keep }

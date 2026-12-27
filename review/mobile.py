@@ -225,14 +225,35 @@ def lr_marks(con, day: str | None = None) -> dict[str, int]:
     return marks
 
 
+def is_merge_stack(paths) -> bool:
+    """A stack with a merge: stacks.attach_merges puts the merged DNG first, ahead of its source RAWs."""
+    return len(paths) > 1 and bool(MERGED_DNG.search(paths[0]))
+
+
+def merge_asks_raw_or_merge(paths, flag_of, lr_of) -> bool:
+    """A merge nobody has decided, beside a source you picked or rated in Lightroom and have not
+    decided on the phone: the stack is open, and the card asks Keep RAW, Use merge or Keep both
+    (DAN-542). Counting the Lightroom pick as the decision skipped such merges."""
+    if not is_merge_stack(paths) or flag_of(paths[0]) not in (None, "none") or lr_of(paths[0]) is not None:
+        return False
+    sources = paths[1:]
+    flags = [flag_of(p) for p in sources]
+    if "pick" in flags:
+        return False
+    return any(lr_of(p) == 1 and f not in ("reject", "source") for p, f in zip(sources, flags))
+
+
 def stack_decided(paths, flag_of, lr_of) -> bool:
     """The apps' status(): a stack has a decision when a frame is picked, or every frame is rejected, on
     the phone; or, failing that, when you picked or rated a frame in Lightroom, or rejected every frame
     there; or when all it has left are saved merge sources and rejects. flag_of(path) is the phone's
-    FLAG_OR_SOURCE_SQL or None, lr_of(path) is lr_marks()'s -1, 1 or None."""
+    FLAG_OR_SOURCE_SQL or None, lr_of(path) is lr_marks()'s -1, 1 or None. A merge you have not
+    decided on does not count as decided by a source you picked in Lightroom."""
     flags = [flag_of(p) for p in paths]
     if "pick" in flags or all(f == "reject" for f in flags):
         return True
+    if merge_asks_raw_or_merge(paths, flag_of, lr_of):
+        return False
     marks = [lr_of(p) for p in paths]
     return 1 in marks or all(m == -1 for m in marks) or all(f in ("reject", "source") for f in flags)
 
@@ -1666,11 +1687,13 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
             sums = day_summaries()
             summary = []
             stack_paths = {}
+            merge_at = {}
             for d, rows in by_day.items():
                 st = day_stacks_of(rows)
-                if any(r["filename"].lower().endswith("-hdr.dng") for r in rows):
+                if any(MERGED_DNG.search(r["filename"]) for r in rows):
                     st = stacks.attach_merges(st, day_merges(d))
                 stack_paths[d] = [[f["path"] for f in s["frames"]] for s in st]
+                merge_at[d] = [i for i, s in enumerate(st) if s.get("merged")]
                 towns = {}
                 for r in rows:
                     if r.get("place"):
@@ -1691,7 +1714,7 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
             summary.sort(key=lambda x: (x["date"] or "", x["last_ts"]), reverse=True)
             stack_of = {p: (d, i) for d, sts in stack_paths.items() for i, paths in enumerate(sts) for p in paths}
             save_sweeps()
-            return dict(days=summary, stack_paths=stack_paths, stack_of=stack_of)
+            return dict(days=summary, stack_paths=stack_paths, stack_of=stack_of, merge_at=merge_at)
 
     @bp.route("/api/days")
     def api_days():
@@ -1719,14 +1742,20 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
             ds = days_state.get(d["day"], {})
             # a stack is culled in Lightroom when you picked a frame there, or rejected all of them
             lr_done = sum(1 for paths in snapshot["stack_paths"].get(d["day"], [])
-                          if any(lr.get(p) == 1 for p in paths) or all(lr.get(p) == -1 for p in paths)) if lr else 0
+                          if (any(lr.get(p) == 1 for p in paths) and not merge_asks_raw_or_merge(paths, flags.get, lr.get))
+                          or all(lr.get(p) == -1 for p in paths)) if lr else 0
             finished = bool(ds.get("finished_at"))
             # stacks with no decision yet, for a started day that is not finished (else None)
             waiting = None if finished or not n else sum(
                 1 for paths in snapshot["stack_paths"].get(d["day"], [])
                 if not stack_decided(paths, flags.get, lr.get))
+            # of those, the merges (None for a finished day, and from a server older than this)
+            merges = snapshot["merge_at"].get(d["day"])
+            open_merges = None if finished or not merges else sum(
+                1 for i in merges if not stack_decided(snapshot["stack_paths"][d["day"]][i], flags.get, lr.get))
             out.append(dict(d, decided=n, sent=sent, landed=landed, conflicts=conflicts, lr_done=lr_done,
-                            finished=finished, sent_at=ds.get("sent_at"), unsent=unsent, open_stacks=waiting))
+                            finished=finished, sent_at=ds.get("sent_at"), unsent=unsent, open_stacks=waiting,
+                            open_merges=open_merges))
         return jsonify({"days": out})
 
     @bp.route("/api/search")

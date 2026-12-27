@@ -71,7 +71,7 @@ struct CullCardsView: View {
                 CullFilmstripScrubber(session: session)
                     .padding(.top, 4)
             }
-            if let card = session.card, chrome {
+            if let card = session.card, chrome, card.rawOrMerge == nil {
                 // The line stays centred and one line tall. The 44 pt button stands on its end and
                 // reaches up over the photo's edge, not down: the star row is right below, and a
                 // tap that slipped onto its fifth star would keep the photo with five.
@@ -177,6 +177,7 @@ struct CullCardsView: View {
                 if let link = session.likelyRejectsLink { likelyRejects(link) }
             }
             CullOfflineBanner(queue: session.queue)
+            if let link = session.newMergesLink { CullNewMergesLink(session: session, text: link) }
         }
         .transition(.opacity)
     }
@@ -303,7 +304,9 @@ struct CullCardsView: View {
 
     private var stage: some View {
         ZStack {
-            if let card = session.card {
+            if let card = session.card, let question = card.rawOrMerge {
+                CullRawOrMergeView(session: session, card: card, question: question)
+            } else if let card = session.card {
                 CullCardPage(
                     card: card, crop: fullCanvas ? nil : card.stack.merged?.pano?.safeCrop,
                     viewURL: services.client.imageURL(id: card.frame.id, size: .view, hdr: card.stack.merged?.hdrValue?.inspection?.key, pano: card.stack.merged?.pano?.revision),
@@ -324,7 +327,7 @@ struct CullCardsView: View {
         // A card dragged or sent away is cut off at the edge of the stage, not drawn over the bars.
         .clipped()
         .overlay(alignment: .bottomLeading) {
-            if chrome, let other = session.lookAlike, session.card?.status.isDone == false {
+            if chrome, let other = session.lookAlike, session.card?.status.isDone == false, session.card?.rawOrMerge == nil {
                 Button { move(.next) { session.showLookAlike() } } label: {
                     Label("Look-alike", systemImage: "square.on.square")
                         .font(.caption.weight(.semibold))

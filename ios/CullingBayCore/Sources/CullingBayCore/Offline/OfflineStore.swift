@@ -192,6 +192,7 @@ public final class OfflineStore: Sendable {
               days[i]["finished"] as? Bool == true else { return }
         days[i]["finished"] = false
         days[i]["open_stacks"] = openStacks ?? NSNull()
+        days[i]["open_merges"] = NSNull()
         body["days"] = days
         try Self.write(JSONSerialization.data(withJSONObject: body, options: .sortedKeys), to: daysURL)
     }

@@ -32,6 +32,9 @@ public struct Day: Codable, Sendable, Hashable, Identifiable {
     /// For a started day that is not finished: its stacks that still have no decision. Nil
     /// otherwise, and from a server older than that.
     public internal(set) var openStacks: Int?
+    /// How many of the stacks with no decision are merges: for a day that is not finished and has
+    /// some. Nil otherwise, and from a server older than that.
+    public internal(set) var openMerges: Int?
 
     public var id: String { day }
 
@@ -76,7 +79,7 @@ public struct Day: Codable, Sendable, Hashable, Identifiable {
         thumbs: [Int], lastTs: Double, place: String? = nil, places: [String],
         gpsFrames: Int, summary: String? = nil, decided: Int, sent: Int, landed: Int,
         conflicts: Int, lrDone: Int, finished: Bool, sentAt: String? = nil, unsent: Int? = nil,
-        openStacks: Int? = nil
+        openStacks: Int? = nil, openMerges: Int? = nil
     ) {
         self.day = day
         self.folder = folder
@@ -98,6 +101,7 @@ public struct Day: Codable, Sendable, Hashable, Identifiable {
         self.sentAt = sentAt
         self.unsent = unsent
         self.openStacks = openStacks
+        self.openMerges = openMerges
     }
 
     enum CodingKeys: String, CodingKey {
@@ -111,6 +115,7 @@ public struct Day: Codable, Sendable, Hashable, Identifiable {
         case sentAt = "sent_at"
         case unsent
         case openStacks = "open_stacks"
+        case openMerges = "open_merges"
     }
 }
 

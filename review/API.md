@@ -45,8 +45,14 @@ its reports are logged as `device: "iphone"`, `app: "ios"`.
 | `decided`, `sent`, `landed`, `conflicts`, `lr_done` | int | Cull progress (Cull tab) |
 | `finished` | bool | Day finished in the cull |
 | `open_stacks` | int? | For a day with decisions that is not finished: its stacks that still have no decision (the rule the apps use for a finished day, counted over the days list's stacks); else null. Older servers omit it. |
+| `open_merges` | int? | For a day that is not finished and has merges: how many of its stacks with no decision are merges (HDRs and panoramas), counted by the same rule as `open_stacks` and also for a day only culled in Lightroom, which has no `open_stacks`. `open_stacks` still counts them; the app says "22 new merges" when `open_merges` is all of what is left, and gives both counts for a mix. Null for a finished day or a day with no merge; older servers omit it. |
 | `unsent` | int | Decisions available to send to Lightroom: drafts, photos missing from the last sync, and deliveries with no receipt after three hours. |
 | `sent_at` | string? | When the day was last sent to Lightroom |
+
+A stack with a merge (the merged DNG first, then its source RAWs) whose merge has no decision, beside a source you
+picked or rated in Lightroom and did not pick on the phone, counts as open in `open_stacks`, `open_merges` and
+`lr_done`, and in the Undo's count: the app asks Keep RAW, Use merge or Keep both (DAN-542). Panoramas are
+attached to their stack in this list too, as in `GET /m/api/day/<day>`, so `stacks` counts them once.
 
 ## Gallery
 

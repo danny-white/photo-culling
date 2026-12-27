@@ -6,6 +6,8 @@ extension CullSessionModel {
     /// What a held tile can do.
     public enum GridChoice: String, Sendable, Hashable, Identifiable {
         case keep, reject, choose
+        /// The three answers of a merge that arrived beside a RAW you picked in Lightroom.
+        case keepRaw, useMerge, keepBoth
 
         public var id: String { rawValue }
     }
@@ -23,6 +25,7 @@ extension CullSessionModel {
         let stack = board.stacks[index]
         let status = board.status(stack)
         let mine = status.source == .phone
+        if board.rawOrMerge(stack) != nil { return [.keepRaw, .useMerge, .keepBoth] }
         var choices: [GridChoice] = []
         let isBurst = stack.merged == nil && stack.frames.count > 1
         if isBurst {
@@ -50,6 +53,9 @@ extension CullSessionModel {
         case .keep:
             guard stack.merged != nil || stack.frames.count == 1 else { return }
             keepStack(stack, frame: board.shown(stack), stars: nil, moving: false)
+        case .keepRaw: answerRawOrMerge(.keepRaw, stack, moving: false)
+        case .useMerge: answerRawOrMerge(.useMerge, stack, moving: false)
+        case .keepBoth: answerRawOrMerge(.keepBoth, stack, moving: false)
         }
     }
 }

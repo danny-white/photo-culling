@@ -20,6 +20,7 @@ extension CullSessionModel {
     /// Marked for rejecting: by the scores unless you said otherwise, and not yet decided.
     func isMarked(_ stack: Stack) -> Bool {
         isScored && (rejects.marks[stack.lead] ?? (stack.likelyReject == true)) && !board.status(stack).isDone
+            && board.rawOrMerge(stack) == nil
     }
 
     /// The marked stacks left, in shot order.
