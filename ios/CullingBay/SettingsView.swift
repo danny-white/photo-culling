@@ -15,8 +15,14 @@ struct SettingsView: View {
     @AppStorage(HighlightsPreferences.autoSyncToPhotosKey) private var highlightsAutoSyncToPhotos = false
 
     var body: some View {
+        @Bindable var notifications = WorkflowNotifications.shared
         NavigationStack {
             Form {
+                Section {
+                    Button { notifications.openManagement = true } label: {
+                        Label("Management", systemImage: "slider.horizontal.3")
+                    }
+                }
                 Section {
                     NavigationLink {
                         ServerAddressView(url: services.serverURL)
@@ -44,6 +50,7 @@ struct SettingsView: View {
                     }
                 }
             }
+            .navigationDestination(isPresented: $notifications.openManagement) { ManagementView() }
             // Offline settings apply at once, like the AF switch: each one syncs again, after a pause.
             .onChange(of: offlineEnabled) { services.offline.settingsChanged() }
             .onChange(of: offlineLimit) { services.offline.settingsChanged() }

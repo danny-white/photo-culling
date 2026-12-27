@@ -13,6 +13,7 @@ struct RootView: View {
         ? Tab.highlights : LaunchOptions.startsOnPeople
         ? Tab.people : LaunchOptions.startsOnPractice
         ? Tab.practice : LaunchOptions.startsOnCull ? Tab.cull : Tab.gallery
+    @AppStorage(WorkflowNotifications.enabledKey) private var alertsEnabled = false
     @State private var linkedCullDay: String?
 
     var body: some View {
@@ -37,7 +38,15 @@ struct RootView: View {
         .task(id: canMonitorImport ? ObjectIdentifier(importStatus) : nil) {
             if canMonitorImport { await importStatus.monitor() }
         }
-        .sheet(isPresented: $services.showsSettings) {
+        .task(id: scenePhase == .active && alertsEnabled) {
+            if scenePhase == .active && alertsEnabled { await WorkflowNotifications.shared.monitor() }
+        }
+        .onChange(of: WorkflowNotifications.shared.openManagement, initial: true) { _, open in
+            if open { services.showsSettings = true }
+        }
+        .sheet(isPresented: $services.showsSettings, onDismiss: {
+            WorkflowNotifications.shared.openManagement = false
+        }) {
             SettingsView()
         }
         .onOpenURL { url in
