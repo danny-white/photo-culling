@@ -115,6 +115,7 @@ struct CullReviewView: View {
             .padding(.top, 10)
             .padding(.horizontal, 4)
         sectionLabel("Can be dropped here · \(trim.droppable.count)")
+        if trim.droppable.isEmpty { noteText("Every kept stack is picked in Lightroom.") }
         grid {
             ForEach(trim.droppable) { item in
                 Button { session.trimTap(stackAt: item.kept.stackIndex) } label: {
