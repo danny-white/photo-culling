@@ -159,6 +159,23 @@ struct QuickSaveModelTests {
         #expect(model.notice?.kind == .saved(choice: .jpeg))
     }
 
+    @Test func aLaterSuccessDoesNotHideAFailure() async throws {
+        let service = QuickService()
+        service.failDownload = true
+        let model = make(InMemorySaveFormat(.jpeg), service)
+        model.save(raw)
+        await settle(model)
+        service.failDownload = false
+        model.save(other)
+        await settle(model)
+        let failed = try #require(model.notice)
+        #expect(failed.photo.id == 1 && failed.actionTitle == "Try again")
+        model.perform(failed)
+        await settle(model)
+        #expect(model.notice?.kind == .saved(choice: .jpeg) && model.notice?.photo.id == 1)
+        #expect(service.added == ["DSC00003.jpg", "DSC00001.jpg"])
+    }
+
     @Test func dismissingOnlyClearsTheNoticeItNames() async throws {
         let service = QuickService()
         let model = make(InMemorySaveFormat(.jpeg), service)

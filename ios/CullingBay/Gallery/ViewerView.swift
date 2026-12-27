@@ -12,8 +12,6 @@ struct ViewerView: View {
     @State private var showsInfo = true
     @State private var loadingHD = false
     @State private var export: ExportLaunch?
-    /// One-tap Save. Made when the screen appears, because it needs the app's services.
-    @State private var quickSave: QuickSaveModel?
     /// The photo the Details sheet is open for. (`showsInfo` above means the bars are showing.)
     @State private var detailsFor: PhotoInfoTarget?
     /// The strip of photos (previous, current, next) is this far off centre while you swipe.
@@ -44,7 +42,7 @@ struct ViewerView: View {
                     bottomBar
                 }
                 .transition(.opacity)
-            } else if quickSave?.notice != nil {
+            } else if quickSave.notice != nil {
                 VStack {
                     Spacer()
                     saveNotice.padding(.horizontal, 16).padding(.bottom, 16)
@@ -52,7 +50,6 @@ struct ViewerView: View {
             }
         }
         .preferredColorScheme(.dark)
-        .onAppear { makeQuickSave() }
         .statusBarHidden(!showsInfo)
         .task(id: viewer.index) { await prefetch() }
         .sheet(item: $export) { launch in
@@ -190,14 +187,16 @@ struct ViewerView: View {
 
     // MARK: Save
 
+    private var quickSave: QuickSaveModel { services.quickSave }
+
     private var saveIsRunning: Bool {
         guard let id = viewer.current?.id else { return false }
-        return quickSave?.saving.contains(id) == true
+        return quickSave.saving.contains(id)
     }
 
     @ViewBuilder
     private var saveNotice: some View {
-        if let quickSave, let notice = quickSave.notice {
+        if let notice = quickSave.notice {
             SaveNoticeView(
                 text: notice.text(current: viewer.current?.id), failed: notice.actionTitle == "Try again",
                 actionTitle: notice.actionTitle, id: notice.id,
@@ -205,21 +204,10 @@ struct ViewerView: View {
         }
     }
 
-    private func makeQuickSave() {
-        guard quickSave == nil else { return }
-        let services = services
-        quickSave = QuickSaveModel(
-            memory: UserDefaultsSaveFormat(),
-            autoLook: {
-                UserDefaults.standard.object(forKey: "exportAutoLook") as? Bool ?? ExportModel.defaultAutoLook
-            },
-            makeExport: { photo, choice in services.makeExport([photo], action: .save, rawChoice: choice).model })
-    }
-
     /// Saves in the format used last. The first save of a RAW opens the sheet, where the choice is made.
     private func quickSaveCurrent() {
         guard let photo = viewer.current else { return }
-        if quickSave?.save(photo) == .needsSheet { openSaveSheet() }
+        if quickSave.save(photo) == .needsSheet { openSaveSheet() }
     }
 
     private func openSaveSheet() {

@@ -192,6 +192,17 @@ final class AppServices {
             warmer: CullWarmer(client: client, queue: cullQueue))
     }
 
+    /// One-tap Save. It lives here and not in the viewer, so a save that fails after the viewer has
+    /// closed still says so the next time a photo is open.
+    @ObservationIgnored private(set) lazy var quickSave = QuickSaveModel(
+        memory: UserDefaultsSaveFormat(),
+        autoLook: {
+            UserDefaults.standard.object(forKey: "exportAutoLook") as? Bool ?? ExportModel.defaultAutoLook
+        },
+        makeExport: { [unowned self] photo, choice in
+            makeExport([photo], action: .save, rawChoice: choice).model
+        })
+
     /// A Save or Share for these photos, to show in an `ExportSheet`. `rawChoice` settles JPEG or
     /// RAW in advance, so the sheet does not ask.
     func makeExport(

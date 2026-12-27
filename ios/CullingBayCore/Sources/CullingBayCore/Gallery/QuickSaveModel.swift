@@ -63,8 +63,11 @@ public final class QuickSaveModel {
         }
     }
 
-    /// The latest result, for the viewer to show. Each save makes one; a newer replaces it.
-    public private(set) var notice: Notice?
+    /// The result for the viewer to show. A failure stays until it is dismissed or tried again, so
+    /// the next photo's success cannot hide it; otherwise it is the latest success.
+    public var notice: Notice? { failures.first ?? success }
+    private var failures: [Notice] = []
+    private var success: Notice?
     /// Photos being saved now.
     public private(set) var saving: Set<Int> = []
     @ObservationIgnored private let memory: any SaveFormatMemory
@@ -103,11 +106,13 @@ public final class QuickSaveModel {
     }
 
     public func dismiss(_ id: Int) {
-        if notice?.id == id { notice = nil }
+        failures.removeAll { $0.id == id }
+        if success?.id == id { success = nil }
     }
 
     private func start(_ photo: Photo, _ choice: RawChoice) {
         saving.insert(photo.id)
+        failures.removeAll { $0.photo.id == photo.id }
         let export = makeExport(photo, choice)
         let look = autoLook()
         Task { [weak self] in
@@ -120,8 +125,9 @@ public final class QuickSaveModel {
         saving.remove(photo.id)
         let worked = export.progress.isFinished && export.progress.failed.isEmpty && !export.permissionDenied
         nextNotice += 1
-        notice = Notice(
+        let result = Notice(
             id: nextNotice, photo: photo, choice: choice,
             kind: worked ? .saved(choice: photo.raw ? choice : nil) : .failed(export.message))
+        if worked { success = result } else { failures.append(result) }
     }
 }
