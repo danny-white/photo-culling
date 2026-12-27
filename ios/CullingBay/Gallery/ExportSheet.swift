@@ -144,7 +144,8 @@ struct ExportSheet: View {
     private func choiceLabel(_ title: String, _ detail: String) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(title).font(.headline)
-            Text(detail).font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.leading)
+            // A Button tints its label, which turned the description dark blue; the colour is set outright.
+            Text(detail).font(.footnote).foregroundStyle(Color.secondary).multilineTextAlignment(.leading)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(12)
