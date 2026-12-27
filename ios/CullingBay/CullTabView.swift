@@ -16,6 +16,8 @@ struct CullTabView: View {
             CullDaysView()
                 .navigationDestination(for: CullDayRoute.self) { route in
                     CullDayView(session: route.session)
+                        // Swapping the open day for the next one is a new screen, so it loads.
+                        .id(ObjectIdentifier(route.session))
                 }
         }
         .environment(router)
