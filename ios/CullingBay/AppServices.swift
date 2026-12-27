@@ -200,7 +200,7 @@ final class AppServices {
     ) -> ExportLaunch {
         ExportLaunch(model: ExportModel(
             photos: photos, action: action, client: client, perf: perf, service: exporter,
-            rawChoice: rawChoice, onSuccess: onSuccess))
+            rawChoice: rawChoice, formatMemory: UserDefaultsSaveFormat(), onSuccess: onSuccess))
     }
 
     private struct Connection {

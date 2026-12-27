@@ -33,21 +33,24 @@ public final class ExportModel {
     @ObservationIgnored private let client: CullingBayClient
     @ObservationIgnored private let perf: PerfReporter
     @ObservationIgnored private let presetChoice: RawChoice?
+    @ObservationIgnored private let formatMemory: (any SaveFormatMemory)?
     @ObservationIgnored private let onSuccess: (@MainActor () -> Void)?
     @ObservationIgnored private var didPrepare = false
 
     /// `rawChoice` settles JPEG or RAW in advance, so the sheet does not ask (the Practice tab
     /// always saves the RAW); `run(choice:)` then uses it whatever it is given. `onSuccess` is
     /// called once, when every photo is in the library or the files are ready to share.
+    /// `formatMemory` is told the format picked in the sheet, for the viewer's one-tap Save.
     public init(photos: [Photo], action: Action, client: CullingBayClient,
                 perf: PerfReporter, service: any PhotoExportService, rawChoice: RawChoice? = nil,
-                onSuccess: (@MainActor () -> Void)? = nil) {
+                formatMemory: (any SaveFormatMemory)? = nil, onSuccess: (@MainActor () -> Void)? = nil) {
         self.photos = photos
         self.action = action
         self.client = client
         self.perf = perf
         self.service = service
         presetChoice = rawChoice
+        self.formatMemory = formatMemory
         self.onSuccess = onSuccess
         needsChoice = action == .save && rawChoice == nil && SavePlan.needsRawChoice(photos)
         progress = SaveProgress(total: photos.count)
@@ -82,6 +85,7 @@ public final class ExportModel {
     public func run(choice: RawChoice = .jpeg, autoLook: Bool = defaultAutoLook) async {
         guard !hasStarted else { return }
         hasStarted = true
+        if needsChoice { formatMemory?.lastChoice = choice }
         needsChoice = false
         if let shareLimitMessage {
             message = shareLimitMessage
