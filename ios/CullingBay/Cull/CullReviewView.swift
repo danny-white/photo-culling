@@ -48,8 +48,11 @@ struct CullReviewView: View {
                     }
                     .padding(.horizontal, 12)
                     .padding(.bottom, 16)
+                    .id("top")
                 }
                 .refreshable { await session.refresh() }
+                // Trim opens on the stacks that can be dropped, wherever the review was scrolled to.
+                .onChange(of: session.isTrimming) { _, _ in scroller.scrollTo("top", anchor: .top) }
                 // Back from a photo's card: to where that photo is, not the top.
                 .onAppear {
                     if let id = session.reviewFrameID { scroller.scrollTo(thumbID(id), anchor: .center) }
