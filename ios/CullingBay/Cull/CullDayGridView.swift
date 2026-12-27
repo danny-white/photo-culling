@@ -87,12 +87,12 @@ struct CullDayGridView: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
                 filterChip(.all, count: counts.all, tint: .white)
+                filterChip(.unflagged, count: counts.unflagged, tint: Color(.systemGray))
                 if session.likelyRejectCount > 0 || filter == .likelyRejects {
                     filterChip(.likelyRejects, count: session.likelyRejectCount, tint: .white)
                 }
                 filterChip(.picks, count: counts.picks, tint: .green)
                 filterChip(.rejects, count: counts.rejects, tint: .red)
-                filterChip(.unflagged, count: counts.unflagged, tint: Color(.systemGray))
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
