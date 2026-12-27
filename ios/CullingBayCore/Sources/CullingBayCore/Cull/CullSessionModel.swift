@@ -123,6 +123,10 @@ public final class CullSessionModel {
     public private(set) var pickerReturnsToReview = false
     /// The photo last tapped on the review, for the view to scroll back to.
     public private(set) var reviewFrameID: Int?
+    /// Trim mode on the review: a tap drops a kept stack, and a second tap puts it back.
+    public internal(set) var isTrimming = false
+    /// The stacks dropped since Trim opened, by position: the tap's action id, and the stack as it was kept.
+    var trimDrops: [Int: (actionID: String, kept: CullSummary.Kept)] = [:]
     /// The pass the server records; always 2.
     public private(set) var pass = 2
     public private(set) var matches: Matches?
@@ -307,6 +311,7 @@ public final class CullSessionModel {
         openedFromReview = false
         pickerReturnsToReview = false
         reviewFrameID = nil
+        endTrim()
         matches = arranged.matches
         picker = nil
         focus = nil
@@ -580,12 +585,12 @@ public final class CullSessionModel {
         let over = limit > 0 ? keptStacks - limit : 0
         var heading: String?
         var note: String?
-        var dropHint: String?
+        var trimLabel: String?
         let basis = day.flatMap { Self.basis(of: $0.budget) }
         if over > 0, let budget = day?.budget {
-            heading = "Kept stacks · \(keptStacks) of \(limit)"
+            heading = "Kept stacks · \(keptStacks)"
+            trimLabel = "\(over) over goal · Trim"
             note = "\(over) over this shoot’s goal of \(limit) (\(basis ?? "\(budget.perHour) stacks an hour of shooting"))."
-            dropHint = "Tap a stack to drop it."
         } else if limit > 0 {
             note = "Kept \(keptStacks) of this shoot’s goal of \(limit)" + (basis.map { " (\($0))." } ?? ".")
         }
@@ -606,7 +611,9 @@ public final class CullSessionModel {
             } else {
                 label = nil
             }
-            return CullSummary.Kept(stackIndex: index, frame: shown, label: label)
+            return CullSummary.Kept(
+                stackIndex: index, frame: shown, label: label,
+                lightroomPicked: stack.frames.contains { board.lrMark($0) == .pick })
         }
         let isFinished = board.firstOpen() == nil
         return CullSummary(
@@ -621,7 +628,7 @@ public final class CullSessionModel {
                 + " in Lightroom yourself, so Lightroom kept your flag. Change it there if the phone was right.",
             keptStacks: keptList, unflaggedFrames: unflagged, mergeSources: sources,
             rejectsFromBursts: burstRejects, rejectsFromMerges: mergeRejects, rejectsOutright: outright,
-            overBudget: max(0, over), budgetHeading: heading, budgetNote: note, budgetDropHint: dropHint,
+            overBudget: max(0, over), budgetHeading: heading, trimLabel: trimLabel, budgetNote: note,
             sendLabel: unsent > 0 ? "Send \(unsent) to Lightroom" : queued > 0 ? "Waiting for Lightroom"
                 : landed > 0 || (decided.isEmpty && board.lrDone > 0) ? "In Lightroom" : "Send to Lightroom",
             canSend: unsent > 0)
@@ -650,6 +657,7 @@ public final class CullSessionModel {
     /// unflagged sub-frame), opens the picker directly on that frame.
     public func open(stackAt index: Int, frameID: Int? = nil) {
         guard board.stacks.indices.contains(index) else { return }
+        endTrim()
         cursor = index
         openedFromReview = true
         reviewFrameID = frameID
@@ -765,6 +773,7 @@ public final class CullSessionModel {
 
     /// `back-cull`: from the review back to the cards, on the first stack still open.
     public func backToCards() {
+        endTrim()
         openedFromReview = false
         pickerReturnsToReview = false
         reviewFrameID = nil
