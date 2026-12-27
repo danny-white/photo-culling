@@ -32,14 +32,20 @@ public struct Day: Codable, Sendable, Hashable, Identifiable {
     /// For a started day that is not finished: its stacks that still have no decision. Nil
     /// otherwise, and from a server older than that.
     public internal(set) var openStacks: Int?
+    /// How many of the stacks with no decision are merges, on a finished day too: a merge can arrive
+    /// after it was finished. Nil for a day with no merge, and from a server older than that.
+    public internal(set) var openMerges: Int?
 
     public var id: String { day }
 
     /// A started cull stays open until the PC confirms it is finished. Lightroom alone
     /// can finish an untouched day. Delivery state and rounded percentages do not count.
     public var isCullComplete: Bool {
-        finished || (decided == 0 && stacks > 0 && lrDone >= stacks)
+        (finished && !hasMergesToDecide) || (decided == 0 && stacks > 0 && lrDone >= stacks)
     }
+
+    /// A finished day that got merges since, or that has one the app did not ask about at the time.
+    var hasMergesToDecide: Bool { (openMerges ?? 0) > 0 }
 
     /// Started, not finished, and with a stack still undecided (an older list that doesn't count them
     /// counts as having some). A day whose stacks are all decided is out of In progress.
@@ -47,7 +53,10 @@ public struct Day: Codable, Sendable, Hashable, Identifiable {
 
     /// Stacks with no decision yet. The server counts them once the app has decided something on the
     /// day; before that, Lightroom's own are the only decisions. Nil when neither can say.
-    var stacksLeft: Int? { openStacks ?? (decided == 0 ? max(0, stacks - lrDone) : nil) }
+    /// On a finished day only the merges count: what else has no decision was left that way.
+    var stacksLeft: Int? {
+        openStacks ?? (finished ? openMerges : decided == 0 ? max(0, stacks - lrDone) : nil)
+    }
 
     /// Stacks are still waiting for a decision, as far as the list can tell.
     var hasOpenStacks: Bool { (stacksLeft ?? 0) > 0 }
@@ -60,8 +69,8 @@ public struct Day: Codable, Sendable, Hashable, Identifiable {
     var cullFraction: Double {
         if isCullComplete { return 1 }
         guard stacks > 0 else { return 0 }
-        if let openStacks {
-            return 1 - Double(min(stacks, max(0, openStacks))) / Double(stacks)
+        if let left = finished ? openMerges : openStacks {
+            return 1 - Double(min(stacks, max(0, left))) / Double(stacks)
         }
         let lr = Double(lrDone) / Double(stacks)
         let app = frames > 0 ? Double(decided) / Double(frames) : 0
@@ -76,7 +85,7 @@ public struct Day: Codable, Sendable, Hashable, Identifiable {
         thumbs: [Int], lastTs: Double, place: String? = nil, places: [String],
         gpsFrames: Int, summary: String? = nil, decided: Int, sent: Int, landed: Int,
         conflicts: Int, lrDone: Int, finished: Bool, sentAt: String? = nil, unsent: Int? = nil,
-        openStacks: Int? = nil
+        openStacks: Int? = nil, openMerges: Int? = nil
     ) {
         self.day = day
         self.folder = folder
@@ -98,6 +107,7 @@ public struct Day: Codable, Sendable, Hashable, Identifiable {
         self.sentAt = sentAt
         self.unsent = unsent
         self.openStacks = openStacks
+        self.openMerges = openMerges
     }
 
     enum CodingKeys: String, CodingKey {
@@ -111,6 +121,7 @@ public struct Day: Codable, Sendable, Hashable, Identifiable {
         case sentAt = "sent_at"
         case unsent
         case openStacks = "open_stacks"
+        case openMerges = "open_merges"
     }
 }
 

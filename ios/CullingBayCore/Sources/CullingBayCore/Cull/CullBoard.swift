@@ -131,6 +131,58 @@ struct CullBoard: Sendable {
         }
     }
 
+    // MARK: Merges
+
+    /// The merged DNG of a stack whose merge nobody has decided: no decision (or an untagged one) and no
+    /// mark of yours in Lightroom. Nil for any other stack.
+    func undecidedMerge(_ stack: Stack) -> Frame? {
+        guard stack.merged != nil, stack.frames.count > 1, let merge = stack.frames.first else { return nil }
+        let d = displayDecision(merge)
+        return (d == nil || d?.flag == .clear) && lrMark(merge) == nil ? merge : nil
+    }
+
+    /// An undecided merge beside a source you picked or rated in Lightroom, and no pick on the phone: the
+    /// stack is open, and its card asks Keep RAW, Use merge or Keep both (DAN-542).
+    func rawOrMerge(_ stack: Stack) -> CullRawOrMerge? {
+        guard let merge = undecidedMerge(stack), let info = stack.merged else { return nil }
+        let sources = stack.frames.dropFirst()
+        if sources.contains(where: { Self.isPick(displayDecision($0)) }) { return nil }
+        let picked = sources.filter {
+            let d = displayDecision($0)
+            guard d?.flag != .reject, !Self.isSource(d) else { return false }
+            let mark = lrMark($0)
+            return mark == .pick || mark == .rated
+        }
+        guard let raw = picked.first else { return nil }
+        let word = lrMark(raw) == .rated ? "\(CullFormat.starText(raw.lr?.rating ?? 0)) in Lightroom" : "Picked in Lightroom"
+        return CullRawOrMerge(
+            merge: merge, raw: raw, picked: Array(picked), sourceCount: sources.count, kind: info.label,
+            rawNote: word, mergeNote: "From \(CullFormat.count(sources.count, "RAW")) · not decided")
+    }
+
+    /// What you did with the sources of a merge you have not decided on, when you rejected some or all of
+    /// them: `You rejected all 3 sources in Lightroom`. Nil with no merge, a decided one, or no rejected source.
+    func sourcesLine(_ stack: Stack) -> CullStatusLine? {
+        guard undecidedMerge(stack) != nil, rawOrMerge(stack) == nil else { return nil }
+        let sources = stack.frames.dropFirst()
+        let rejected = sources.filter { frameMark($0)?.verdict == .reject }
+        guard !rejected.isEmpty else { return nil }
+        let inLightroom = rejected.count { frameMark($0)?.fromLightroom == true }
+        let where_ = inLightroom == rejected.count ? " in Lightroom" : inLightroom == 0 ? " in Culling Bay" : ""
+        let what = rejected.count == sources.count
+            ? (sources.count == 1 ? "its source" : "all \(sources.count) sources")
+            : "\(rejected.count) of \(sources.count) sources"
+        return CullStatusLine(text: "You rejected \(what)\(where_)", verdict: .reject, stars: 0)
+    }
+
+    /// Every source of an undecided merge is rejected, on the phone or in Lightroom: what the New merges grid
+    /// takes. False when a source has no verdict, or you picked one.
+    func allSourcesRejected(_ stack: Stack) -> Bool {
+        guard undecidedMerge(stack) != nil else { return false }
+        let sources = stack.frames.dropFirst()
+        return !sources.isEmpty && sources.allSatisfy { frameMark($0)?.verdict == .reject }
+    }
+
     func status(_ stack: Stack) -> StackStatus {
         let ds = stack.frames.map(displayDecision)
         if ds.contains(where: Self.isPick) {
@@ -140,6 +192,8 @@ struct CullBoard: Sendable {
         if ds.allSatisfy({ $0?.flag == .reject }) {
             return StackStatus(verdict: .reject, source: .phone, frame: nil)
         }
+        // A source you picked in Lightroom does not decide a merge that has arrived since.
+        if rawOrMerge(stack) != nil { return .open }
         let marks = stack.frames.map { frame -> LightroomMark? in
             let d = displayDecision(frame)
             return d?.flag == .reject || Self.isSource(d) ? nil : lrMark(frame)
@@ -157,6 +211,14 @@ struct CullBoard: Sendable {
             return StackStatus(verdict: .keep, source: .phone, frame: nil)
         }
         return .open
+    }
+
+    /// A source you picked or rated in Lightroom that the phone has not touched: its flag is Lightroom's.
+    func isProtectedSource(_ frame: Frame) -> Bool {
+        let d = displayDecision(frame)
+        guard d == nil || (d?.flag == .clear && !Self.isSource(d)) else { return false }
+        let mark = lrMark(frame)
+        return mark == .pick || mark == .rated
     }
 
     /// One frame's decision for the marks on a photo.
@@ -255,6 +317,8 @@ struct CullBoard: Sendable {
             let count = stack.frames.count { markOf($0) == .pick }
             if verdict == .reject {
                 text = n > 1 ? "Rejected · all \(n) frames" : "Rejected"
+            } else if let merged = stack.merged, decisions[stack.frames[0].id]?.flag == .reject {
+                text = "Kept the RAW you picked · \(merged.label) rejected"
             } else if n > 1 {
                 text = count == n ? "Kept all \(n)" : "Kept \(count) of \(n)"
             } else {
@@ -269,7 +333,15 @@ struct CullBoard: Sendable {
                 let kept = stack.frames.filter { Self.isPick(decisions[$0.id]) }
                 let sources = stack.frames.dropFirst().map { decisions[$0.id] }
                 let keptMerge = Self.isPick(decisions[f.id])
+                let protectedRAWs = stack.frames.dropFirst().filter { isProtectedSource($0) }
+                let saved = sources.count(where: Self.isSource)
                 text = keptMerge && sources.allSatisfy(Self.isSource) ? merged.keptText
+                    : keptMerge && !protectedRAWs.isEmpty
+                        && stack.frames.dropFirst().allSatisfy({
+                            isProtectedSource($0) || Self.isSource(decisions[$0.id]) || decisions[$0.id] == nil })
+                        ? (saved > 0
+                            ? "Kept \(merged.label) · \(CullFormat.count(saved, "source RAW")) saved · your Lightroom pick stays"
+                            : "Kept \(merged.label) and the RAW you picked in Lightroom")
                     : keptMerge && sources.allSatisfy { $0?.flag == .reject } ? merged.keptRejectingText
                     : CullFormat.customSelection(kept: kept.count, total: n)
                 stars = kept.first.flatMap(frameMark)?.stars ?? 0

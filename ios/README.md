@@ -86,6 +86,22 @@ Choose on a burst, Keep all instead where a bracket or pano is suggested) and Ke
 keeps the frame on the card and rejects the others. A long press on Keep offers 1 to 5 stars. The 1:1 check keeps
 the same way from a card, and from the picker ticks the frame on screen. The picker has Keep all.
 
+## New merges
+
+A merge that arrives after its sources were decided (DAN-541, DAN-542). The server's days list adds `open_merges`
+(additive), so a day row says `22 new merges need a decision`, or `3 stacks and 22 new merges need a decision` for a mix.
+
+- An open merge card says what you did to its sources on the photo (`CullBoard.sourcesLine`): `You rejected all 3 sources
+  in Lightroom`, `2 of 3`, or `in Culling Bay`; nothing with no verdict.
+- A merge with no decision beside a source you picked or rated in Lightroom is open (`CullBoard.rawOrMerge`; the server's
+  `merge_asks_raw_or_merge` counts the same). Its card is `CullRawOrMergeView`: both photos side by side, a tap shows one
+  large, then Undo, Keep RAW (rejects the merge only), Use merge (merge kept, the other sources saved unflagged and tagged
+  as DAN-508 does; the picked RAW is left alone, since Lightroom keeps your flag, and the toast says so) and Keep both
+  (merge kept, nothing else touched). The day grid's hold menu offers the same three. The Likely rejects pass leaves these out.
+- Open merges whose sources are all rejected get a link under the goal (`22 new merges · sources rejected`) to the New
+  merges grid (`.mergeGrid`, `CullSessionModel+NewMerges.swift`): a tap marks one to keep, a hold shows it large, and one
+  button (`Keep 1 · reject 21`) is a single write with a single Undo. One by one goes to the cards. Nothing is decided before the button.
+
 ## Cull favorites and offline days
 
 Tap the heart beside a day to add or remove it. Favorites appear above In progress, newest first.

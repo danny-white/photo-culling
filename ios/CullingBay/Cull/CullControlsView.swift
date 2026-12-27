@@ -90,7 +90,7 @@ struct CullControlsView: View {
                                 guard !recentHold, !item.isCurrent else { return }
                                 session.jump(toStackAt: item.stackIndex)
                             }
-                            .gesture(StripHold { holding = $0 ? item.id : nil })
+                            .gesture(PhotoHold { holding = $0 ? item.id : nil })
                             .id(item.id)
                             .accessibilityElement(children: .ignore)
                             .accessibilityLabel(item.label)
@@ -269,9 +269,9 @@ private struct StripThumb: View {
     }
 }
 
-/// A hold on a strip photo. A SwiftUI long press followed by a drag keeps the strip from scrolling;
+/// A hold on a photo in a strip or grid that scrolls. A SwiftUI long press followed by a drag keeps it from scrolling;
 /// UIKit's lets a finger that moves first scroll it, and one that rests hold.
-private struct StripHold: UIGestureRecognizerRepresentable {
+struct PhotoHold: UIGestureRecognizerRepresentable {
     let onHold: (Bool) -> Void
 
     func makeUIGestureRecognizer(context: Context) -> UILongPressGestureRecognizer {
@@ -293,7 +293,7 @@ private struct StripHold: UIGestureRecognizerRepresentable {
 private struct CullButtonsFillHeightKey: EnvironmentKey { static let defaultValue = false }
 extension EnvironmentValues {
     /// Set for the landscape column, where the four buttons share the height between them.
-    fileprivate var cullButtonsFillHeight: Bool {
+    var cullButtonsFillHeight: Bool {
         get { self[CullButtonsFillHeightKey.self] }
         set { self[CullButtonsFillHeightKey.self] = newValue }
     }

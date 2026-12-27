@@ -34,6 +34,32 @@ public enum CullChip: Sendable, Hashable {
     }
 }
 
+/// A merge that arrived after you picked one of its source RAWs in Lightroom: the card shows the two side by
+/// side and asks Keep RAW, Use merge or Keep both.
+public struct CullRawOrMerge: Sendable, Hashable {
+    /// The merged DNG.
+    public let merge: Frame
+    /// The source you picked (the first, if you picked more).
+    public let raw: Frame
+    /// Every source you picked.
+    let picked: [Frame]
+    public let sourceCount: Int
+    /// `HDR` or `Pano`.
+    public let kind: String
+    /// `Picked in Lightroom`, or `★3 in Lightroom` for a rating.
+    public let rawNote: String
+    /// `From 3 RAWs · not decided`.
+    public let mergeNote: String
+
+    /// `You picked this RAW. An HDR of it has arrived since.`
+    public var title: String {
+        let article = kind == "HDR" ? "An" : "A"
+        return picked.count > 1
+            ? "You picked \(picked.count) of its RAWs. \(article) \(kind) of them has arrived since."
+            : "You picked this RAW. \(article) \(kind) of it has arrived since."
+    }
+}
+
 /// Which buttons show pressed on a decided card.
 public struct CullPressed: Sendable, Hashable {
     public let reject: Bool
@@ -135,6 +161,9 @@ public struct CullCard: Sendable, Hashable {
     public var choosesInStrip: Bool { isBurst && suggestsKeepAll }
     /// `DSC05040.ARW + DSC05040.JPG · 3/84`.
     public let fileLine: String
+    /// Set on a merge that asks Keep RAW, Use merge or Keep both; the card is then laid out by that
+    /// question, not by the photo and the four buttons.
+    public var rawOrMerge: CullRawOrMerge?
 }
 
 /// The end-of-day review, ported from `vSummary`.

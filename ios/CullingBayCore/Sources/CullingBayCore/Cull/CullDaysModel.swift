@@ -179,7 +179,7 @@ public final class CullDaysModel {
             ? title.replacingOccurrences(of: #" \d{4}$"#, with: "", options: .regularExpression) : title
         return CullNextDay(
             day: day.day, stacksLeft: left,
-            text: "Next: \(short) · \(left) stack\(left == 1 ? "" : "s") left")
+            text: "Next: \(short) · \(CullFormat.left(stacks: left, merges: day.openMerges ?? 0)) left")
     }
 
     /// Days started and not finished that this phone can open, fewest stacks left first.
@@ -287,6 +287,7 @@ public final class CullDaysModel {
         var updated = days
         updated[i].finished = false
         updated[i].openStacks = openStacks
+        updated[i].openMerges = nil
         apply(updated)
     }
 
@@ -577,8 +578,9 @@ public final class CullDaysModel {
         let percent = progress.percent
         let tag = tag(day, percent: percent, onPhone: false)
         var meta = [CullFormat.count(day.frames, "frame"), CullFormat.count(day.stacks, "stack")]
-        let remaining = day.stacksLeft
-        if day.cullInProgress, let remaining, remaining > 0 { meta.append(CullFormat.needDecision(remaining)) }
+        if day.cullInProgress, let remaining = day.stacksLeft, remaining > 0 {
+            meta.append(CullFormat.needDecision(remaining, merges: day.openMerges ?? 0))
+        }
         if day.date?.isEmpty ?? true { meta.append(day.day) }
         // A search hit shows its matching photos first, topped up from the day's own.
         var thumbs = day.thumbs

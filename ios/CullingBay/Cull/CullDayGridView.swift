@@ -120,6 +120,9 @@ struct CullDayGridView: View {
         case .keep: "Keep"
         case .reject: item.stack.frames.count > 1 ? "Reject all \(item.stack.frames.count)" : "Reject"
         case .choose: item.stack.merged.map { "Sources (\($0.sourceCount))" } ?? "Choose"
+        case .keepRaw: "Keep RAW"
+        case .useMerge: "Use merge"
+        case .keepBoth: "Keep both"
         }
     }
 
@@ -128,6 +131,9 @@ struct CullDayGridView: View {
         case .keep: "checkmark"
         case .reject: "xmark"
         case .choose: "rectangle.stack"
+        case .keepRaw: "camera"
+        case .useMerge: "rectangle.stack"
+        case .keepBoth: "square.on.square"
         }
     }
 

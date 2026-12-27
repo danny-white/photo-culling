@@ -42,6 +42,7 @@ struct CullDayView: View {
                 }
                 switch session.baseScreen {
                 case .rejectGrid: EmptyView()
+                case .mergeGrid: CullNewMergesGridView(session: session)
                 case .rejectCard: CullRejectCardView(session: session)
                 case .cards, .focus: CullCardsView(session: session)
                 case .summary: CullReviewView(session: session)

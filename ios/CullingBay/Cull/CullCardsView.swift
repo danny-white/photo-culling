@@ -80,6 +80,10 @@ struct CullCardsView: View {
         }
     }
 
+    /// Set while the card asks Keep RAW, Use merge or Keep both; its answers take the controls' place
+    /// and stay when the bars are hidden, since nothing else on that card brings them back.
+    private var question: CullRawOrMerge? { session.card?.rawOrMerge }
+
     private var portraitBody: some View {
         VStack(spacing: 0) {
             if chrome { topBar }
@@ -88,18 +92,22 @@ struct CullCardsView: View {
                     fullCanvas = false
                     panoRetryStatus = false
                 }
-            if chrome, let (stack, pano) = currentPano {
+            if chrome, question == nil, let (stack, pano) = currentPano {
                 PanoramaActions(
                     session: session, stack: stack, pano: pano,
                     jobState: panoJobState(for: pano), retryStatus: panoRetryStatus,
                     fullCanvas: $fullCanvas,
                     onEdit: { editingPano = PanoramaRenderTarget(stack: stack, pano: pano) })
             }
-            if chrome, session.stacks.count > 1 {
+            if chrome || question != nil, session.stacks.count > 1 {
                 CullFilmstripScrubber(session: session)
                     .padding(.top, 4)
             }
-            if let card = session.card, chrome {
+            if let question {
+                CullRawOrMergeButtons(session: session, question: question)
+                    .padding(.top, 8)
+                    .padding(.bottom, 4)
+            } else if let card = session.card, chrome {
                 fileLineRow(card)
                 if let note = session.panoramaNote {
                     Text(note)
@@ -152,14 +160,14 @@ struct CullCardsView: View {
                         fullCanvas = false
                         panoRetryStatus = false
                     }
-                if chrome, let (stack, pano) = currentPano {
+                if chrome, question == nil, let (stack, pano) = currentPano {
                     PanoramaActions(
                         session: session, stack: stack, pano: pano,
                         jobState: panoJobState(for: pano), retryStatus: panoRetryStatus,
                         fullCanvas: $fullCanvas,
                         onEdit: { editingPano = PanoramaRenderTarget(stack: stack, pano: pano) })
                 }
-                if chrome, let card = session.card {
+                if chrome || question != nil, let card = session.card {
                     HStack(spacing: 0) {
                         if session.stacks.count > 1 { CullFilmstripScrubber(session: session) }
                         Text(card.fileLine)
@@ -181,7 +189,10 @@ struct CullCardsView: View {
                     .frame(height: 28)
                 }
             }
-            if chrome, let card = session.card {
+            if let question {
+                CullRawOrMergeButtons(session: session, question: question, vertical: true)
+                    .padding(.trailing, 6)
+            } else if chrome, let card = session.card {
                 CullControlsView(session: session, card: card, vertical: true, held: $heldScene)
                     .padding(.trailing, 6)
             }
@@ -211,6 +222,7 @@ struct CullCardsView: View {
                 .frame(minHeight: 44)
                 CullProgressBar(fraction: session.progressFraction)
                 CullOfflineBanner(queue: session.queue)
+                if let link = session.newMergesLink { CullNewMergesLink(session: session, text: link) }
             }
             .transition(.opacity)
         }
@@ -271,6 +283,7 @@ struct CullCardsView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             CullOfflineBanner(queue: session.queue)
+            if let link = session.newMergesLink { CullNewMergesLink(session: session, text: link) }
         }
         .transition(.opacity)
     }
@@ -397,7 +410,9 @@ struct CullCardsView: View {
 
     private var stage: some View {
         ZStack {
-            if let card = session.card {
+            if let card = session.card, let question = card.rawOrMerge {
+                CullRawOrMergeView(card: card, question: question) { browse($0) }
+            } else if let card = session.card {
                 CullCardPage(
                     card: card, crop: fullCanvas ? nil : card.stack.merged?.pano?.safeCrop,
                     viewURL: services.client.imageURL(id: card.frame.id, size: .view, hdr: card.stack.merged?.hdrValue?.inspection?.key, pano: card.stack.merged?.pano?.revision),
@@ -418,7 +433,7 @@ struct CullCardsView: View {
         // A card dragged or sent away is cut off at the edge of the stage, not drawn over the bars.
         .clipped()
         .overlay(alignment: .bottomLeading) {
-            if chrome, let other = session.lookAlike, session.card?.status.isDone == false {
+            if chrome, let other = session.lookAlike, session.card?.status.isDone == false, session.card?.rawOrMerge == nil {
                 Button { move(.next) { session.showLookAlike() } } label: {
                     Label("Look-alike", systemImage: "square.on.square")
                         .font(.caption.weight(.semibold))
