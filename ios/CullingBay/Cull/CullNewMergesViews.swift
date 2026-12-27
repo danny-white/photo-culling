@@ -20,13 +20,14 @@ struct CullRawOrMergeView: View {
 
     var body: some View {
         Group {
-            if let compare, compare.phase == .ready {
+            // Until the task below has run, the model is still on the card before.
+            if let compare, compare.phase == .ready, compare.subject == question.compareSubject {
                 CullCompareCard(compare: compare, question: question, onBrowse: onBrowse)
             } else {
                 thumbnails
             }
         }
-        .task(id: question.merge.id) {
+        .task(id: question.compareSubject) {
             let model = compare ?? CompareModel(
                 client: services.client, loader: services.loader, decoder: AppCompareDecoder(),
                 settings: UserDefaultsCompareSettings())
