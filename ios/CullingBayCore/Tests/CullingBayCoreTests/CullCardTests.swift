@@ -397,11 +397,10 @@ struct CullCardTests {
     @Test func theBudgetNoteSaysHowFarOverOrHowMuchIsLeft() async {
         let over = await open(reviewDay(budget: 2)).summary       // four kept stacks, since the Lightroom reject won on 150
         #expect(over.overBudget == 2)
-        #expect(over.budgetHeading == "Kept stacks · 4 of 2")
+        #expect(over.budgetHeading == "Kept stacks · 4" && over.trimLabel == "2 over goal · Trim")
         #expect(over.budgetNote == "2 over this shoot’s goal of 2 (10 stacks an hour of shooting).")
-        #expect(over.budgetDropHint == "Tap a stack to drop it.")
         let within = await open(reviewDay(budget: 9)).summary
-        #expect(within.overBudget == 0 && within.budgetHeading == nil && within.budgetDropHint == nil)
+        #expect(within.overBudget == 0 && within.budgetHeading == nil && within.trimLabel == nil)
         #expect(within.budgetNote == "Kept 4 of this shoot’s goal of 9.")
         #expect(await open(reviewDay(budget: 0)).summary.budgetNote == nil)
     }

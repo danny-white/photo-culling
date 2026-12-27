@@ -128,6 +128,10 @@ public final class CullSessionModel {
     public private(set) var pickerReturnsToReview = false
     /// The photo last tapped on the review, for the view to scroll back to.
     public private(set) var reviewFrameID: Int?
+    /// Trim mode on the review: a tap drops a kept stack, and a second tap puts it back.
+    public internal(set) var isTrimming = false
+    /// The stacks dropped since Trim opened, by position: the tap's action id, and the stack as it was kept.
+    var trimDrops: [Int: (actionID: String, kept: CullSummary.Kept)] = [:]
     /// The pass the server records; always 2.
     public private(set) var pass = 2
     public private(set) var matches: Matches?
@@ -156,6 +160,8 @@ public final class CullSessionModel {
     @ObservationIgnored private let sleep: CullSleep
     @ObservationIgnored private let keepsDaysOffline: @MainActor () -> Bool
     @ObservationIgnored private let workingOffline: @MainActor () -> Bool
+    /// Open on the first stack with no decision instead of the saved position (the next day Review offers).
+    @ObservationIgnored private let startsAtFirstOpen: Bool
     @ObservationIgnored let warmer: CullWarmer?
     @ObservationIgnored private let newActionID: @Sendable () -> String
     @ObservationIgnored private var generation = 0
@@ -187,6 +193,7 @@ public final class CullSessionModel {
     /// waiting for the taps that cannot go. `newActionID` makes the ids of `decide`; tests pin it.
     public init(
         day: String, client: CullingBayClient, queue: CullWriteQueue, match: CullMatch? = nil,
+        startsAtFirstOpen: Bool = false,
         sleep: @escaping CullSleep = CullClock.system,
         keepsDaysOffline: @escaping @MainActor () -> Bool = { false },
         workingOffline: @escaping @MainActor () -> Bool = { false },
@@ -197,6 +204,7 @@ public final class CullSessionModel {
         self.client = client
         self.queue = queue
         self.match = match
+        self.startsAtFirstOpen = startsAtFirstOpen
         self.sleep = sleep
         self.keepsDaysOffline = keepsDaysOffline
         self.workingOffline = workingOffline
@@ -316,6 +324,7 @@ public final class CullSessionModel {
         openedFromReview = false
         pickerReturnsToReview = false
         reviewFrameID = nil
+        endTrim()
         matches = arranged.matches
         picker = nil
         focus = nil
@@ -330,6 +339,7 @@ public final class CullSessionModel {
             ?? board.stacks.firstIndex(where: { $0.id == queued.cursor }) {
             start = i
         }
+        if startsAtFirstOpen, matches == nil, let first = board.firstOpen() { start = first }
         cursor = start
         if board.stacks.isEmpty {
             screen = .summary
@@ -643,12 +653,12 @@ public final class CullSessionModel {
         let over = limit > 0 ? keptStacks - limit : 0
         var heading: String?
         var note: String?
-        var dropHint: String?
+        var trimLabel: String?
         let basis = day.flatMap { Self.basis(of: $0.budget) }
         if over > 0, let budget = day?.budget {
-            heading = "Kept stacks · \(keptStacks) of \(limit)"
+            heading = "Kept stacks · \(keptStacks)"
+            trimLabel = "\(over) over goal · Trim"
             note = "\(over) over this shoot’s goal of \(limit) (\(basis ?? "\(budget.perHour) stacks an hour of shooting"))."
-            dropHint = "Tap a stack to drop it."
         } else if limit > 0 {
             note = "Kept \(keptStacks) of this shoot’s goal of \(limit)" + (basis.map { " (\($0))." } ?? ".")
         }
@@ -669,9 +679,14 @@ public final class CullSessionModel {
             } else {
                 label = nil
             }
-            return CullSummary.Kept(stackIndex: index, frame: shown, label: label)
+            return CullSummary.Kept(
+                stackIndex: index, frame: shown, label: label,
+                lightroomPicked: stack.frames.contains { board.lrMark($0) == .pick })
         }
         let isFinished = board.firstOpen() == nil
+        let openStacks = board.stacks.count - board.doneCount
+        let sendLabel = unsent > 0 ? "Send \(unsent) to Lightroom" : queued > 0 ? "Waiting for Lightroom"
+            : landed > 0 || (decided.isEmpty && board.lrDone > 0) ? "In Lightroom" : "Send to Lightroom"
         return CullSummary(
             kept: kept, hero: hero, rejected: rejected, unflagged: unflagged.count,
             subtitle: isFinished ? "Day finished" : "Rejects so far", isFinished: isFinished,
@@ -684,10 +699,12 @@ public final class CullSessionModel {
                 + " in Lightroom yourself, so Lightroom kept your flag. Change it there if the phone was right.",
             keptStacks: keptList, unflaggedFrames: unflagged, mergeSources: sources,
             rejectsFromBursts: burstRejects, rejectsFromMerges: mergeRejects, rejectsOutright: outright,
-            overBudget: max(0, over), budgetHeading: heading, budgetNote: note, budgetDropHint: dropHint,
-            sendLabel: unsent > 0 ? "Send \(unsent) to Lightroom" : queued > 0 ? "Waiting for Lightroom"
-                : landed > 0 || (decided.isEmpty && board.lrDone > 0) ? "In Lightroom" : "Send to Lightroom",
-            canSend: unsent > 0)
+            overBudget: max(0, over), budgetHeading: heading, trimLabel: trimLabel, budgetNote: note,
+            sendLabel: sendLabel, canSend: unsent > 0, openStacks: openStacks,
+            goToOpenLabel: openStacks > 0 ? "Go to the \(openStacks) left" : nil,
+            statusText: openStacks > 0 || unsent > 0 ? nil
+                : sendLabel == "In Lightroom" ? "This day is in Lightroom."
+                : sendLabel == "Waiting for Lightroom" ? "Waiting for Lightroom’s next sync." : "Nothing to send.")
     }
 
     // MARK: Moving
@@ -713,6 +730,7 @@ public final class CullSessionModel {
     /// unflagged sub-frame), opens the picker directly on that frame.
     public func open(stackAt index: Int, frameID: Int? = nil) {
         guard board.stacks.indices.contains(index) else { return }
+        endTrim()
         cursor = index
         openedFromReview = true
         reviewFrameID = frameID
@@ -750,6 +768,19 @@ public final class CullSessionModel {
             return
         }
         picker = nil
+        screen = .cards
+        saveProgress(browsing: true)
+        warmCards()
+    }
+
+    /// From the review, the cards at the first stack with no decision.
+    public func goToFirstOpen() {
+        guard screen == .summary, let i = board.firstOpen() else { return }
+        endTrim()
+        cursor = i
+        openedFromReview = false
+        pickerReturnsToReview = false
+        reviewFrameID = nil
         screen = .cards
         saveProgress(browsing: true)
         warmCards()
@@ -828,6 +859,7 @@ public final class CullSessionModel {
 
     /// `back-cull`: from the review back to the cards, on the first stack still open.
     public func backToCards() {
+        endTrim()
         openedFromReview = false
         pickerReturnsToReview = false
         reviewFrameID = nil

@@ -19,8 +19,6 @@ struct CullReviewView: View {
     @Environment(\.dynamicTypeSize) private var typeSize
     let session: CullSessionModel
     @State private var isRefreshing = false
-    /// When over budget, kept stacks default to tap-to-drop; toggle this to open cards instead.
-    @State private var inspectingKept = false
     @State private var confirmsReset = false
     @State private var rescueLaunch: RejectRescueLaunch?
 
@@ -28,11 +26,19 @@ struct CullReviewView: View {
         let summary = session.summary
         VStack(spacing: 0) {
             // A day with no photos has no cards to go back to.
-            CullDayHeader(
-                title: session.title, backTitle: session.stacks.isEmpty ? nil : "Cards",
-                onBack: { session.backToCards() }
-            ) {
-                Text(summary.subtitle)
+            if let trim = session.trim {
+                CullDayHeader(
+                    title: "Trim " + session.title, backTitle: "Done", onBack: { session.endTrim() }
+                ) {
+                    Text(trim.subtitle)
+                }
+            } else {
+                CullDayHeader(
+                    title: session.title, backTitle: session.stacks.isEmpty ? nil : "Cards",
+                    onBack: { session.backToCards() }
+                ) {
+                    Text(summary.subtitle)
+                }
             }
             CullOfflineBanner(queue: session.queue)
             ScrollViewReader { scroller in
@@ -60,9 +66,6 @@ struct CullReviewView: View {
         }
         // The receipts: which decisions Lightroom has taken. It waits for the taps to be saved first.
         .task { await session.refresh() }
-        .onChange(of: summary.overBudget) { _, over in
-            if over == 0 { inspectingKept = false }
-        }
         .onChange(of: router.dismissModalsToken) { _, _ in
             rescueLaunch = nil
             confirmsReset = false
@@ -96,6 +99,49 @@ struct CullReviewView: View {
 
     @ViewBuilder
     private func content(_ summary: CullSummary) -> some View {
+        if let trim = session.trim {
+            trimContent(trim)
+        } else {
+            reviewContent(summary)
+        }
+    }
+
+    /// Trim: a tap drops a stack and a second tap puts it back. Stacks picked in Lightroom are
+    /// shown below, out of reach.
+    @ViewBuilder
+    private func trimContent(_ trim: CullTrim) -> some View {
+        Text(trim.hint)
+            .font(.subheadline)
+            .padding(.top, 10)
+            .padding(.horizontal, 4)
+        sectionLabel("Can be dropped here · \(trim.droppable.count)")
+        if trim.droppable.isEmpty { noteText("Every kept stack is picked in Lightroom.") }
+        grid {
+            ForEach(trim.droppable) { item in
+                Button { session.trimTap(stackAt: item.kept.stackIndex) } label: {
+                    CullReviewThumb(
+                        frame: item.kept.frame, label: item.kept.label,
+                        style: item.isDropped ? .rejected : .dropTarget)
+                }
+                .buttonStyle(.plain)
+                .accessibilityHint(item.isDropped ? "Puts this stack back" : "Drops this stack")
+                .id(thumbID(item.kept.frame.id))
+            }
+        }
+        if let note = trim.lightroomNote {
+            sectionLabel("Picked in Lightroom · \(trim.lightroomPicked.count)")
+            noteText(note)
+            grid {
+                ForEach(trim.lightroomPicked) { kept in
+                    CullReviewThumb(
+                        frame: kept.frame, label: kept.label, style: .locked, fromLightroom: true)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func reviewContent(_ summary: CullSummary) -> some View {
         // Taps the PC does not have yet, which a Send could not include. It goes once they are saved.
         let waiting = session.queue.pendingByDay[session.dayID] ?? 0
         if waiting > 0 {
@@ -122,16 +168,13 @@ struct CullReviewView: View {
                 .padding(.horizontal, 4)
         }
         counts(summary)
-        let trimMode = summary.overBudget > 0 && !inspectingKept
         if let heading = summary.budgetHeading {
             HStack(alignment: .firstTextBaseline) {
                 sectionLabel(heading)
                 Spacer(minLength: 8)
-                Button(inspectingKept ? "Tap to drop" : "Inspect") {
-                    inspectingKept.toggle()
-                }
+                Button(summary.trimLabel ?? "Trim") { session.startTrim() }
                 .font(.caption.weight(.semibold))
-                .foregroundStyle(inspectingKept ? Color.yellow : Color.accentColor)
+                .foregroundStyle(Color.accentColor)
                 .padding(.top, 16)
                 .padding(.bottom, 8)
                 .padding(.horizontal, 4)
@@ -143,26 +186,16 @@ struct CullReviewView: View {
             grid {
                 ForEach(summary.keptStacks) { kept in
                     Button {
-                        if trimMode {
-                            session.dropFromReview(stackAt: kept.stackIndex)
-                        } else {
-                            session.open(stackAt: kept.stackIndex, frameID: kept.frame.id)
-                        }
+                        session.open(stackAt: kept.stackIndex, frameID: kept.frame.id)
                     } label: {
                         CullReviewThumb(
-                            frame: kept.frame, label: kept.label,
-                            style: trimMode ? .dropTarget : .kept,
+                            frame: kept.frame, label: kept.label, style: .kept,
                             fromLightroom: session.frameMark(kept.frame)?.fromLightroom == true)
                     }
                     .buttonStyle(.plain)
                     .contextMenu {
                         Button("Open card") {
                             session.open(stackAt: kept.stackIndex, frameID: kept.frame.id)
-                        }
-                        if summary.overBudget > 0 {
-                            Button("Drop stack", role: .destructive) {
-                                session.dropFromReview(stackAt: kept.stackIndex)
-                            }
                         }
                     }
                     .id(thumbID(kept.frame.id))
@@ -171,13 +204,6 @@ struct CullReviewView: View {
         }
         if let note = summary.budgetNote {
             noteText(note)
-        }
-        if trimMode, let hint = summary.budgetDropHint {
-            Text(hint)
-                .font(.footnote.weight(.semibold))
-                .foregroundStyle(Color.yellow)
-                .padding(.bottom, 6)
-                .padding(.horizontal, 4)
         }
         // On a finished day these are the few that slipped through, so they come first. While
         // stacks are open there can be hundreds, so they go last.
@@ -368,33 +394,92 @@ struct CullReviewView: View {
     // MARK: Footer
 
     private func footer(_ summary: CullSummary) -> some View {
+        if session.isTrimming {
+            return AnyView(
+                Button("Done trimming") { session.endTrim() }
+                    .buttonStyle(CullFooterStyle(isPrimary: true))
+                    .padding(.horizontal, 12)
+                    .padding(.top, 10)
+                    .padding(.bottom, 6)
+                    .background(Color.black))
+        }
+        return AnyView(reviewFooter(summary))
+    }
+
+    private func reviewFooter(_ summary: CullSummary) -> some View {
         let layout = typeSize.isAccessibilitySize
             ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout(spacing: 8))
-        return layout {
-            Button("Back to days") { dismiss() }
-                .buttonStyle(CullFooterStyle(isPrimary: false))
-            refreshButton
-            Button {
-                Task {
-                    await session.send()
-                    // A sent day may no longer need keeping on the phone.
-                    services.offline.sync()
-                }
-            } label: {
-                if session.isSending {
-                    ProgressView().tint(.black)
-                } else {
-                    Text(summary.sendLabel)
+        // With nothing to send, the way to the stacks left is the main button. With something
+        // to send, Send stays the main button and the way to them is the row above it.
+        let goesToOpen = summary.goToOpenLabel != nil && !summary.canSend
+        return VStack(spacing: 8) {
+            if let text = summary.statusText {
+                Text(text)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 2)
+            }
+            if let label = summary.goToOpenLabel, summary.canSend {
+                onwardRow(title: label, detail: nil) { session.goToFirstOpen() }
+            } else if summary.isFinished, let next = services.cullDays.nextDay(after: session.dayID) {
+                onwardRow(title: next.text, detail: nil) {
+                    router.replaceCurrent(with: next.day, services: services)
                 }
             }
-            .buttonStyle(CullFooterStyle(isPrimary: true))
-            .disabled(!summary.canSend || session.isSending)
-            .accessibilityLabel(session.isSending ? "Sending" : summary.sendLabel)
+            layout {
+                Button("Back to days") { dismiss() }
+                    .buttonStyle(CullFooterStyle(isPrimary: false))
+                refreshButton
+                if goesToOpen, let label = summary.goToOpenLabel {
+                    Button(label) { session.goToFirstOpen() }
+                        .buttonStyle(CullFooterStyle(isPrimary: true))
+                } else if summary.canSend {
+                    Button {
+                        Task {
+                            await session.send()
+                            // A sent day may no longer need keeping on the phone.
+                            services.offline.sync()
+                        }
+                    } label: {
+                        if session.isSending {
+                            ProgressView().tint(.black)
+                        } else {
+                            Text(summary.sendLabel)
+                        }
+                    }
+                    .buttonStyle(CullFooterStyle(isPrimary: true))
+                    .disabled(!summary.canSend || session.isSending)
+                    .accessibilityLabel(session.isSending ? "Sending" : summary.sendLabel)
+                }
+            }
         }
         .padding(.horizontal, 12)
         .padding(.top, 10)
         .padding(.bottom, 6)
         .background(Color.black)
+    }
+
+    /// A full-width row above the footer buttons that leads on: to the stacks left, or to the next day.
+    private func onwardRow(title: String, detail: String?, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title).font(.subheadline.weight(.semibold))
+                    if let detail { Text(detail).font(.caption).foregroundStyle(.secondary) }
+                }
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.right")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(Color.accentColor)
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 14)
+            .frame(maxWidth: .infinity, minHeight: 50, alignment: .leading)
+            .background(CullStyle.panel, in: RoundedRectangle(cornerRadius: 14))
+            .contentShape(RoundedRectangle(cornerRadius: 14))
+        }
+        .buttonStyle(.plain)
     }
 
     /// Loads the day again for the receipts, after waiting for the taps to be saved (the messages
@@ -719,7 +804,7 @@ private struct CullCountTile: View {
 /// won shows what that flag was. An undecided frame has no mark.
 private struct CullReviewThumb: View {
     enum Style {
-        case kept, dropTarget, rejected, won, unflagged, source
+        case kept, dropTarget, rejected, won, unflagged, source, locked
     }
 
     @Environment(AppServices.self) private var services
@@ -733,7 +818,7 @@ private struct CullReviewThumb: View {
             .aspectRatio(3 / 2, contentMode: .fit)
             .overlay {
                 RemoteImage(url: services.client.imageURL(id: frame.id, size: .thumb))
-                    .opacity(style == .rejected ? 0.55 : style == .won ? 0.8 : 1)
+                    .opacity(style == .rejected ? 0.55 : style == .won ? 0.8 : style == .locked ? 0.5 : 1)
             }
             .overlay(alignment: .topLeading) {
                 if fromLightroom { LightroomSourceBadge() }
@@ -782,11 +867,12 @@ private struct CullReviewThumb: View {
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(accessibilityText + (fromLightroom ? ", Lightroom" : ""))
             .accessibilityHint(style == .dropTarget ? "Drops this stack to trim over budget" : "Opens its card")
-            .accessibilityAddTraits(.isButton)
+            .accessibilityAddTraits(style == .locked ? [] : .isButton)
     }
 
     private var accessibilityText: String {
         switch style {
+        case .locked: "\(frame.file), picked in Lightroom, can't be dropped here" + (label.map { ", \($0)" } ?? "")
         case .kept, .dropTarget: "\(frame.file), kept" + (label.map { ", \($0)" } ?? "")
         case .rejected: "\(frame.file), rejected"
         case .won: "\(frame.file), \(label ?? "your Lightroom flag won")"

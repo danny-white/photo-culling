@@ -184,6 +184,9 @@ public struct CullSummary: Sendable, Hashable {
         public let frame: Frame
         /// `Hero`, `2 of 6` for a burst; nil for a single.
         public let label: String?
+        /// A frame of the stack is picked in Lightroom by you, so dropping the stack here would
+        /// change nothing there: Lightroom's flag wins.
+        public let lightroomPicked: Bool
 
         public var id: Int { stackIndex }
     }
@@ -216,18 +219,50 @@ public struct CullSummary: Sendable, Hashable {
 
     /// How many stacks are kept beyond the budget; 0 when within it or without one.
     public let overBudget: Int
-    /// `Kept stacks · 7 of 5` over the stacks to trim; nil unless over budget.
+    /// `Kept stacks · 7` over the stacks to trim; nil unless over budget.
     public let budgetHeading: String?
+    /// `2 over goal · Trim`, the button beside that heading; nil unless over budget.
+    public let trimLabel: String?
     /// `2 over this shoot’s goal of 11 (a third of 33 stacks).` when over, else `Kept 4 of this
     /// shoot’s goal of 11 (a third of 33 stacks).`; from a server that does not say what set the
     /// goal, `2 over this shoot’s goal of 5 (10 stacks an hour of shooting).` and `Kept 4 of this
     /// shoot’s goal of 5.`; nil without a budget.
     public let budgetNote: String?
-    /// `Tap a stack to drop it.`, which follows the over-budget note once the view can drop one.
-    public let budgetDropHint: String?
 
     /// `Send 3 to Lightroom`, `Waiting for Lightroom`, `In Lightroom` or `Send to Lightroom`.
     public let sendLabel: String
     /// Whether there is anything to send. The button is also off while a send is running.
     public let canSend: Bool
+    /// Stacks with no decision yet.
+    public let openStacks: Int
+    /// `Go to the 5 left`: the way to the first of them; nil when none is left.
+    public let goToOpenLabel: String?
+    /// Plain text for a finished day with nothing to send (`This day is in Lightroom.`, `Nothing to send.`);
+    /// nil while stacks are open or there is something to send.
+    public let statusText: String?
+}
+
+/// Trim mode on the review: the kept stacks that can be dropped one tap at a time, and the ones
+/// picked in Lightroom, which stay.
+public struct CullTrim: Sendable, Hashable {
+    /// A kept stack, or one dropped since Trim opened (a second tap puts it back).
+    public struct Item: Sendable, Hashable, Identifiable {
+        public let kept: CullSummary.Kept
+        public let isDropped: Bool
+
+        public var id: Int { kept.stackIndex }
+    }
+
+    /// `51 kept · 1 over goal`.
+    public let subtitle: String
+    public let droppable: [Item]
+    /// Stacks picked in Lightroom: shown, not tappable.
+    public let lightroomPicked: [CullSummary.Kept]
+    /// `Tap a photo to drop it. Tap again to put it back.`
+    public let hint = "Tap a photo to drop it. Tap again to put it back."
+    /// Under the Lightroom section; nil when it is empty.
+    public var lightroomNote: String? {
+        lightroomPicked.isEmpty ? nil
+            : "Dropping these here wouldn’t change Lightroom, so unflag them there instead."
+    }
 }

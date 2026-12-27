@@ -81,7 +81,7 @@ public enum OfflinePlanner {
             case .always: reason = .always
             case .auto:
                 guard day.stacks > 0 || day.decided > 0 else { continue }
-                reason = favorites.contains(day.id) ? .favorite : (day.cullInProgress ? .inProgress : .newest)
+                reason = favorites.contains(day.id) ? .favorite : (day.cullInProgress || day.allStacksDecided ? .inProgress : .newest)
             }
             buckets[reason, default: []].append(day)
         }
