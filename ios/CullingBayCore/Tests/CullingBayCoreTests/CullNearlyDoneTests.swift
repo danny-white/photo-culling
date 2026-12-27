@@ -40,6 +40,19 @@ struct CullNearlyDoneTests {
         #expect(m.inProgress.map(\.id).contains("2026/2026-02-01"))       // they stay in their other groups
     }
 
+    @Test func aDayWithEveryStackDecidedIsNotOfferedAsUnculledAndKeepsItsPlaceOffline() async {
+        let old = started("2025-10-16", left: 0)
+        let today = Date(timeIntervalSince1970: 1_791_979_200)          // 14 Oct 2026
+        let list = daysJSON([old, listDay("2024-10-14")])
+        let transport = FakeTransport { request, _ in jsonResponse(list, for: request) }
+        let model = CullDaysModel(
+            client: CullingBayClient(baseURL: testBaseURL, transport: transport), now: { today })
+        await model.load()
+        #expect(model.onThisDay.map(\.id) == ["2024/2024-10-14"])
+        let plan = OfflinePlanner.plan(days: [listDay("2026-10-01"), old], limitBytes: .max, includeCrops: false)
+        #expect(plan.entries.map(\.reason) == [.inProgress, .newest])
+    }
+
     @Test func noDayNearlyDoneMeansNoGroup() async {
         let m = await model([started("2026-03-01", left: 6), listDay("2025-10-01")])
         #expect(m.nearlyDone.isEmpty)

@@ -492,7 +492,7 @@ public final class CullDaysModel {
         let target = Self.ordinal(month: month, day: dayOfMonth)
         let found = days.filter { day in
             guard let parts = day.isoDate, let y = parts.year, let m = parts.month, let d = parts.day,
-                  y < thisYear, !day.cullInProgress, !day.isCullComplete
+                  y < thisYear, !day.cullInProgress, !day.allStacksDecided, !day.isCullComplete
             else { return false }
             let gap = abs(Self.ordinal(month: m, day: d) - target)
             return min(gap, 366 - gap) <= 3
