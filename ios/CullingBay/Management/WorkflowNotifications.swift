@@ -104,6 +104,10 @@ struct WorkflowNotificationSettings: View {
                 if enabled { WorkflowNotifications.shared.schedule() }
             }
         }))
+        .task {
+            denied = await UNUserNotificationCenter.current().notificationSettings().authorizationStatus == .denied
+            if denied { enabled = false }
+        }
         if denied {
             Button("Allow notifications in Settings") {
                 if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }

@@ -62,12 +62,14 @@ final class ManagementViewModel {
 
         do {
             let latest = try await client.fetchSnapshot()
+            if let selectedAlert, !latest.alerts.contains(selectedAlert) { self.selectedAlert = nil }
             snapshot = latest
             connectionError = nil
             lastUpdated = Date()
         } catch is CancellationError {
             return
         } catch let error as ManagementError {
+            selectedAlert = nil
             connectionError = error
         } catch {
             connectionError = .offline(error.localizedDescription)
@@ -188,9 +190,9 @@ public struct ManagementView: View {
             }
 
             if let snapshot = viewModel.snapshot {
+                if !snapshot.alerts.isEmpty && !viewModel.isServiceOffline { alertsSection(snapshot: snapshot) }
                 statusSection(snapshot: snapshot)
                 publishSection(snapshot: snapshot)
-                if !snapshot.alerts.isEmpty && !viewModel.isServiceOffline { alertsSection(snapshot: snapshot) }
                 if !snapshot.activeTasks.isEmpty { jobsSection(snapshot: snapshot) }
                 manualOverridesSection(snapshot: snapshot)
                 if snapshot.activeTasks.isEmpty { jobsSection(snapshot: snapshot) }
@@ -530,8 +532,8 @@ public struct ManagementView: View {
                         viewModel.selectedAlert = alert
                     } label: {
                         HStack(alignment: .top, spacing: 10) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .foregroundStyle(.orange)
+                            Image(systemName: alert.title == "Safe to remove the card" ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                .foregroundStyle(alert.title == "Safe to remove the card" ? Color.green : Color.orange)
                                 .padding(.top, 2)
 
                             VStack(alignment: .leading, spacing: 3) {
@@ -566,7 +568,7 @@ public struct ManagementView: View {
                 Text("Import Alerts")
                 if !snapshot.alerts.isEmpty {
                     Text("(\(snapshot.alerts.count))")
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(.secondary)
                 }
             }
         }
@@ -674,9 +676,9 @@ private struct AlertDetailSheet: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     HStack(spacing: 10) {
-                        Image(systemName: "exclamationmark.triangle.fill")
+                        Image(systemName: alert.title == "Safe to remove the card" ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                             .font(.title2)
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(alert.title == "Safe to remove the card" ? Color.green : Color.orange)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(alert.title)
                                 .font(.headline)
