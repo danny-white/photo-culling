@@ -167,6 +167,7 @@ public final class CullSessionModel {
     /// Open on the first stack with no decision instead of the saved position (the next day Review offers).
     @ObservationIgnored private let startsAtFirstOpen: Bool
     @ObservationIgnored let warmer: CullWarmer?
+    @ObservationIgnored let compareWarmer: CompareWarmer?
     @ObservationIgnored private let newActionID: @Sendable () -> String
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var edits = 0
@@ -213,6 +214,7 @@ public final class CullSessionModel {
         self.keepsDaysOffline = keepsDaysOffline
         self.workingOffline = workingOffline
         self.warmer = warmer
+        self.compareWarmer = warmer == nil ? nil : CompareWarmer(client: client, queue: queue, sleep: sleep)
         self.newActionID = newActionID
         queue.observeDrops(
             self, onRetry: { [weak self] writes in self?.queueRetried(writes) },
@@ -224,6 +226,7 @@ public final class CullSessionModel {
     public func close() {
         queue.stopObservingDrops(self)
         warmer?.cancel()
+        compareWarmer?.cancel()
     }
 
     // MARK: Opening
@@ -1406,6 +1409,7 @@ public final class CullSessionModel {
     /// (the one `openFocus` opens) and the same for the next card in browse order. Nothing to ask
     /// when no card is on screen; the picker asks for its own frames.
     func warmCards() {
+        warmCompare()
         guard let warmer, isOnCard, let stack = currentStack else { return }
         var frames = [cardFrame(stack)]
         if passScreen != nil {

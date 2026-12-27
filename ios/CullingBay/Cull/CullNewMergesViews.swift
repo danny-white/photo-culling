@@ -15,10 +15,31 @@ struct CullRawOrMergeView: View {
     /// A swipe: 1 for the next card, -1 for the one before.
     let onBrowse: (Int) -> Void
     @State private var large: Frame?
+    /// DAN-554: for an HDR, the two compared as the PC developed them, with sliders and tight crops.
+    @State private var compare: CompareModel?
 
     var body: some View {
+        Group {
+            if let compare, compare.phase == .ready {
+                CullCompareCard(compare: compare, question: question, onBrowse: onBrowse)
+            } else {
+                thumbnails
+            }
+        }
+        .task(id: question.merge.id) {
+            let model = compare ?? CompareModel(
+                client: services.client, loader: services.loader, decoder: AppCompareDecoder(),
+                settings: UserDefaultsCompareSettings())
+            compare = model
+            model.show(question.compareSubject)
+        }
+        .onChange(of: card.stack.id) { _, _ in large = nil }
+    }
+
+    /// Today's card, which is also what shows while the comparison is made, and when it cannot be.
+    private var thumbnails: some View {
         let landscape = verticalSize == .compact
-        VStack(spacing: landscape ? 4 : 10) {
+        return VStack(spacing: landscape ? 4 : 10) {
             Text(question.title)
                 .font(landscape ? .subheadline.weight(.bold) : .title3.weight(.bold))
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -31,6 +52,7 @@ struct CullRawOrMergeView: View {
             }
             .padding(.horizontal, 8)
             if !landscape {
+                compareNote
                 Text("Tap either photo to see it large")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
@@ -50,7 +72,33 @@ struct CullRawOrMergeView: View {
                 CullLargePhoto(frame: large, stack: card.stack) { self.large = nil }
             }
         }
-        .onChange(of: card.stack.id) { _, _ in large = nil }
+    }
+
+    /// Says the comparison is on its way, or why it is not coming; nothing when there is none to make.
+    @ViewBuilder
+    private var compareNote: some View {
+        switch compare?.phase {
+        case .preparing:
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.small)
+                Text("Making the side-by-side comparison. This takes a few seconds.")
+            }
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 16)
+        case .failed(let why):
+            VStack(spacing: 4) {
+                Text("Couldn’t make the comparison: \(why)")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                Button("Try again") { compare?.retry() }
+                    .font(.footnote.weight(.semibold))
+            }
+            .padding(.horizontal, 16)
+        default:
+            EmptyView()
+        }
     }
 
     private func side(_ frame: Frame, title: String, note: String, tint: Color) -> some View {

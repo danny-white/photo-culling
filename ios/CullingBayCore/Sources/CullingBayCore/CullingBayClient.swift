@@ -44,7 +44,7 @@ public struct Fetched<Value: Sendable>: Sendable {
 /// Talks to the Culling Bay Flask server's `/m/api` JSON routes and builds its picture URLs.
 public actor CullingBayClient {
     public nonisolated let baseURL: URL
-    private let transport: any HTTPTransport
+    let transport: any HTTPTransport
     private var cache: [String: CachedResponse] = [:]
     private var cacheOrder: [String] = []          // oldest first, for the size limit
     /// JSON responses kept for ETag revalidation; the oldest is dropped beyond this.
