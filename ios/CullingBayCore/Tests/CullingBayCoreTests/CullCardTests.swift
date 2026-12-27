@@ -29,7 +29,7 @@ struct CullCardTests {
         #expect(card.chip?.text == "RAW + JPG + HEIC")
         #expect(card.badges == [CullBadge(text: "Blown", style: .measured)])
         #expect(card.fileLine == "S100.ARW + S100.JPG + S100.heic · 1/2")
-        #expect(!card.isBurst && !card.suggestsKeepAll && card.strip.isEmpty && card.stripMore == 0)
+        #expect(!card.isBurst && !card.suggestsKeepAll && card.strip.isEmpty)
         #expect(card.statusLine == nil && card.stars == 0)
         #expect(card.pressed == CullPressed(reject: false, keepAll: false, keep: false))
         let plain = try #require(await open(cullDay([cullStack(0, .single, [cullFrame(1)])])).card)
@@ -60,8 +60,8 @@ struct CullCardTests {
         #expect(card.isBurst && card.chip == .burst(count: 8) && card.chip?.text == "8")
         #expect(card.frame.id == 12)
         #expect(card.badges == [CullBadge(text: "Sharpest", style: .hint), CullBadge(text: "Softer", style: .measured)])
-        #expect(card.strip.map(\.frame.id) == [10, 11, 12, 13, 14, 15])
-        #expect(card.stripMore == 2)
+        #expect(card.strip.map(\.frame.id) == Array(10...17))           // all of them, not six
+        #expect(card.strip.filter(\.isViewed).map(\.frame.id) == [12])
         #expect(card.strip.allSatisfy { $0.mark == .clear })
         #expect(card.stars == 0)                                            // a burst has no star row
     }
@@ -470,5 +470,219 @@ struct CullCardTests {
         #expect(await label([.landed, .conflict]) == ("In Lightroom", false))
         #expect(await label([.conflict]) == ("Send to Lightroom", false))
         #expect(await label([]) == ("Send to Lightroom", false))
+    }
+}
+
+/// The strip of the same scene under a single or merged card, the burst strip, and Keep this.
+@MainActor
+@Suite("Cull: scene strip and Keep this")
+struct CullSceneStripTests {
+    private func scened(_ id: Int, scene: Int?, _ frames: [Frame]? = nil, kind: StackKind = .single) -> Stack {
+        let frames = frames ?? [cullFrame(id + 100, file: "S\(id).ARW")]
+        return Stack(id: id, kind: kind, lead: frames[0].id, frames: frames, scene: scene)
+    }
+
+    private func open(_ stacks: [Stack]) async -> (CullSessionModel, CullRig) {
+        let rig = CullRig(day: cullDay(stacks))
+        let model = rig.session()
+        await model.load()
+        return (model, rig)
+    }
+
+    @Test func aSingleCardShowsItsScenesStacksInShotOrderWithVerdicts() async throws {
+        let (model, _) = await open([
+            scened(0, scene: 1), scened(1, scene: 2), scened(2, scene: 2), scened(3, scene: 2), scened(4, scene: 3),
+        ])
+        model.look(at: 2)
+        model.keep()                                                        // 2 kept, the card moves to 3
+        model.look(at: 1)
+        model.reject()                                                      // 1 rejected
+        model.look(at: 3)
+        let scene = try #require(model.card).scene
+        #expect(scene.map(\.stackIndex) == [1, 2, 3])
+        #expect(scene.map(\.verdict) == [.reject, .keep, nil])
+        #expect(scene.map(\.isCurrent) == [false, false, true])
+        #expect(scene.map(\.verdictText) == ["Rejected", "Kept", "Not decided"])
+        #expect(scene[1].label == "S2.ARW · Kept")
+    }
+
+    @Test func lightroomsVerdictsShowWithTheirOrigin() async throws {
+        let (model, _) = await open([
+            scened(0, scene: 1, [cullFrame(1, file: "L1.ARW", lr: lrByYou(pick: 1))]),
+            scened(1, scene: 1, [cullFrame(2, file: "L2.ARW", lr: lrByYou(pick: -1))]),
+            scened(2, scene: 1),
+        ])
+        model.look(at: 2)
+        let scene = try #require(model.card).scene
+        #expect(scene.map(\.verdictText) == ["Kept · LR", "Rejected · LR", "Not decided"])
+    }
+
+    @Test func aPhotoAloneInItsSceneShowsTheStacksEitherSide() async throws {
+        let stacks = (0..<9).map { scened($0, scene: $0) }
+        let (model, _) = await open(stacks)
+        #expect(try #require(model.card).scene.map(\.stackIndex) == [0, 1, 2, 3])     // the day's start
+        model.look(at: 4)
+        #expect(try #require(model.card).scene.map(\.stackIndex) == [1, 2, 3, 4, 5, 6, 7])
+        let nilScene = await open((0..<5).map { scened($0, scene: nil) })
+        nilScene.0.look(at: 2)
+        #expect(try #require(nilScene.0.card).scene.map(\.stackIndex) == [0, 1, 2, 3, 4])
+    }
+
+    @Test func aMergedCardShowsTheSceneAndABurstKeepsItsFrames() async throws {
+        let merged = CullMerged(
+            id: 9, file: "H-HDR.dng", kind: "hdr", staged: true, status: "ok", sourceCount: 2)
+        let hdr = Stack(
+            id: 1, kind: .single, lead: 9,
+            frames: [Frame(id: 9, file: "H-HDR.dng", isMerged: true), cullFrame(10), cullFrame(11)], merged: merged, scene: 5)
+        let burst = scened(2, scene: 5, (0..<3).map { cullFrame(30 + $0) }, kind: .burst)
+        let (model, _) = await open([scened(0, scene: 5), hdr, burst])
+        model.look(at: 1)
+        var card = try #require(model.card)
+        #expect(card.scene.map(\.stackIndex) == [0, 1, 2] && card.strip.isEmpty)
+        #expect(card.scene[1].frame.id == 9)
+        model.look(at: 2)
+        card = try #require(model.card)
+        #expect(card.scene.isEmpty && card.strip.count == 3)
+    }
+
+    @Test func lookingAtTheStripDecidesAndMovesNothing() async throws {
+        let (model, rig) = await open((0..<4).map { scened($0, scene: 1) })
+        model.look(at: 1)
+        let before = (model.decisions, model.cursor, model.canUndo, model.screen)
+        _ = model.card?.scene
+        _ = model.card?.scene.map(\.label)
+        await rig.settle()
+        #expect(model.decisions == before.0 && model.cursor == before.1 && model.canUndo == before.2 && model.screen == before.3)
+        #expect(rig.server.calls("/m/api/decide").isEmpty)
+        model.jump(toStackAt: try #require(model.card?.scene.first?.stackIndex))    // a tap goes there
+        #expect(model.cursor == 0 && model.screen == .cards)
+    }
+
+    // MARK: Burst: Keep this
+
+    private func burstDay(count: Int = 8) -> [Stack] {
+        [scened(0, scene: 1, (0..<count).map { cullFrame(10 + $0, file: "B\(10 + $0).ARW") }, kind: .burst), scened(1, scene: 2)]
+    }
+
+    @Test func aTapOnAFrameShowsItAndDecidesNothing() async throws {
+        let (model, rig) = await open(burstDay())
+        var card = try #require(model.card)
+        #expect(card.frame.id == 10 && card.keepLabel == "Keep this")
+        model.showFrame(id: 17)                                             // past the sixth
+        card = try #require(model.card)
+        #expect(card.frame.id == 17 && card.strip.filter(\.isViewed).map(\.frame.id) == [17])
+        #expect(card.fileLine.hasPrefix("B17.ARW"))
+        await rig.settle()
+        #expect(model.decisions.isEmpty && !model.canUndo && rig.server.calls("/m/api/decide").isEmpty)
+        model.showFrame(id: 999)                                            // not in the stack
+        #expect(try #require(model.card).frame.id == 17)
+        model.go(1)
+        model.go(-1)
+        #expect(try #require(model.card).frame.id == 10)                    // the card opens as it did
+    }
+
+    @Test func keepThisOnTheFirstFrameIsWhatChooseTickKeepOneIs() async throws {
+        let (a, rigA) = await open(burstDay())
+        a.keep()
+        let (b, rigB) = await open(burstDay())
+        b.openPicker()
+        let picker = try #require(b.picker)
+        picker.tick()
+        b.keepPicked()
+        await rigA.settle(); await rigB.settle()
+        #expect(a.decisions == b.decisions)
+        #expect(a.decisions.filter { $0.value.flag == .pick }.keys.sorted() == [10])
+        #expect(a.decisions.filter { $0.value.flag == .reject }.count == 7)
+        #expect(a.cursor == 1)
+        a.undo()                                                            // one Undo reverses it
+        #expect(a.decisions.isEmpty && a.cursor == 0)
+    }
+
+    @Test func keepThisOnAnotherFrameKeepsThatOneAndRejectsTheRest() async throws {
+        let (model, _) = await open(burstDay())
+        model.showFrame(id: 16)
+        #expect(try #require(model.card).pressed.keep == false)
+        model.tapKeep()
+        #expect(model.decisions.filter { $0.value.flag == .pick }.keys.sorted() == [16])
+        #expect(model.decisions[10]?.flag == .reject && model.decisions[10]?.note == "Burst reject · kept B16")
+        model.go(-1)
+        let card = try #require(model.card)
+        #expect(card.frame.id == 16 && card.pressed.keep && !card.pressed.choose)
+        #expect(card.statusLine?.text == "Kept B16 · 7 others rejected")
+        model.undo()
+        #expect(model.decisions.isEmpty)
+    }
+
+    @Test func keepThisWithStarsAndPressedKeepThisUntags() async throws {
+        let (model, _) = await open(burstDay())
+        model.showFrame(id: 12)
+        model.keep(stars: 4)
+        #expect(model.decisions[12]?.stars == 4)
+        model.go(-1)
+        #expect(try #require(model.card).pressed.keep)
+        model.tapKeep()                                                     // pressed: takes it back
+        #expect(model.decisions.values.allSatisfy { $0.flag == .clear })
+    }
+
+    @Test func aCustomSelectionPressesChooseNotKeepThis() async throws {
+        let (model, _) = await open(burstDay(count: 4))
+        model.openPicker()
+        let picker = try #require(model.picker)
+        picker.tick(); picker.show(2); picker.tick()
+        model.keepPicked()
+        model.go(-1)
+        let card = try #require(model.card)
+        #expect(card.pressed.choose && !card.pressed.keep && !card.pressed.keepAll)
+    }
+
+    @Test func aBracketKeepsKeepAllAndChooseInTheStrip() async throws {
+        let stacks = [scened(0, scene: 1, (0..<3).map { cullFrame(50 + $0) }, kind: .bracket), scened(1, scene: 2)]
+        let (model, _) = await open(stacks)
+        let card = try #require(model.card)
+        #expect(card.choosesInStrip && card.keepAllLabel == "Keep all 3" && card.keepLabel == "Keep this")
+        let (other, _) = await open(burstDay())
+        #expect(try #require(other.card).choosesInStrip == false)
+    }
+
+    @Test func theFocusCheckKeepsTheFrameOnTheCardLikeTheCardDoes() async throws {
+        let (model, _) = await open(burstDay())
+        model.showFrame(id: 13)
+        model.openFocus()
+        #expect(model.focus?.frame.id == 13)
+        model.keepFromFocus()
+        #expect(model.decisions.filter { $0.value.flag == .pick }.keys.sorted() == [13])
+        #expect(model.screen == .cards && model.cursor == 1)
+    }
+
+    @Test func theFocusCheckFromThePickerTicksTheFrameOnScreen() async throws {
+        let (model, rig) = await open(burstDay(count: 4))
+        model.openPicker()
+        let picker = try #require(model.picker)
+        picker.show(1)
+        model.openFocus()
+        #expect(model.focusIsTicked == false)
+        model.tickFromFocus()
+        #expect(model.focusIsTicked && picker.isTicked(11))
+        model.focus?.step(2, from: nil)                                      // on to another frame
+        #expect(model.focusIsTicked == false)
+        model.tickFromFocus()
+        model.tickFromFocus()
+        model.tickFromFocus()
+        #expect(model.focusIsTicked && picker.selected == [11, 13])
+        model.closeFocus()
+        #expect(model.screen == .picker && model.picker?.selected == [11, 13] && picker.viewIndex == 3)
+        await rig.settle()
+        #expect(model.decisions.isEmpty && rig.server.calls("/m/api/decide").isEmpty)    // nothing was decided
+        model.tickFromFocus()                                                // not in focus: does nothing
+        #expect(picker.selected == [11, 13])
+    }
+
+    @Test func keepAllFromThePickerKeepsEveryFrameInOneUndo() async throws {
+        let (model, _) = await open(burstDay(count: 5))
+        model.openPicker()
+        model.keepAllFromPicker()
+        #expect(model.decisions.filter { $0.value.flag == .pick }.count == 5 && model.cursor == 1)
+        model.undo()
+        #expect(model.decisions.isEmpty && model.cursor == 0)
     }
 }

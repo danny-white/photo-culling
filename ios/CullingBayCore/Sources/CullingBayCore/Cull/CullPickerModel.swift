@@ -118,6 +118,18 @@ public final class CullPickerModel {
         if selected.contains(id) { selected.remove(id) } else { selected.insert(id) }
     }
 
+    /// Keeps or drops frame `frameID`, which the 1:1 check may be on while the big picture is not.
+    public func tick(frameID: Int) {
+        guard frames.contains(where: { $0.id == frameID }) else { return }
+        if selected.contains(frameID) { selected.remove(frameID) } else { selected.insert(frameID) }
+    }
+
+    /// Ticks every frame, for Keep all.
+    public func selectAll() {
+        guard stack.merged == nil else { return }
+        selected = Set(stack.frames.map(\.id))
+    }
+
     /// The star row: rates the frame on the big picture, and ticks it.
     public func rate(stars: Int) {
         guard (1...5).contains(stars) else { return }

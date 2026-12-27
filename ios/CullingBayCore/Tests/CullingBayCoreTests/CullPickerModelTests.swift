@@ -402,9 +402,9 @@ struct CullPickerModelTests {
 
     // MARK: The card
 
-    @Test func aBurstCardsKeepButtonIsChooseAndASingleCardsIsKeep() async throws {
+    @Test func aBurstCardsKeepButtonIsKeepThisAndASingleCardsIsKeep() async throws {
         let (model, _) = await open(day(3))
-        #expect(try #require(model.card).keepLabel == "Choose")
+        #expect(try #require(model.card).keepLabel == "Keep this")
         model.openPicker()
         model.reject()
         #expect(try #require(model.card).keepLabel == "Keep")

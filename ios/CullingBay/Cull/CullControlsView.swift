@@ -1,19 +1,29 @@
 import CullingBayCore
 import SwiftUI
 
-/// Under the card: one row that is the star row on a single and the strip of frames on a burst
-/// (so the buttons below never move between the two), then Reject, Undo, Keep all and Keep, which
-/// on a burst is Choose and opens the picker.
+/// Under the card: one row that is the strip of the scene on a single or merged card and the
+/// strip of frames on a burst (so the buttons below never move between them), then Reject, Undo,
+/// Choose, Keep all or Sources, and Keep, which on a burst is Keep this. A long press on Keep
+/// offers the stars.
+///
+/// Holding a photo of the scene strip sets `held`, which the cards screen draws in the card's
+/// place for as long as the finger stays. It decides nothing and moves nothing.
 struct CullControlsView: View {
     @Environment(AppServices.self) private var services
     @Environment(\.dynamicTypeSize) private var typeSize
     let session: CullSessionModel
     let card: CullCard
+    @Binding var held: CullSceneItem?
+    /// The photo under the finger, by stack id. A gesture's state can't be a binding, so it is
+    /// copied to `held` as it changes.
+    @GestureState private var holding: Int?
+    /// A hold has just happened, so the tap that its lifting looks like is not a go-to.
+    @State private var recentHold = false
 
     var body: some View {
         VStack(spacing: 8) {
             Group {
-                if card.isBurst { strip } else { starRow }
+                if card.isBurst { frameStrip } else { sceneStrip }
             }
             .frame(height: 44)
             buttons
@@ -21,68 +31,128 @@ struct CullControlsView: View {
         .padding(.horizontal, 12)
         // The labels grow with the text size, but not so far that the row breaks.
         .dynamicTypeSize(...DynamicTypeSize.accessibility2)
-    }
-
-    // MARK: Stars
-
-    /// One tap keeps the photo with that rating.
-    private var starRow: some View {
-        HStack(spacing: 6) {
-            ForEach(1...5, id: \.self) { stars in
-                Button { session.keep(stars: stars) } label: {
-                    Image(systemName: "star.fill")
-                        .font(.body)
-                        .foregroundStyle(stars <= card.stars ? Color.yellow : Color.secondary)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background(CullStyle.panel, in: RoundedRectangle(cornerRadius: 10))
-                        .contentShape(RoundedRectangle(cornerRadius: 10))
+        .onChange(of: holding) { old, new in
+            if let new {
+                recentHold = true
+                held = card.scene.first { $0.id == new }
+            } else if old != nil {
+                held = nil
+                Task {
+                    try? await Task.sleep(for: .milliseconds(350))
+                    if holding == nil { recentHold = false }
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(stars == 1 ? "1 star" : "\(stars) stars")
-                .accessibilityHint("Keeps this photo with \(stars == 1 ? "1 star" : "\(stars) stars")")
-                .accessibilityAddTraits(stars <= card.stars ? .isSelected : [])
             }
         }
+    }
+
+    // MARK: Scene strip
+
+    /// The stacks of the scene in shot order, each with its verdict, the card's own outlined and
+    /// kept in view. A tap goes to that card; a hold shows it large over the card.
+    private var sceneStrip: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(spacing: 4) {
+                    ForEach(card.scene) { item in
+                        StripThumb(
+                            url: services.client.imageURL(
+                                id: item.frame.id, size: .thumb, pano: item.stack.merged?.pano?.revision),
+                            verdict: item.verdict, isCurrent: item.isCurrent)
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                guard !recentHold, !item.isCurrent else { return }
+                                session.jump(toStackAt: item.stackIndex)
+                            }
+                            .gesture(
+                                LongPressGesture(minimumDuration: 0.2, maximumDistance: 12)
+                                    .sequenced(before: DragGesture(minimumDistance: 0))
+                                    .updating($holding) { value, state, _ in
+                                        if case .second(true, _) = value { state = item.id }
+                                    })
+                            .id(item.id)
+                            .accessibilityElement(children: .ignore)
+                            .accessibilityLabel(item.label)
+                            .accessibilityValue(item.isCurrent ? "On the card" : "")
+                            .accessibilityHint(item.isCurrent ? "" : "Goes to this photo")
+                            .accessibilityAddTraits(item.isCurrent ? [.isButton, .isSelected] : .isButton)
+                    }
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 4)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(CullStyle.panel, in: RoundedRectangle(cornerRadius: 12))
+            .onAppear { center(proxy, animated: false) }
+            .onChange(of: card.stack.id) { _, _ in center(proxy, animated: true) }
+        }
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("Keep with stars")
+        .accessibilityLabel("Same scene")
+    }
+
+    private func center(_ proxy: ScrollViewProxy, animated: Bool) {
+        guard let current = card.scene.first(where: \.isCurrent) else { return }
+        if animated {
+            withAnimation(.easeOut(duration: 0.15)) { proxy.scrollTo(current.id, anchor: .center) }
+        } else {
+            proxy.scrollTo(current.id, anchor: .center)
+        }
     }
 
     // MARK: Burst strip
 
-    /// The first six frames of the burst, the kept ones outlined and the rejected ones dimmed.
-    /// A tap opens the picker on the frame the card shows.
-    private var strip: some View {
-        Button { session.openPicker(fromStart: false) } label: { stripContent }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Burst of \(card.stack.frames.count) frames")
-            .accessibilityHint("Opens the burst to choose the frames to keep")
-    }
-
-    private var stripContent: some View {
-        HStack(spacing: 4) {
-            ForEach(card.strip) { item in
-                RemoteImage(url: services.client.imageURL(id: item.frame.id, size: .thumb))
-                    .frame(width: 40, height: 28)
-                    .clipShape(RoundedRectangle(cornerRadius: 3))
-                    .opacity(item.mark == .reject ? 0.3 : 1)
-                    .overlay {
-                        if item.mark == .pick {
-                            RoundedRectangle(cornerRadius: 3).strokeBorder(Color.green, lineWidth: 2)
+    /// Every frame of the burst, the one on the card outlined, the kept ones ticked and the
+    /// rejected ones dimmed. A tap shows that frame on the card. Where Keep all is suggested,
+    /// Choose stays here at the end.
+    private var frameStrip: some View {
+        HStack(spacing: 0) {
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyHStack(spacing: 4) {
+                        ForEach(card.strip) { item in
+                            StripThumb(
+                                url: services.client.imageURL(id: item.frame.id, size: .thumb),
+                                verdict: item.mark == .pick ? .keep : item.mark == .reject ? .reject : nil,
+                                isCurrent: item.isViewed, isSharpest: item.frame.id == card.stack.lead)
+                                .contentShape(Rectangle())
+                                .onTapGesture { session.showFrame(id: item.frame.id) }
+                                .id(item.id)
+                                .accessibilityElement(children: .ignore)
+                                .accessibilityLabel(item.frame.file)
+                                .accessibilityValue(
+                                    [item.isViewed ? "On the card" : nil,
+                                     item.mark == .pick ? "Kept" : item.mark == .reject ? "Rejected" : nil]
+                                        .compactMap(\.self).joined(separator: ", "))
+                                .accessibilityHint(item.isViewed ? "" : "Shows this frame on the card")
+                                .accessibilityAddTraits(item.isViewed ? [.isButton, .isSelected] : .isButton)
                         }
                     }
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 4)
+                }
+                .onAppear { centerFrame(proxy) }
+                .onChange(of: card.frame.id) { _, _ in centerFrame(proxy) }
             }
-            if card.stripMore > 0 {
-                Text("+\(card.stripMore)").font(.caption).foregroundStyle(.secondary)
+            if card.choosesInStrip {
+                Button { session.openPicker(fromStart: false) } label: {
+                    Text("Choose")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Color.accentColor)
+                        .padding(.horizontal, 10)
+                        .frame(maxHeight: .infinity)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityHint("Opens the burst to choose the frames to keep")
             }
-            Spacer(minLength: 0)
-            Text("Choose")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(Color.accentColor)
         }
-        .padding(.horizontal, 8)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(CullStyle.panel, in: RoundedRectangle(cornerRadius: 12))
-        .contentShape(RoundedRectangle(cornerRadius: 12))
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Burst of \(card.stack.frames.count) frames")
+    }
+
+    private func centerFrame(_ proxy: ScrollViewProxy) {
+        if let viewed = card.strip.first(where: \.isViewed) { proxy.scrollTo(viewed.id, anchor: .center) }
     }
 
     // MARK: Buttons
@@ -101,7 +171,7 @@ struct CullControlsView: View {
     }
 
     /// Fixed four-slot layout across single, burst, and merged cards so Reject stays pinned on the
-    /// far left and Keep / Choose stays pinned on the far right without shifting thumb muscle memory.
+    /// far left and Keep / Keep this stays pinned on the far right without shifting thumb muscle memory.
     @ViewBuilder
     private var controlButtons: some View {
         CullControlButton(
@@ -116,10 +186,17 @@ struct CullControlsView: View {
                 title: card.keepAllLabel, systemImage: "rectangle.stack", tint: .accentColor, isOn: false
             ) { session.openPicker() }
         } else if card.isBurst {
-            CullControlButton(
-                title: card.keepAllLabel, systemImage: "rectangle.stack", tint: .accentColor,
-                isOn: card.pressed.keepAll, isSuggested: card.suggestsKeepAll
-            ) { session.tapKeepAll() }
+            if card.choosesInStrip {
+                CullControlButton(
+                    title: card.keepAllLabel, systemImage: "rectangle.stack", tint: .accentColor,
+                    isOn: card.pressed.keepAll, isSuggested: true
+                ) { session.tapKeepAll() }
+            } else {
+                CullControlButton(
+                    title: "Choose", systemImage: "rectangle.stack", tint: .accentColor, isOn: card.pressed.choose
+                ) { session.openPicker(fromStart: false) }
+                .accessibilityHint("Opens the burst to choose the frames to keep")
+            }
         } else {
             CullControlButton(title: "1:1", systemImage: "magnifyingglass", tint: .secondary, isOn: false) {
                 session.openFocus()
@@ -127,11 +204,47 @@ struct CullControlsView: View {
             .accessibilityLabel("Check focus at 1:1")
         }
         CullControlButton(
-            title: card.keepLabel, systemImage: card.isBurst ? "rectangle.stack" : "checkmark", tint: .green,
-            isOn: card.pressed.keep
-        ) {
-            if card.isBurst { session.openPicker() } else { session.tapKeep() }
-        }
+            title: card.keepLabel, systemImage: "checkmark", tint: .green, isOn: card.pressed.keep,
+            stars: { session.keep(stars: $0) }
+        ) { session.tapKeep() }
+    }
+}
+
+/// One photo of a strip: its thumbnail, a white outline when it is the one on the card, and a
+/// tick or cross for what was decided (green, yellow for a hero, red dimmed for a reject).
+private struct StripThumb: View {
+    let url: URL
+    let verdict: StackStatus.Verdict?
+    let isCurrent: Bool
+    var isSharpest = false
+
+    var body: some View {
+        RemoteImage(url: url)
+            .frame(width: 51, height: 34)
+            .clipShape(RoundedRectangle(cornerRadius: 4))
+            .opacity(verdict == .reject ? 0.4 : 1)
+            .overlay {
+                if isCurrent {
+                    RoundedRectangle(cornerRadius: 4).strokeBorder(Color.white, lineWidth: 2.5)
+                } else if let verdict, verdict != .reject {
+                    RoundedRectangle(cornerRadius: 4).strokeBorder(CullStyle.color(verdict), lineWidth: 2)
+                }
+            }
+            .overlay(alignment: .topTrailing) {
+                if let verdict {
+                    Image(systemName: verdict == .reject ? "xmark.circle.fill" : "checkmark.circle.fill")
+                        .font(.system(size: 13))
+                        .foregroundStyle(.white, CullStyle.color(verdict))
+                        .offset(x: 3, y: -3)
+                }
+            }
+            .overlay(alignment: .bottomLeading) {
+                if isSharpest {
+                    Circle().fill(Color.yellow).frame(width: 6, height: 6).padding(3)
+                }
+            }
+            // The tick sits over the corner, so the strip keeps room for it.
+            .padding(.trailing, 3)
     }
 }
 
@@ -142,24 +255,48 @@ struct CullControlButton: View {
     let tint: Color
     let isOn: Bool
     var isSuggested = false
+    /// When set, a long press offers 5 to 1 stars, and VoiceOver gets them as actions.
+    var stars: ((Int) -> Void)?
     let action: () -> Void
 
     var body: some View {
-        Button(action: action) {
-            VStack(spacing: 5) {
-                Image(systemName: systemImage)
-                    .font(.title3.weight(.semibold))
-                    // The same height for every icon, so the labels line up.
-                    .frame(minHeight: 28)
-                Text(title)
-                    .font(.caption.weight(.semibold))
-                    .lineLimit(2)
-                    .minimumScaleFactor(0.7)
-            }
-            .frame(maxWidth: .infinity, minHeight: 58)
+        if let stars {
+            Menu {
+                ForEach((1...5).reversed(), id: \.self) { n in
+                    Button { stars(n) } label: {
+                        Label(n == 1 ? "1 star" : "\(n) stars", systemImage: "star.fill")
+                    }
+                }
+            } label: { label } primaryAction: { action() }
+            .menuStyle(.button)
+            .buttonStyle(CullControlStyle(tint: tint, isOn: isOn, isSuggested: isSuggested))
+            // A menu button reports itself selected on its own; only a decided card should.
+            .accessibilityRemoveTraits(isOn ? [] : .isSelected)
+            .accessibilityAddTraits(isOn ? .isSelected : [])
+            .accessibilityAction(named: "Keep with 5 stars") { stars(5) }
+            .accessibilityAction(named: "Keep with 4 stars") { stars(4) }
+            .accessibilityAction(named: "Keep with 3 stars") { stars(3) }
+            .accessibilityAction(named: "Keep with 2 stars") { stars(2) }
+            .accessibilityAction(named: "Keep with 1 star") { stars(1) }
+        } else {
+            Button(action: action) { label }
+                .buttonStyle(CullControlStyle(tint: tint, isOn: isOn, isSuggested: isSuggested))
+                .accessibilityAddTraits(isOn ? .isSelected : [])
         }
-        .buttonStyle(CullControlStyle(tint: tint, isOn: isOn, isSuggested: isSuggested))
-        .accessibilityAddTraits(isOn ? .isSelected : [])
+    }
+
+    private var label: some View {
+        VStack(spacing: 5) {
+            Image(systemName: systemImage)
+                .font(.title3.weight(.semibold))
+                // The same height for every icon, so the labels line up.
+                .frame(minHeight: 28)
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .lineLimit(2)
+                .minimumScaleFactor(0.7)
+        }
+        .frame(maxWidth: .infinity, minHeight: 58)
     }
 }
 

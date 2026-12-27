@@ -444,7 +444,7 @@ struct CullRejectCardView: View {
             }
             .disabled(!session.canSkip)
             CullControlButton(
-                title: card.keepLabel, systemImage: card.isBurst ? "rectangle.stack" : "checkmark", tint: .green,
+                title: card.isBurst ? "Choose" : card.keepLabel, systemImage: card.isBurst ? "rectangle.stack" : "checkmark", tint: .green,
                 isOn: false
             ) { if card.isBurst { session.openPicker() } else { session.tapKeep() } }
         }

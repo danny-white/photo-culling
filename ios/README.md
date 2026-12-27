@@ -74,6 +74,18 @@ Scope and decisions: https://claude.ai/artifact/FQv95YRVDg1DK6tBvruvob (picks ma
   days list and reloads a Gallery or Practice screen that had failed; an open Cull day is left alone. Work offline is a
   switch in Settings > Offline, kept in `UserDefaults` as `offlineForced` until it is turned off.
 
+## Under the Cull card
+
+One 44 pt row and four buttons that never move. The row is the **scene strip** on a single or merged card
+(`CullCard.scene`: the stacks of its `Stack.scene` in shot order, each with its verdict from either app or
+Lightroom, the card's own outlined; a photo alone in its scene shows three stacks either side). A tap goes to
+that card; holding one (0.2 s) shows it large over the card with its file name and verdict, and decides and moves
+nothing. On a burst the row is the **frame strip** (all frames): a tap shows that frame on the card
+(`CullSessionModel.showFrame`, undone by moving or deciding). Buttons: Reject, Undo, 1:1 (Sources on a merge,
+Choose on a burst, Keep all instead where a bracket or pano is suggested) and Keep, or Keep this on a burst, which
+keeps the frame on the card and rejects the others. A long press on Keep offers 1 to 5 stars. The 1:1 check keeps
+the same way from a card, and from the picker ticks the frame on screen. The picker has Keep all.
+
 ## Cull favorites and offline days
 
 Tap the heart beside a day to add or remove it. Favorites appear above In progress, newest first.

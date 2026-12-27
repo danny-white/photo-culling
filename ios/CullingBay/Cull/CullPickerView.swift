@@ -58,6 +58,9 @@ struct CullPickerView: View {
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .fixedSize(horizontal: false, vertical: true)
+                presetButton("Keep all \(picker.frames.count)", isActive: picker.selected.count == picker.frames.count) {
+                    session.keepAllFromPicker()
+                }
                 HStack(spacing: 8) {
                     Button(picker.rejectAllLabel) { session.reject() }
                         .buttonStyle(CullFooterStyle(isPrimary: false))
