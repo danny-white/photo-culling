@@ -62,7 +62,7 @@ struct CompareModelTests {
         await ready()
         let crop = try #require(model.crop)
         #expect(crop.box.width == 300 && crop.box.height == 300)
-        #expect(try #require(crop.images[.raw]).width == 300)
+        #expect(try #require(crop.images[.raw]).width == 300 / FlatDecoder.shrink)
         let at = try #require(model.placement(of: crop))
         #expect(at == Rect(x: 0, y: 0, width: 300, height: 300))       // the box is at the centre, zoom 1
         let frame = try #require(model.frame)
@@ -92,7 +92,7 @@ struct CompareModelTests {
         model.setZoom(2)
         #expect(await eventually { model.crop?.box.width == 150 })
         let crop = try #require(model.crop)
-        #expect(try #require(crop.images[.merge]).width == 150)
+        #expect(try #require(crop.images[.merge]).width == 150 / FlatDecoder.shrink)
         #expect(try #require(model.placement(of: crop)) == Rect(x: 0, y: 0, width: 300, height: 300))
         model.setZoom(100)
         #expect(model.zoom == CompareGeometry.zoomRange.upperBound)

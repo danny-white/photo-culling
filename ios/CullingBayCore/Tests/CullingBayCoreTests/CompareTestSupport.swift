@@ -69,11 +69,14 @@ actor ComparePC: HTTPTransport {
 
 /// Reads what `ComparePC` sends: flat pictures, the RAW's code and the merge's.
 struct FlatDecoder: CompareDecoding {
+    /// Crops come back this many times smaller than asked: toning them at full size is slow in a debug build.
+    static let shrink = 10
+
     func colour(_ data: Data) async -> CodedImage? {
         let t = String(decoding: data, as: UTF8.self).split(separator: ":").map(String.init)
         guard t.count >= 2 else { return nil }
         let code = t[1] == "raw" ? ComparePC.rawCode : ComparePC.mergeCode
-        let (w, h) = t[0] == "crop" ? (Int(t[2])!, Int(t[3])!) : (8, 6)
+        let (w, h) = t[0] == "crop" ? (Int(t[2])! / Self.shrink, Int(t[3])! / Self.shrink) : (8, 6)
         return CodedImage(width: w, height: h, channels: 4, codes: [UInt16](repeating: code, count: w * h * 4))
     }
 
