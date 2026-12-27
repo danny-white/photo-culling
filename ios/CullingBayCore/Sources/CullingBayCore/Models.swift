@@ -45,8 +45,12 @@ public struct Day: Codable, Sendable, Hashable, Identifiable {
     /// counts as having some). A day whose stacks are all decided is out of In progress.
     var cullInProgress: Bool { !isCullComplete && (decided > 0 || lrDone > 0) && openStacks != 0 }
 
+    /// Stacks with no decision yet. The server counts them once the app has decided something on the
+    /// day; before that, Lightroom's own are the only decisions. Nil when neither can say.
+    var stacksLeft: Int? { openStacks ?? (decided == 0 ? max(0, stacks - lrDone) : nil) }
+
     /// Stacks are still waiting for a decision, as far as the list can tell.
-    var hasOpenStacks: Bool { (openStacks ?? 0) > 0 }
+    var hasOpenStacks: Bool { (stacksLeft ?? 0) > 0 }
 
     /// Every stack of a started day is decided, though the day is not marked finished.
     var allStacksDecided: Bool { !isCullComplete && openStacks == 0 }

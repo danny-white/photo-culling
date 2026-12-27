@@ -20,6 +20,7 @@ struct CullNearlyDoneTests {
         let transport = FakeTransport { request, _ in jsonResponse(list, for: request) }
         let model = CullDaysModel(
             client: CullingBayClient(baseURL: testBaseURL, transport: transport),
+            now: { Date(timeIntervalSince1970: 1_791_979_200) },            // 14 Oct 2026
             savedDecisions: { day in saved.flatMap { $0.contains(day) ? [] : nil } },
             isOffline: { offline })
         await model.load()
@@ -51,6 +52,17 @@ struct CullNearlyDoneTests {
         #expect(model.onThisDay.map(\.id) == ["2024/2024-10-14"])
         let plan = OfflinePlanner.plan(days: [listDay("2026-10-01"), old], limitBytes: .max, includeCrops: false)
         #expect(plan.entries.map(\.reason) == [.inProgress, .newest])
+    }
+
+    /// The server only counts open stacks once the app has decided something on the day.
+    @Test func aDayCulledOnlyInLightroomCountsToo() async throws {
+        let m = await model([
+            started("2026-03-01", left: 5), listDay("2025-06-11", stacks: 53, lrDone: 51),
+            listDay("2025-06-10", stacks: 3), listDay("2025-06-09", stacks: 4, lrDone: 4),
+        ])
+        #expect(m.nearlyDone.map(\.id) == ["2025/2025-06-11", "2026/2026-03-01"])   // not the untouched day of 3
+        let next = try #require(m.nextDay(after: "2026/2026-03-01"))
+        #expect(next.stacksLeft == 2 && next.text == "Next: Wed, 11 Jun 2025 · 2 stacks left")
     }
 
     @Test func noDayNearlyDoneMeansNoGroup() async {

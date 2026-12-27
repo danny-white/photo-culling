@@ -170,9 +170,13 @@ public final class CullDaysModel {
     /// offer when a day is finished; nil when there is none that can be opened.
     public func nextDay(after current: String) -> CullNextDay? {
         guard let day = startedDays(limit: nil).first(where: { $0.day != current }),
-              let left = day.openStacks else { return nil }
+              let left = day.stacksLeft else { return nil }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        // The year only when it is an earlier one: the days left over go back years.
         let title = CullFormat.dayTitle(date: day.date, folder: day.folder)
-        let short = title.replacingOccurrences(of: #" \d{4}$"#, with: "", options: .regularExpression)
+        let short = day.isoDate?.year == calendar.component(.year, from: now())
+            ? title.replacingOccurrences(of: #" \d{4}$"#, with: "", options: .regularExpression) : title
         return CullNextDay(
             day: day.day, stacksLeft: left,
             text: "Next: \(short) · \(left) stack\(left == 1 ? "" : "s") left")
@@ -183,11 +187,11 @@ public final class CullDaysModel {
         let offline = isServedOffline || isOffline()
         return days.enumerated()
             .filter { _, day in
-                guard !day.isCullComplete, let left = day.openStacks, left > 0, left <= (limit ?? .max)
+                guard day.cullInProgress, let left = day.stacksLeft, left > 0, left <= (limit ?? .max)
                 else { return false }
                 return !offline || savedDecisions(day.day) != nil
             }
-            .sorted { ($0.element.openStacks ?? 0, $0.offset) < ($1.element.openStacks ?? 0, $1.offset) }
+            .sorted { ($0.element.stacksLeft ?? 0, $0.offset) < ($1.element.stacksLeft ?? 0, $1.offset) }
             .map(\.element)
     }
 
@@ -573,7 +577,7 @@ public final class CullDaysModel {
         let percent = progress.percent
         let tag = tag(day, percent: percent, onPhone: false)
         var meta = [CullFormat.count(day.frames, "frame"), CullFormat.count(day.stacks, "stack")]
-        let remaining = day.openStacks ?? (day.decided == 0 ? day.stacks - day.lrDone : nil)
+        let remaining = day.stacksLeft
         if day.cullInProgress, let remaining, remaining > 0 { meta.append(CullFormat.needDecision(remaining)) }
         if day.date?.isEmpty ?? true { meta.append(day.day) }
         // A search hit shows its matching photos first, topped up from the day's own.
