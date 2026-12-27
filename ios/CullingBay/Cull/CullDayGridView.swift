@@ -244,7 +244,7 @@ struct CullDayGridView: View {
             .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(cellAccessibilityLabel(item))
-            .accessibilityHint("Jumps to this stack. Actions: keep, reject.")
+            .accessibilityHint("Jumps to this stack")
     }
 
     private func cellAccessibilityLabel(_ item: CullSessionModel.GridTile) -> String {
