@@ -172,7 +172,7 @@ struct PeopleHomeView: View {
     }
 
     private func groupCell(_ group: FaceGroup) -> some View {
-        Button { router.push(.group(group.key)) } label: {
+        Button { router.openGroup(group.key, among: model.visibleGroups.map(\.key)) } label: {
             VStack(spacing: 4) {
                 FaceCircle(face: group.cover)
                 if let maybe = group.maybe {
