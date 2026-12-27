@@ -549,15 +549,18 @@ public final class CullDaysModel {
 
     /// The tag at the end of a row. Decisions on the phone count like the PC's for the percent.
     private func tag(_ day: Day, percent: Int, onPhone: Bool) -> CullDayRow.Tag? {
+        // Synced and Sent say there is nothing left to do: no open stacks, nothing waiting to go.
+        let waiting = (day.unsent ?? 0) > 0 || onPhone
+        let settled = !day.hasOpenStacks && !waiting
         if day.conflicts > 0 {
             return .init(text: "\(day.conflicts) conflict" + (day.conflicts > 1 ? "s" : ""), style: .warn)
-        } else if day.landed > 0 {
+        } else if settled && day.landed > 0 {
             return .init(text: "Synced", style: .quiet)
-        } else if let sentAt = day.sentAt, !sentAt.isEmpty {
+        } else if settled, let sentAt = day.sentAt, !sentAt.isEmpty {
             return .init(text: "Sent", style: .quiet)
-        } else if day.isCullComplete {
+        } else if day.isCullComplete || (day.allStacksDecided && settled) {
             return .init(text: "Done", style: .quiet)
-        } else if day.cullInProgress || onPhone {
+        } else if day.cullInProgress || onPhone || day.allStacksDecided {
             return .init(text: "\(percent)%", style: .normal)
         } else if resting(day) {
             return .init(text: "Resting", style: .quiet)
@@ -569,7 +572,7 @@ public final class CullDaysModel {
         let progress = progress(day, phoneFrames: 0)
         let percent = progress.percent
         let tag = tag(day, percent: percent, onPhone: false)
-        var meta = ["\(day.frames) frames", "\(day.stacks) stacks"]
+        var meta = [CullFormat.count(day.frames, "frame"), CullFormat.count(day.stacks, "stack")]
         let remaining = day.openStacks ?? (day.decided == 0 ? day.stacks - day.lrDone : nil)
         if day.cullInProgress, let remaining, remaining > 0 { meta.append(CullFormat.needDecision(remaining)) }
         if day.date?.isEmpty ?? true { meta.append(day.day) }

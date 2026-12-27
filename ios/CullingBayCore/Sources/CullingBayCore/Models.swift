@@ -41,7 +41,15 @@ public struct Day: Codable, Sendable, Hashable, Identifiable {
         finished || (decided == 0 && stacks > 0 && lrDone >= stacks)
     }
 
-    var cullInProgress: Bool { !isCullComplete && (decided > 0 || lrDone > 0) }
+    /// Started, not finished, and with a stack still undecided (an older list that doesn't count them
+    /// counts as having some). A day whose stacks are all decided is out of In progress.
+    var cullInProgress: Bool { !isCullComplete && (decided > 0 || lrDone > 0) && openStacks != 0 }
+
+    /// Stacks are still waiting for a decision, as far as the list can tell.
+    var hasOpenStacks: Bool { (openStacks ?? 0) > 0 }
+
+    /// Every stack of a started day is decided, though the day is not marked finished.
+    var allStacksDecided: Bool { !isCullComplete && openStacks == 0 }
 
     /// The day screen advances by stack. For mixed days the server already reconciles
     /// overlapping decisions in open_stacks. Older lists only provide separate totals.

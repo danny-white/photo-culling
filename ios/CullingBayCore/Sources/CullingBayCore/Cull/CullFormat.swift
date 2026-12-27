@@ -13,6 +13,9 @@ extension CullMerged {
 /// Strings and small helpers the Cull tab shares, ported from `app.js`. Pure and deterministic,
 /// with no locale: the web app's text is English (British spelling) whatever the phone is set to.
 public enum CullFormat {
+    /// `1 frame`, `2 frames`.
+    public static func count(_ n: Int, _ noun: String) -> String { "\(n) \(noun)" + (n == 1 ? "" : "s") }
+
     /// `2 stacks need a decision` (a day row, a Send all row, the Day reopened toast).
     public static func needDecision(_ stacks: Int) -> String {
         "\(stacks) stack\(stacks == 1 ? " needs" : "s need") a decision"

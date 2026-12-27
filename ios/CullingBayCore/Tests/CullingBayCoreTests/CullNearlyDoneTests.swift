@@ -79,3 +79,54 @@ struct CullNearlyDoneTests {
         #expect(model.screen == .cards && model.cursor == 1)
     }
 }
+
+@MainActor
+@Suite("Cull: day tags")
+struct CullDayTagTests {
+    private func day(
+        left: Int?, landed: Int = 0, sentAt: String? = nil, unsent: Int? = nil, finished: Bool = false,
+        frames: Int = 100, stacks: Int = 80
+    ) -> Day {
+        Day(
+            day: "2026/2026-03-01", folder: "2026-03-01", date: "2026-03-01", frames: frames, stacks: stacks,
+            thumbs: [], lastTs: 1_700_000_000, places: [], gpsFrames: 0, decided: 10, sent: 0, landed: landed,
+            conflicts: 0, lrDone: 0, finished: finished, sentAt: sentAt, unsent: unsent, openStacks: left)
+    }
+
+    private func row(_ day: Day) async -> (CullDayRow?, CullDaysModel) {
+        let list = daysJSON([day])
+        let transport = FakeTransport { request, _ in jsonResponse(list, for: request) }
+        let model = CullDaysModel(client: CullingBayClient(baseURL: testBaseURL, transport: transport))
+        model.showCompleted = true
+        await model.load()
+        return (model.years.first?.months.first?.rows.first, model)
+    }
+
+    @Test func syncedAndSentNeedNothingLeftToDecideOrSend() async {
+        let open = await row(day(left: 10, landed: 3, unsent: 0)).0
+        #expect(open?.tag == .init(text: "\(open?.percent ?? 0)%", style: .normal))
+        let openSent = await row(day(left: 2, sentAt: "2026-03-02")).0
+        #expect(openSent?.tag?.style == .normal)
+        #expect(await row(day(left: nil, landed: 3, unsent: 0, finished: true)).0?.tag?.text == "Synced")
+        #expect(await row(day(left: nil, unsent: 0, finished: true)).0?.tag?.text == "Done")
+        #expect(await row(day(left: nil, sentAt: "2026-03-02", unsent: 0, finished: true)).0?.tag?.text == "Sent")
+        // Decisions still to send: not Synced.
+        #expect(await row(day(left: nil, landed: 3, unsent: 2, finished: true)).0?.tag?.text == "Done")
+    }
+
+    @Test func aDayWithEveryStackDecidedLeavesInProgress() async {
+        let (found, model) = await row(day(left: 0, unsent: 2))
+        #expect(model.inProgress.isEmpty)
+        #expect(found?.tag?.text == "100%")                       // drafts waiting
+        #expect(model.unsentDays.count == 1)                      // still listed in Send to Lightroom
+        #expect(await row(day(left: 0, landed: 1, unsent: 0)).0?.tag?.text == "Synced")
+        let (_, withOpen) = await row(day(left: 3))
+        #expect(withOpen.inProgress.count == 1)
+    }
+
+    @Test func countsReadOneFrameAndOneStack() async {
+        let one = await row(day(left: nil, finished: true, frames: 1, stacks: 1)).0
+        #expect(one?.meta == "1 frame · 1 stack")
+        #expect(CullFormat.count(2, "frame") == "2 frames")
+    }
+}
