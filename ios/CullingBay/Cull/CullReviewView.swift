@@ -331,7 +331,7 @@ struct CullReviewView: View {
     }
 
     private func counts(_ summary: CullSummary) -> some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: typeSize.isAccessibilitySize ? 140 : 72), spacing: 6)], spacing: 6) {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: typeSize.isAccessibilitySize ? 140 : 100), spacing: 6)], spacing: 6) {
             CullCountTile(value: summary.kept, label: "Kept")
             CullCountTile(value: summary.rejected, label: "Rejected")
             CullCountTile(value: summary.unflagged, label: "Unflagged")
