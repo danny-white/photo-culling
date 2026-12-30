@@ -310,7 +310,7 @@ extension CullSessionModel {
             label + CullBoard.clashNote(board.lrClashes(changes), board.lrRatedRejects(changes))
                 + (keeps ? board.overNote : ""),
             offersUndo: true)
-        signal(keeps ? (changes.contains { $0.stars == 5 } ? .hero : .kept) : .rejected)
+        signal(keeps ? .kept : .rejected)
         if passScreen == .rejectGrid { screen = .rejectGrid } else { stepReject(1) }
     }
 

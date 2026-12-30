@@ -111,7 +111,7 @@ public final class CullFocusModel {
     /// `3/6`; empty for a single frame.
     public var counter: String { canStep ? "\(index + 1)/\(frames.count)" : "" }
 
-    /// What this frame is marked as (`Kept ★★`, `Rejected`, `Picked in Lightroom`); nil for none.
+    /// What this frame is marked as (`Kept`, `Rejected`, `Picked in Lightroom`); nil for none.
     public var mark: FrameMark? { marks[frame.id] }
 
     // MARK: Stepping

@@ -3,8 +3,7 @@ import SwiftUI
 
 /// Under the card: one row that is the strip of the scene on a single or merged card and the
 /// strip of frames on a burst (so the buttons below never move between them), then Reject, Undo,
-/// Choose, Keep all or Sources, and Keep, which on a burst is Keep this. A long press on Keep
-/// offers the stars.
+/// Choose, Keep all or Sources, and Keep, which on a burst is Keep this.
 ///
 /// Holding a photo of the scene strip sets `held`, which the cards screen draws in the card's
 /// place for as long as the finger stays. It decides nothing and moves nothing.
@@ -225,14 +224,13 @@ struct CullControlsView: View {
             .accessibilityLabel("Check focus at 1:1")
         }
         CullControlButton(
-            title: card.keepLabel, systemImage: "checkmark", tint: .green, isOn: card.pressed.keep,
-            stars: { session.keep(stars: $0) }
+            title: card.keepLabel, systemImage: "checkmark", tint: .green, isOn: card.pressed.keep
         ) { session.tapKeep() }
     }
 }
 
 /// One photo of a strip: its thumbnail, a white outline when it is the one on the card, and a
-/// tick or cross for what was decided (green, yellow for a hero, red dimmed for a reject).
+/// tick or cross for what was decided (green, red dimmed for a reject).
 private struct StripThumb: View {
     let url: URL
     let verdict: StackStatus.Verdict?
@@ -306,35 +304,13 @@ struct CullControlButton: View {
     let tint: Color
     let isOn: Bool
     var isSuggested = false
-    /// When set, a long press offers 5 to 1 stars, and VoiceOver gets them as actions.
-    var stars: ((Int) -> Void)?
     let action: () -> Void
     @Environment(\.cullButtonsFillHeight) private var fillsHeight
 
     var body: some View {
-        if let stars {
-            Menu {
-                ForEach((1...5).reversed(), id: \.self) { n in
-                    Button { stars(n) } label: {
-                        Label(n == 1 ? "1 star" : "\(n) stars", systemImage: "star.fill")
-                    }
-                }
-            } label: { label } primaryAction: { action() }
-            .menuStyle(.button)
+        Button(action: action) { label }
             .buttonStyle(CullControlStyle(tint: tint, isOn: isOn, isSuggested: isSuggested))
-            // A menu button reports itself selected on its own; only a decided card should.
-            .accessibilityRemoveTraits(isOn ? [] : .isSelected)
             .accessibilityAddTraits(isOn ? .isSelected : [])
-            .accessibilityAction(named: "Keep with 5 stars") { stars(5) }
-            .accessibilityAction(named: "Keep with 4 stars") { stars(4) }
-            .accessibilityAction(named: "Keep with 3 stars") { stars(3) }
-            .accessibilityAction(named: "Keep with 2 stars") { stars(2) }
-            .accessibilityAction(named: "Keep with 1 star") { stars(1) }
-        } else {
-            Button(action: action) { label }
-                .buttonStyle(CullControlStyle(tint: tint, isOn: isOn, isSuggested: isSuggested))
-                .accessibilityAddTraits(isOn ? .isSelected : [])
-        }
     }
 
     private var label: some View {

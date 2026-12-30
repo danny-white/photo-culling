@@ -1,12 +1,11 @@
 import CullingBayCore
 import SwiftUI
 
-/// The colours of a decision, as the web version's keep, hero and reject.
+/// The colours of a decision, as the web version's keep and reject.
 enum CullStyle {
     static func color(_ verdict: StackStatus.Verdict) -> Color {
         switch verdict {
         case .keep: .green
-        case .hero: .yellow
         case .reject: .red
         }
     }
@@ -124,11 +123,6 @@ struct CullStatusLineView: View {
             Text(line.text)
                 .font(.caption.weight(.bold))
                 .lineLimit(2)
-            if line.stars > 0 {
-                Text(CullFormat.starText(line.stars))
-                    .font(.caption)
-                    .foregroundStyle(Color.yellow)
-            }
             Spacer(minLength: 0)
         }
         .foregroundStyle(Color.white)
@@ -142,7 +136,6 @@ struct CullStatusLineView: View {
     private var symbol: String {
         switch line.verdict {
         case .keep: "checkmark"
-        case .hero: "star.fill"
         case .reject: "xmark"
         }
     }

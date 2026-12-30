@@ -319,8 +319,8 @@ class MobileApi(unittest.TestCase):
 
     def test_gallery_search_by_file_name(self):
         body = self.client.get("/m/api/gallery/search?q=DSC05040").get_json()
-        # camera file numbers wrap, so the same name turns up on other days too
-        self.assertEqual({p["file"] for p in body["photos"]}, {"DSC05040.ARW"})
+        # camera file numbers wrap, so the same name turns up on other days too; a source's tile shows its merge
+        self.assertTrue(all(p["file"].startswith("DSC05040") for p in body["photos"]), body["photos"])
         self.assertIn("2026-10-01", [p["date"] for p in body["photos"]])
         self.assertEqual(body["signals"], ["words"])
         self.assertEqual(self.client.get("/m/api/gallery/search").status_code, 400)
@@ -615,7 +615,8 @@ class MobileApi(unittest.TestCase):
            "open_stacks": (int, None)}
     PHOTO = {"id": int, "day": str, "date": (str, None), "ts": ((int, float), None), "file": str,
              "bytes": (int, None), "camera": (str, None), "lens": (str, None), "caption": (str, None),
-             "place": (str, None), "stars": int, "picked": bool, "rejected": bool, "raw": bool}
+             "place": (str, None), "stars": int, "picked": bool, "rejected": bool, "raw": bool,
+             "stack": (dict, None)}
 
     def test_contract_days(self):
         days = self.client.get("/m/api/days").get_json()["days"]

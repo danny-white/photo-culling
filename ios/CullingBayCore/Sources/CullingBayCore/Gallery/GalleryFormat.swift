@@ -59,19 +59,14 @@ public enum GalleryFormat {
         "\(n) day" + (n == 1 ? "" : "s")
     }
 
-    /// `"★★★"`, capped at five. Empty for 0 or less.
-    public static func stars(_ n: Int) -> String {
-        String(repeating: "★", count: min(max(n, 0), 5))
-    }
-
     /// What VoiceOver says for a grid tile: the caption (or the file name when there is none),
-    /// the day, and the stars, so tiles can be told apart: `"Two dogs on a beach, Sat, Oct 17 2026, 4 stars"`.
+    /// the day, and the stack it stands for, so tiles can be told apart: `"Two dogs on a beach, Sat, Oct 17 2026, 3 frames"`.
     public static func tileDescription(_ photo: Photo) -> String {
         let caption = photo.caption?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return [
             caption.isEmpty ? photo.file : caption,
             longDate(photo.date),
-            photo.stars > 0 ? "\(photo.stars) star" + (photo.stars == 1 ? "" : "s") : "",
+            photo.stack?.summary ?? "",
         ].filter { !$0.isEmpty }.joined(separator: ", ")
     }
 

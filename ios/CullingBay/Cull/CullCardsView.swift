@@ -126,8 +126,7 @@ struct CullCardsView: View {
     }
 
     /// The file line, centred and one line tall. The 44 pt button stands on its end and reaches up
-    /// over the photo's edge, not down: the star row is right below, and a tap that slipped onto
-    /// its fifth star would keep the photo with five.
+    /// over the photo's edge, not down, where the strip is.
     private func fileLineRow(_ card: CullCard) -> some View {
         Text(card.fileLine)
             .font(.system(.caption2, design: .monospaced))
@@ -587,7 +586,6 @@ private struct CullFilmstripScrubber: View {
                         let color: Color
                         switch verdicts[i] {
                         case .keep: color = Color.green.opacity(0.85)
-                        case .hero: color = Color.yellow.opacity(0.95)
                         case .reject: color = Color.red.opacity(0.6)
                         case nil: color = Color.white.opacity(0.22)
                         }

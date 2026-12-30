@@ -161,7 +161,7 @@ struct ResultsView<Accessory: View>: View {
     @ToolbarContentBuilder
     private var filterButtons: some ToolbarContent {
         ToolbarItemGroup(placement: .topBarTrailing) {
-            FilterChip(title: "★ Best", isOn: feed.best) {
+            FilterChip(title: "Best", isOn: feed.best) {
                 startTiming()
                 let on = !feed.best
                 Task { await feed.setBest(on) }

@@ -152,10 +152,10 @@ struct CullNewMergesTests {
         #expect(session.gridChoices(forStackAt: 1) == [.keep, .reject])
     }
 
-    @Test func starsInLightroomAreAPickToo() async throws {
+    @Test func aRatingInLightroomIsAPickToo() async throws {
         let stack = merge(0, sources: [cullFrame(1, lr: lrByYou(rating: 3)), cullFrame(2), cullFrame(3)])
         let (session, _) = await open([stack])
-        #expect(session.card?.rawOrMerge?.rawNote == "★★★ in Lightroom")
+        #expect(session.card?.rawOrMerge?.rawNote == "Kept in Lightroom")
     }
 
     @Test func morePickedRAWsAreSaidSo() async throws {

@@ -146,12 +146,14 @@ public struct Photo: Codable, Sendable, Hashable, Identifiable {
     public let caption: String?
     /// Nearest town, as in `Day.place`.
     public let place: String?
-    /// 0 to 5, the higher of Lightroom and phone.
+    /// 0 to 5, the higher of Lightroom and phone. Best counts it; the app shows no stars.
     public let stars: Int
     public let picked: Bool
     public let rejected: Bool
     /// The original is a RAW (ARW, NEF, CR2, CR3, DNG, ...).
     public let raw: Bool
+    /// The stack this photo stands for in a grid of one per burst; nil for a photo that stands for itself.
+    public let stack: PhotoStack?
 
     /// `ts` as a `Date` (see `ts` for what the instant means).
     public var captureDate: Date? { ts.map { Date(timeIntervalSince1970: $0) } }
@@ -162,7 +164,8 @@ public struct Photo: Codable, Sendable, Hashable, Identifiable {
     public init(
         id: Int, day: String, date: String? = nil, ts: Double? = nil, file: String,
         bytes: Int? = nil, camera: String? = nil, lens: String? = nil, caption: String? = nil,
-        place: String? = nil, stars: Int, picked: Bool, rejected: Bool, raw: Bool
+        place: String? = nil, stars: Int, picked: Bool, rejected: Bool, raw: Bool,
+        stack: PhotoStack? = nil
     ) {
         self.id = id
         self.day = day
@@ -178,6 +181,35 @@ public struct Photo: Codable, Sendable, Hashable, Identifiable {
         self.picked = picked
         self.rejected = rejected
         self.raw = raw
+        self.stack = stack
+    }
+}
+
+/// The stack behind one tile of the Gallery: a burst or bracket shown by one of its frames, or the
+/// sources of a merge shown by the merge.
+public struct PhotoStack: Codable, Sendable, Hashable {
+    /// All its photos, a merge included.
+    public let count: Int
+    /// `hdr` or `pano`; nil for frames nobody has merged.
+    public let merged: String?
+
+    public init(count: Int, merged: String? = nil) {
+        self.count = count
+        self.merged = merged
+    }
+
+    /// `HDR` or `Pano`; nil for frames nobody has merged.
+    public var mergedLabel: String? {
+        switch merged {
+        case "hdr": "HDR"
+        case "pano": "Pano"
+        default: nil
+        }
+    }
+
+    /// `HDR of 3 photos`, or `3 frames`.
+    public var summary: String {
+        mergedLabel.map { "\($0) of \(count - 1) photos" } ?? "\(count) frames"
     }
 }
 

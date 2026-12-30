@@ -4,7 +4,7 @@ import Foundation
 public struct StackStatus: Sendable, Hashable {
     /// The `v` of app.js, also the name of the stack's outline.
     public enum Verdict: String, Sendable, Hashable {
-        case keep, hero, reject
+        case keep, reject
     }
 
     public enum Source: Sendable, Hashable {
@@ -25,29 +25,22 @@ public struct StackStatus: Sendable, Hashable {
     static let open = StackStatus(verdict: nil, source: nil, frame: nil)
 }
 
-/// One frame's mark: the phone's decision, else your Lightroom flag or stars (`frameMark`).
+/// One frame's mark: the phone's decision, else what you did in Lightroom (`frameMark`).
 public struct FrameMark: Sendable, Hashable {
     public let verdict: StackStatus.Verdict
-    public let stars: Int
     public let fromLightroom: Bool
 
-    init(verdict: StackStatus.Verdict, stars: Int, fromLightroom: Bool = false) {
+    init(verdict: StackStatus.Verdict, fromLightroom: Bool = false) {
         self.verdict = verdict
-        self.stars = stars
         self.fromLightroom = fromLightroom
     }
 
     public var text: String {
-        let label = switch verdict {
-        case .keep: "Kept"
-        case .hero: "Hero"
-        case .reject: "Rejected"
-        }
-        return label + (fromLightroom ? " · LR" : "")
+        (verdict == .reject ? "Rejected" : "Kept") + (fromLightroom ? " · LR" : "")
     }
 }
 
-/// What you set by hand in Lightroom (`lrMark`).
+/// What you set by hand in Lightroom (`lrMark`). A rating counts as kept there; the app shows no stars.
 enum LightroomMark: Sendable, Hashable {
     case pick, reject, rated
 }
@@ -86,7 +79,7 @@ struct CullBoard: Sendable {
         stack.frames.first { $0.id == stack.lead } ?? stack.frames[0]
     }
 
-    /// A merged card always previews the DNG that Keep and the star row act on.
+    /// A merged card always previews the DNG that Keep acts on.
     func shown(_ stack: Stack) -> Frame {
         if stack.merged != nil || stack.frames.count == 1 { return stack.frames[0] }
         return stack.frames.first { Self.isPick(displayDecision($0)) } ?? status(stack).frame ?? leadOf(stack)
@@ -94,7 +87,7 @@ struct CullBoard: Sendable {
 
     /// A flag you set in Lightroom by hand (reported back by the plug-in's catalog file). Flags
     /// the plug-in set from the phone come back as by `.phone` and are already in `decisions`.
-    /// A reject flag rejects; a pick flag, or a star rating without a reject, means you have
+    /// A reject flag rejects; a pick flag, or a rating without a reject, means you have
     /// already been through the photo there.
     func lrMark(_ frame: Frame) -> LightroomMark? {
         guard let lr = frame.lr else { return nil }
@@ -126,7 +119,7 @@ struct CullBoard: Sendable {
         switch lrMark(frame) {
         case .pick: "Picked in LR"
         case .reject: "Rejected in LR"
-        case .rated: "★\(frame.lr?.rating ?? 0) in LR"
+        case .rated: "Kept in LR"
         case nil: "Kept as you set it"
         }
     }
@@ -154,10 +147,9 @@ struct CullBoard: Sendable {
             return mark == .pick || mark == .rated
         }
         guard let raw = picked.first else { return nil }
-        let word = lrMark(raw) == .rated ? "\(CullFormat.starText(raw.lr?.rating ?? 0)) in Lightroom" : "Picked in Lightroom"
         return CullRawOrMerge(
             merge: merge, raw: raw, picked: Array(picked), sourceCount: sources.count, kind: info.label,
-            rawNote: word, mergeNote: "From \(CullFormat.count(sources.count, "RAW")) · not decided")
+            rawNote: lrMark(raw) == .rated ? "Kept in Lightroom" : "Picked in Lightroom", mergeNote: "From \(CullFormat.count(sources.count, "RAW")) · not decided")
     }
 
     /// What you did with the sources of a merge you have not decided on, when you rejected some or all of
@@ -172,7 +164,7 @@ struct CullBoard: Sendable {
         let what = rejected.count == sources.count
             ? (sources.count == 1 ? "its source" : "all \(sources.count) sources")
             : "\(rejected.count) of \(sources.count) sources"
-        return CullStatusLine(text: "You rejected \(what)\(where_)", verdict: .reject, stars: 0)
+        return CullStatusLine(text: "You rejected \(what)\(where_)", verdict: .reject)
     }
 
     /// Every source of an undecided merge is rejected, on the phone or in Lightroom: what the New merges grid
@@ -186,8 +178,7 @@ struct CullBoard: Sendable {
     func status(_ stack: Stack) -> StackStatus {
         let ds = stack.frames.map(displayDecision)
         if ds.contains(where: Self.isPick) {
-            let hero = stack.frames.contains { frameMark($0)?.verdict == .hero }
-            return StackStatus(verdict: hero ? .hero : .keep, source: .phone, frame: nil)
+            return StackStatus(verdict: .keep, source: .phone, frame: nil)
         }
         if ds.allSatisfy({ $0?.flag == .reject }) {
             return StackStatus(verdict: .reject, source: .phone, frame: nil)
@@ -199,9 +190,7 @@ struct CullBoard: Sendable {
             return d?.flag == .reject || Self.isSource(d) ? nil : lrMark(frame)
         }
         if let index = marks.firstIndex(of: .pick) ?? marks.firstIndex(of: .rated) {
-            let frame = stack.frames[index]
-            let hero = stack.frames.contains { frameMark($0)?.verdict == .hero }
-            return StackStatus(verdict: hero ? .hero : .keep, source: .lightroom, frame: frame)
+            return StackStatus(verdict: .keep, source: .lightroom, frame: stack.frames[index])
         }
         if marks.contains(.reject) && stack.frames.allSatisfy({ markOf($0) == .reject }) {
             return StackStatus(verdict: .reject, source: .lightroom, frame: nil)
@@ -225,16 +214,11 @@ struct CullBoard: Sendable {
     func frameMark(_ frame: Frame) -> FrameMark? {
         let d = displayDecision(frame)
         if Self.isSource(d) { return nil }
-        let lrStars = frame.lr?.rating ?? 0
-        if d?.flag == .reject { return FrameMark(verdict: .reject, stars: 0) }
-        if let d, d.flag == .pick {
-            let stars = (d.stars ?? 0) > 0 ? d.stars ?? 0 : lrStars
-            return FrameMark(verdict: stars == 5 ? .hero : .keep, stars: stars)
-        }
+        if d?.flag == .reject { return FrameMark(verdict: .reject) }
+        if d?.flag == .pick { return FrameMark(verdict: .keep) }
         switch lrMark(frame) {
-        case .reject: return FrameMark(verdict: .reject, stars: 0, fromLightroom: true)
-        case .pick, .rated:
-            return FrameMark(verdict: lrStars == 5 ? .hero : .keep, stars: lrStars, fromLightroom: true)
+        case .reject: return FrameMark(verdict: .reject, fromLightroom: true)
+        case .pick, .rated: return FrameMark(verdict: .keep, fromLightroom: true)
         case nil: return nil
         }
     }
@@ -284,7 +268,7 @@ struct CullBoard: Sendable {
         }.count
     }
 
-    /// A reject lands on a photo you rated in Lightroom; the stars stay.
+    /// A reject lands on a photo you kept in Lightroom with a rating, not a flag.
     func lrRatedRejects(_ changes: [CullChange]) -> Int {
         changes.filter { c in
             c.flag == .reject && frame(id: c.id).flatMap(lrMark) == .rated
@@ -294,7 +278,7 @@ struct CullBoard: Sendable {
     static func clashNote(_ clashes: Int, _ rated: Int) -> String {
         (clashes > 0
             ? " · Lightroom keeps your own flag on " + (clashes > 1 ? "\(clashes) of them" : "it") : "")
-            + (rated > 0 ? " · " + (rated > 1 ? "\(rated) had" : "it had") + " your stars in Lightroom" : "")
+            + (rated > 0 ? " · you had kept " + (rated > 1 ? "\(rated) of them" : "it") + " in Lightroom" : "")
     }
 
     /// `overNote`: how far over the budget the kept stacks are, as a tail for a toast.
@@ -312,7 +296,6 @@ struct CullBoard: Sendable {
         let n = stack.frames.count
         let f = shown(stack)
         var text: String
-        var stars = 0
         if st.source == .lightroom {
             let count = stack.frames.count { markOf($0) == .pick }
             if verdict == .reject {
@@ -322,10 +305,9 @@ struct CullBoard: Sendable {
             } else if n > 1 {
                 text = count == n ? "Kept all \(n)" : "Kept \(count) of \(n)"
             } else {
-                text = verdict == .hero ? "Hero" : "Kept"
+                text = "Kept"
             }
             text += " · LR"
-            stars = st.frame.flatMap(frameMark)?.stars ?? 0
         } else if let merged = stack.merged {
             if verdict == .reject {
                 text = merged.rejectedText
@@ -344,7 +326,6 @@ struct CullBoard: Sendable {
                             : "Kept \(merged.label) and the RAW you picked in Lightroom")
                     : keptMerge && sources.allSatisfy { $0?.flag == .reject } ? merged.keptRejectingText
                     : CullFormat.customSelection(kept: kept.count, total: n)
-                stars = kept.first.flatMap(frameMark)?.stars ?? 0
             }
         } else if verdict == .reject {
             text = n > 1 ? "Rejected · all \(n) frames" : "Rejected"
@@ -354,7 +335,7 @@ struct CullBoard: Sendable {
             if k == 0 {
                 text = n == 1 ? "Merge source" : "Merge sources"
             } else if n == 1 {
-                text = verdict == .hero ? "Hero" : "Kept"
+                text = "Kept"
             } else if k == n {
                 text = "Kept all \(n)"
                     + (stack.kind == .bracket ? " · bracket" : stack.kind == .pano ? " · panorama" : "")
@@ -365,12 +346,11 @@ struct CullBoard: Sendable {
             } else {
                 text = "Kept \(CullFormat.stem(f.file)) · \(n - 1) other" + (n > 2 ? "s" : "") + " rejected"
             }
-            stars = frameMark(f)?.stars ?? 0
         }
         if stack.frames.contains(where: { decisions[$0.id]?.state == .conflict }) {
             text += " · your Lightroom flag won"
         }
-        return CullStatusLine(text: text, verdict: verdict, stars: stars)
+        return CullStatusLine(text: text, verdict: verdict)
     }
 }
 
@@ -379,6 +359,4 @@ public struct CullStatusLine: Sendable, Hashable {
     public let text: String
     /// Colours the line: a reject is red, the rest green.
     public let verdict: StackStatus.Verdict
-    /// Stars to show beside the text; 0 for none.
-    public let stars: Int
 }

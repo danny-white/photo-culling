@@ -23,8 +23,11 @@ class CullADay(BrowserCase):
         page.click(".detail-rail [data-act=undo]")      # Undo with the mouse
         self.wait_toast("Undone: Rejected DSC05036")
         self.assertEqual(self.cursor(), 0)
-        self.key("3")                                   # keep with three stars
-        self.wait_toast("Kept DSC05036 ★★★")
+        self.key("3")                                   # ratings are Lightroom's: a number does nothing
+        self.assertEqual(self.cursor(), 0)
+        self.key("p")
+        self.wait_toast("Kept DSC05036")
+        self.assertFalse(page.query_selector(".stars, [data-act=star]"))
 
         # a mouse drag on the photo decides nothing and opens nothing
         box = page.query_selector(".card .photo").bounding_box()
@@ -78,7 +81,7 @@ class CullADay(BrowserCase):
         self.assertEqual(sorted(flags[1]), ["pick", "reject", "reject"])
         self.assertTrue(all(f is None for f in flags[2]), flags[2])
         d = self.server.get("/m/api/day/" + DAY)
-        self.assertEqual(d["stacks"][0]["frames"][0]["decision"]["stars"], 3)
+        self.assertEqual(d["stacks"][0]["frames"][0]["decision"]["stars"], None)
         kept = next(f for f in d["stacks"][1]["frames"] if f["decision"]["flag"] == "pick")
         notes = {f["decision"]["note"] for f in d["stacks"][1]["frames"] if f["decision"]["flag"] == "reject"}
         self.assertEqual(notes, {"Burst reject · kept " + kept["file"].rsplit(".", 1)[0]})
@@ -107,6 +110,43 @@ class GalleryAndPractice(BrowserCase):
         self.key("Escape")                              # the sheet, then the viewer
         self.key("Escape")
         page.wait_for_selector("#viewer", state="hidden")
+
+    def test_gallery_tile_stands_for_its_stack(self):
+        page = self.page
+        self.open("/m/gallery.html#/day/" + DAY)
+        page.wait_for_selector(".tile .sk")
+        tiles = page.eval_on_selector_all(".tile", "e => e.map(t => t.innerText.trim())")
+        self.assertEqual(len(tiles), 16)
+        i = tiles.index("3")                            # a burst of three
+        page.click(f'.tile[data-i="{i}"]')
+        page.wait_for_selector('#v-frames .fr[aria-pressed="true"]')
+        self.assertEqual(page.locator("#v-frames [data-f]").count(), 3)
+        count = self.text("#v-count")
+
+        def frame():
+            return self.text("#v-frame"), self.text(".gallery-details dd")
+        page.click('#v-frames [data-f="0"]')
+        first = frame()
+        self.assertEqual(first[0], "Frame 1 of 3")
+        self.key("ArrowDown")
+        second = frame()
+        self.assertEqual(second[0], "Frame 2 of 3")
+        self.assertNotEqual(first[1], second[1], "the details follow the frame")
+        self.key("ArrowDown")
+        self.key("ArrowDown")                           # stops at the last frame
+        self.assertEqual(frame()[0], "Frame 3 of 3")
+        self.assertEqual(self.text("#v-count"), count, "still on the same tile")
+        name = frame()[1]
+        page.click("#v-save")                           # Save takes the frame shown
+        page.wait_for_selector("#sheet:not([hidden])")
+        self.assertIn(name, self.text("#sheet"))
+        self.key("Escape")
+        single = tiles.index("")
+        self.key("Escape")
+        page.wait_for_selector("#viewer", state="hidden")
+        page.click(f'.tile[data-i="{single}"]')
+        page.wait_for_selector("#viewer:not([hidden])")
+        self.assertFalse(page.is_visible("#v-stack"))
 
     def test_practice_lists_challenges(self):
         page = self.page

@@ -30,7 +30,7 @@ struct CullCardTests {
         #expect(card.badges == [CullBadge(text: "Blown", style: .measured)])
         #expect(card.fileLine == "S100.ARW + S100.JPG + S100.heic · 1/2")
         #expect(!card.isBurst && !card.suggestsKeepAll && card.strip.isEmpty)
-        #expect(card.statusLine == nil && card.stars == 0)
+        #expect(card.statusLine == nil)
         #expect(card.pressed == CullPressed(reject: false, keepAll: false, keep: false))
         let plain = try #require(await open(cullDay([cullStack(0, .single, [cullFrame(1)])])).card)
         #expect(plain.chip == nil && plain.badges.isEmpty)
@@ -63,13 +63,12 @@ struct CullCardTests {
         #expect(card.strip.map(\.frame.id) == Array(10...17))           // all of them, not six
         #expect(card.strip.filter(\.isViewed).map(\.frame.id) == [12])
         #expect(card.strip.allSatisfy { $0.mark == .clear })
-        #expect(card.stars == 0)                                            // a burst has no star row
     }
 
     @Test func theStripMarksWhatWasDecidedAndTheCardShowsTheKeptFrame() async throws {
         let model = await open(cullDay([
             cullStack(0, .burst, [
-                cullFrame(1), cullFrame(2, decision: draft(.pick, stars: 4)), cullFrame(3, decision: draft(.reject)),
+                cullFrame(1), cullFrame(2, decision: draft(.pick)), cullFrame(3, decision: draft(.reject)),
             ], lead: 1),
             cullStack(1, .single, [cullFrame(9)]),
         ]))
@@ -101,7 +100,7 @@ struct CullCardTests {
             cullStack(6, .single, [cullFrame(7)]),
         ]))
         model.keep()                                                          // 0 kept
-        model.keep(stars: 5)                                                  // 1 hero
+        model.keep()                                                          // 1 kept
         model.reject()                                                        // 2 rejected
         model.keepAll()                                                       // 3 kept all
         model.keep()                                                          // 4 one kept
@@ -111,7 +110,7 @@ struct CullCardTests {
             return try #require(model.card).pressed
         }
         #expect(try pressed(0) == CullPressed(reject: false, keepAll: false, keep: true))
-        #expect(try pressed(1) == CullPressed(reject: false, keepAll: false, keep: true))    // Keep, for a hero too
+        #expect(try pressed(1) == CullPressed(reject: false, keepAll: false, keep: true))
         #expect(try pressed(2) == CullPressed(reject: true, keepAll: false, keep: false))
         #expect(try pressed(3) == CullPressed(reject: false, keepAll: true, keep: false))
         #expect(try pressed(4) == CullPressed(reject: false, keepAll: false, keep: true))    // Choose
@@ -125,18 +124,6 @@ struct CullCardTests {
         ]))
         model.go(-1)
         #expect(try #require(model.card).pressed == CullPressed(reject: false, keepAll: false, keep: true))
-    }
-
-    @Test func theStarRowShowsTheKeptRating() async throws {
-        let model = await open(cullDay([
-            cullStack(0, .single, [cullFrame(1)]), cullStack(1, .single, [cullFrame(2)]), cullStack(2, .single, [cullFrame(3)]),
-        ]))
-        model.keep(stars: 3)
-        model.reject()
-        model.go(-2)
-        #expect(try #require(model.card).stars == 3)
-        model.go(1)
-        #expect(try #require(model.card).stars == 0)                        // rejected
     }
 
     @Test func stacksToGoCountsAndPluralises() async {
@@ -183,7 +170,7 @@ struct CullCardTests {
     private func reviewDay(budget: Int = 2) -> CullDay {
         cullDay([
             cullStack(0, .single, [cullFrame(100, decision: draft(.pick))]),
-            cullStack(1, .single, [cullFrame(101, decision: draft(.pick, stars: 5, state: .queued))]),
+            cullStack(1, .single, [cullFrame(101, decision: draft(.pick, state: .queued))]),
             cullStack(2, .burst, [
                 cullFrame(110, decision: draft(.reject, note: "Burst reject · kept B111", state: .landed)),
                 cullFrame(111, decision: draft(.pick, state: .landed)),
@@ -198,8 +185,7 @@ struct CullCardTests {
 
     @Test func theSummaryCountsFramesByWhatBecameOfThem() async {
         let summary = await open(reviewDay()).summary
-        #expect(summary.kept == 3)            // 100, 111 and 130 from Lightroom
-        #expect(summary.hero == 1)
+        #expect(summary.kept == 4)            // 100, 101, 111 and 130 from Lightroom
         #expect(summary.rejected == 4)        // 110, 120, 150 (Lightroom won), 160
         #expect(summary.unflagged == 1)       // 140; 130 was culled in Lightroom, so it is not "unflagged"
         #expect(summary.subtitle == "Rejects so far")           // 140 is still open
@@ -216,14 +202,14 @@ struct CullCardTests {
             cullStack(3, .single, [cullFrame(6, lr: lrByYou(pick: -1))]),
         ]))
         let summary = model.summary
-        #expect(summary.isFinished && summary.kept == 2 && summary.hero == 1)
+        #expect(summary.isFinished && summary.kept == 3)
         #expect(summary.rejected == 2 && summary.unflagged == 1)
         #expect(summary.keptStacks.map(\.frame.id) == [2, 4, 5])
         #expect(summary.rejectsFromBursts.map(\.id) == [1])
         #expect(summary.rejectsOutright.map(\.id) == [6])
         #expect(summary.unsent == 1 && model.decisions.count == 1)
         #expect(model.gridItems(filter: .picks).first?.frame.id == 2)
-        #expect(model.stackVerdict(at: 1) == .hero)
+        #expect(model.stackVerdict(at: 1) == .keep)
         model.rescue(frameID: 6)
         #expect(model.decisions[6] == nil)
         model.open(stackAt: 0)
@@ -271,11 +257,11 @@ struct CullCardTests {
 
     @Test func keptStacksListTheFrameKeptWithALabel() async {
         let summary = await open(reviewDay()).summary
-        // 0 single keep, 1 hero, 2 a burst with 111 of 2 kept, 4 picked in Lightroom; 6 lost to
+        // 0 and 1 single keeps, 2 a burst with 111 of 2 kept, 4 picked in Lightroom; 6 lost to
         // your Lightroom reject, so it is not kept.
         #expect(summary.keptStacks.map(\.stackIndex) == [0, 1, 2, 4])
         #expect(summary.keptStacks.map(\.frame.id) == [100, 101, 111, 130])
-        #expect(summary.keptStacks.map(\.label) == [nil, "Hero", "1 of 2", nil])
+        #expect(summary.keptStacks.map(\.label) == [nil, nil, "1 of 2", nil])
     }
 
     @Test func aReviewThumbnailOpensItsStacksCard() async {
@@ -612,11 +598,11 @@ struct CullSceneStripTests {
         #expect(model.decisions.isEmpty)
     }
 
-    @Test func keepThisWithStarsAndPressedKeepThisUntags() async throws {
+    @Test func keepThisAndPressedKeepThisUntags() async throws {
         let (model, _) = await open(burstDay())
         model.showFrame(id: 12)
-        model.keep(stars: 4)
-        #expect(model.decisions[12]?.stars == 4)
+        model.keep()
+        #expect(model.decisions[12]?.flag == .pick)
         model.go(-1)
         #expect(try #require(model.card).pressed.keep)
         model.tapKeep()                                                     // pressed: takes it back

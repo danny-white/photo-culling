@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 import Testing
 @testable import CullingBayCore
 
@@ -51,7 +54,7 @@ struct ViewerModelTests {
             camera: "SONY ILCE-7RM3", caption: "silhouettes on a cliff", stars: 3)
         let model = makeModel([photo])
         #expect(normalizeSpaces(model.whenText) == "Sat, Oct 17 2026 · 3:41 PM")
-        #expect(model.whereText == "Greenwood · SONY ILCE-7RM3 · ★★★")
+        #expect(model.whereText == "Greenwood · SONY ILCE-7RM3")
         #expect(model.caption == "silhouettes on a cliff")
     }
 
@@ -84,6 +87,58 @@ struct ViewerModelTests {
         #expect(model.index == 0)
         #expect(!model.step(5))
         #expect(!model.step(0))
+    }
+
+    // MARK: Stack
+
+    private var burst: [Photo] { [galleryPhoto(7), galleryPhoto(101), galleryPhoto(8)] }
+
+    @Test func aTileOpensOnItsOwnFrameAndTheStripStepsThroughTheRest() async {
+        let model = makeModel([
+            galleryPhoto(100), galleryPhoto(101, stack: PhotoStack(count: 3)), galleryPhoto(102),
+        ], at: 1)
+        #expect(model.current?.id == 101 && model.frames.isEmpty && model.frameText == "3 frames")
+        await model.loadFrames { _ in burst }
+        #expect(model.current?.id == 101 && model.frameIndex == 1 && model.frameText == "Frame 2 of 3")
+        #expect(model.prefetchIDs == [8, 7, 102, 100])
+        model.showFrame(2)
+        #expect(model.current?.id == 8 && model.frameText == "Frame 3 of 3")
+        #expect(model.counter == "2 / 3" && model.tile?.id == 101)
+        model.showFrame(3)                                       // past the end: stays
+        #expect(model.current?.id == 8)
+        model.step(1)
+        #expect(model.current?.id == 102 && model.frames.isEmpty && model.stack == nil && model.frameText == "")
+        model.step(-1)                                           // back: the tile's own frame, no new request
+        #expect(model.current?.id == 101 && model.frames.count == 3)
+        await model.loadFrames { _ in Issue.record("asked again"); return [] }
+    }
+
+    @Test func aMergeComesFirstAndItsSourcesAreNumbered() async {
+        let model = makeModel([galleryPhoto(9, stack: PhotoStack(count: 4, merged: "pano"))])
+        #expect(model.frameText == "Pano of 3 photos")
+        await model.loadFrames { _ in [9, 1, 2, 3].map { galleryPhoto($0) } }
+        #expect(model.frameIndex == 0 && model.frameText == "Pano of 3 photos")
+        model.showFrame(2)
+        #expect(model.frameText == "Source 2 of 3")
+    }
+
+    @Test func aPhotoOnItsOwnAsksForNothingAndAFailureIsSaid() async {
+        let alone = makeModel(photos(1))
+        await alone.loadFrames { _ in Issue.record("nothing to ask for"); return [] }
+        #expect(alone.framesError == nil)
+        let model = makeModel([galleryPhoto(1, stack: PhotoStack(count: 2)), galleryPhoto(2)])
+        await model.loadFrames { _ in throw URLError(.timedOut) }
+        #expect(model.framesError?.hasPrefix("Couldn’t load the other frames") == true && model.current?.id == 1)
+        model.step(1)
+        #expect(model.framesError == nil)
+    }
+
+    @Test func anAnswerForAPhotoAlreadyLeftDoesNotReplaceTheOneOnScreen() async {
+        let model = makeModel([galleryPhoto(101, stack: PhotoStack(count: 3)), galleryPhoto(102)])
+        await model.loadFrames { _ in model.step(1); return burst }
+        #expect(model.current?.id == 102 && model.frames.isEmpty)
+        model.step(-1)
+        #expect(model.frames.count == 3)
     }
 
     // MARK: Prefetch

@@ -49,27 +49,25 @@ struct CullMergedTests {
         return try JSONDecoder().decode(Body.self, from: call.body).changes
     }
 
-    @Test(arguments: [nil, 5] as [Int?])
-    func cardKeepsOnlyDNG(stars: Int?) async throws {
+    @Test func cardKeepsOnlyDNG() async throws {
         let (session, rig) = await open()
         let card = try #require(session.card)
         #expect(!card.isBurst && !card.suggestsKeepAll && card.badges.isEmpty)
         #expect(card.stack.merged?.badge == "HDR · 3 RAWs")
         #expect(card.keepLabel == "Keep" && card.keepAllLabel == "Sources (3)")
-        session.keep(stars: stars)
+        session.keep()
         #expect(session.screen == .cards && session.picker == nil && session.cursor == 1)
         let changes = try await singleDecision(rig)
         let sources = [1, 2, 3].map {
             CullChange(id: $0, flag: .clear, note: "Merged into A-HDR.dng", via: .card)
         }
-        #expect(changes == [CullChange(id: 99, flag: .pick, stars: stars, note: "", via: .card)] + sources)
+        #expect(changes == [CullChange(id: 99, flag: .pick, note: "", via: .card)] + sources)
         #expect(session.summary.mergeSources.map(\.id) == [1, 2, 3])
         #expect(session.summary.rejectsFromMerges.isEmpty && session.summary.rejected == 0)
         #expect(session.summary.unflaggedFrames.map(\.id) == [4])
         #expect(session.summary.rejectsFromBursts.isEmpty && session.summary.rejectsOutright.isEmpty)
         session.go(-1)
         #expect(session.card?.statusLine?.text == "Kept HDR · 3 source RAWs saved")
-        #expect(session.card?.stars == (stars ?? 0))
         #expect(session.card?.pressed.keep == true)
         session.undo()
         #expect(session.decisions.isEmpty && !session.canUndo)
@@ -106,10 +104,9 @@ struct CullMergedTests {
         #expect(picker.selected == [1, 2, 3] && picker.keepLabel == "Keep 3 RAWs · reject merged")
         picker.selectMergedOnly()
         #expect(picker.selected == [99] && picker.keepLabel == "Keep merged · save 3 sources")
-        picker.rate(stars: 4)
         session.keepPicked()
         let changes = try await singleDecision(rig)
-        #expect(changes.first == CullChange(id: 99, flag: .pick, stars: 4, note: "", via: .burst))
+        #expect(changes.first == CullChange(id: 99, flag: .pick, note: "", via: .burst))
         #expect(changes.dropFirst().map(\.id) == [1, 2, 3])
         #expect(changes.dropFirst().allSatisfy { $0.flag == .clear && $0.note == "Merged into A-Pano.dng" })
         session.go(-1)
@@ -135,12 +132,12 @@ struct CullMergedTests {
         let picker = try #require(session.picker)
         picker.tick()
         picker.show(2)
-        picker.rate(stars: 3)
+        picker.tick()
         #expect(picker.keepLabel == "Keep 1 RAW · reject merged")
         session.keepPicked()
         let changes = try await singleDecision(rig)
         #expect(changes == [
-            CullChange(id: 2, flag: .pick, stars: 3, note: "", via: .burst),
+            CullChange(id: 2, flag: .pick, note: "", via: .burst),
             CullChange(id: 99, flag: .reject, note: "Merged rejected · kept source RAW(s)", via: .burst),
             CullChange(id: 1, flag: .reject, note: "", via: .burst),
             CullChange(id: 3, flag: .reject, note: "", via: .burst),
@@ -149,7 +146,7 @@ struct CullMergedTests {
         #expect(session.card?.statusLine?.text == "Custom · kept 1 of 4 frames")
         #expect(session.card?.frame.id == 99 && session.card?.pressed.keep == false)
         session.openPicker()
-        #expect(session.picker?.selected == [2] && session.picker?.rates == [2: 3])
+        #expect(session.picker?.selected == [2])
         session.closePicker()
         session.openFocus()
         session.keepFromFocus()
@@ -237,22 +234,20 @@ extension CullMergedTests {
         #expect(session.decisions.isEmpty)
     }
 
-    @Test func panoramaBothAndReratingPreservesSourceStars() async throws {
+    @Test func panoramaBothAndKeepingAgainPreservesTheSources() async throws {
         let (session, rig) = await open(pano: true)
         #expect(session.panoramaNote?.contains("Saves 3 source RAWs") == true)
         session.openPicker()
         let picker = try #require(session.picker)
         picker.selectBoth()
-        picker.show(1)
-        picker.rate(stars: 3)
         session.keepPicked()
         await rig.settle()
         session.go(-1)
         #expect(session.panoramaNote?.contains("3 selected RAWs") == true)
-        session.keep(stars: 5)
+        session.keep()
         await rig.settle()
-        #expect(session.decisions[99]?.stars == 5)
-        #expect(session.decisions[1]?.stars == 3)
+        #expect(session.decisions[99]?.flag == .pick)
+        #expect(session.decisions[1]?.flag == .pick)
         #expect(session.decisions[2]?.flag == .pick)
         #expect(session.decisions[3]?.flag == .pick)
     }

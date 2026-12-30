@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 import Testing
 @testable import CullingBayCore
 
@@ -9,8 +12,14 @@ struct ManagementTests {
     private struct RecordedRequest: Sendable {
         let method: String
         let url: URL
-        let headers: [String: String]
+        let headers: Headers
         let body: Data?
+    }
+
+    /// Header names have no case, and Foundation on Linux rewrites it.
+    private struct Headers: Sendable {
+        let all: [String: String]
+        subscript(name: String) -> String? { all.first { $0.key.lowercased() == name.lowercased() }?.value }
     }
 
     private actor MockTransport: ManagementTransport {
@@ -27,7 +36,7 @@ struct ManagementTests {
             let recorded = RecordedRequest(
                 method: request.httpMethod ?? "",
                 url: request.url!,
-                headers: request.allHTTPHeaderFields ?? [:],
+                headers: Headers(all: request.allHTTPHeaderFields ?? [:]),
                 body: request.httpBody
             )
             requests.append(recorded)

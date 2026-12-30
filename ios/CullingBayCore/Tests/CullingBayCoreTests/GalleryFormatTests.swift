@@ -21,13 +21,13 @@ struct GalleryFormatTests {
         #expect(GalleryFormat.longDate("2026-13-01") == "2026-13-01")
     }
 
-    @Test func aTileIsDescribedByItsCaptionOrFileNameTheDayAndItsStars() {
+    @Test func aTileIsDescribedByItsCaptionOrFileNameTheDayAndItsStack() {
         #expect(GalleryFormat.tileDescription(
-            galleryPhoto(1, date: "2026-10-17", caption: "Two dogs on a beach", stars: 4))
-            == "Two dogs on a beach, Sat, Oct 17 2026, 4 stars")
-        #expect(GalleryFormat.tileDescription(galleryPhoto(2, date: "2026-10-17", file: "DSC05050.ARW", stars: 1))
-            == "DSC05050.ARW, Sat, Oct 17 2026, 1 star")
-        // No caption (nil, empty or blank): the file name; no stars: none said; no date: Undated.
+            galleryPhoto(1, date: "2026-10-17", caption: "Two dogs on a beach", stack: PhotoStack(count: 4, merged: "hdr")))
+            == "Two dogs on a beach, Sat, Oct 17 2026, HDR of 3 photos")
+        #expect(GalleryFormat.tileDescription(galleryPhoto(2, date: "2026-10-17", file: "DSC05050.ARW", stack: PhotoStack(count: 3)))
+            == "DSC05050.ARW, Sat, Oct 17 2026, 3 frames")
+        // No caption (nil, empty or blank): the file name; no stack: none said; no date: Undated.
         #expect(GalleryFormat.tileDescription(galleryPhoto(3, date: nil, file: "A.JPG", caption: "  \n"))
             == "A.JPG, Undated")
         #expect(GalleryFormat.tileDescription(galleryPhoto(4, date: "2026-10-17", caption: ""))
@@ -73,13 +73,6 @@ struct GalleryFormatTests {
         #expect(GalleryFormat.photoCount(1234, locale: english) == "1,234 photos")
         #expect(GalleryFormat.dayCount(1) == "1 day")
         #expect(GalleryFormat.dayCount(12) == "12 days")
-    }
-
-    @Test func starsAreCappedAtFive() {
-        #expect(GalleryFormat.stars(3) == "★★★")
-        #expect(GalleryFormat.stars(0) == "")
-        #expect(GalleryFormat.stars(9) == "★★★★★")
-        #expect(GalleryFormat.stars(-1) == "")
     }
 }
 

@@ -78,7 +78,9 @@ h2{font-size:13px;font-weight:600;color:var(--muted);text-transform:uppercase;le
 .tile{position:relative;aspect-ratio:1;background:var(--raise);border:0;padding:0;overflow:hidden;border-radius:3px}
 .tile img{width:100%;height:100%;object-fit:cover;display:block}
 .tile .d{position:absolute;left:5px;bottom:4px;font-size:11px;font-weight:600;text-shadow:0 1px 3px #000;color:#fff}
-.tile .st{position:absolute;right:5px;bottom:4px;font-size:11px;color:var(--hint);text-shadow:0 1px 3px #000}
+.tile .sk{position:absolute;right:4px;bottom:4px;display:flex;align-items:center;gap:3px;padding:2px 6px;border-radius:999px;
+  background:rgba(0,0,0,.65);color:#fff;font-size:11px;font-weight:600;font-variant-numeric:tabular-nums}
+.tile .sk svg{width:12px;height:12px}
 .tile.sel::after{content:"✓";position:absolute;inset:0;display:grid;place-items:center;font-size:30px;font-weight:700;color:#fff;
   background:rgba(147,180,255,.35);box-shadow:inset 0 0 0 3px var(--accent)}
 .daysep{grid-column:1/-1;font-size:13px;font-weight:600;padding:12px 2px 4px;color:var(--muted)}
@@ -104,6 +106,12 @@ h2{font-size:13px;font-weight:600;color:var(--muted);text-transform:uppercase;le
 .vbottom{bottom:0;padding:26px 14px 10px;background:linear-gradient(transparent,rgba(0,0,0,.75) 35%)}
 .meta{display:flex;flex-wrap:wrap;gap:4px 10px;align-items:baseline;font-size:14px}
 .meta span{color:#ccc;font-size:13px}
+.vstack small{display:block;color:#ccc;font-size:12.5px;min-height:1.35em;margin:8px 0 5px}
+.frames{display:flex;gap:4px;overflow-x:auto;padding:2px}
+.fr{position:relative;flex:none;width:66px;height:44px;padding:0;border:0;border-radius:3px;background:var(--raise);overflow:hidden}
+.fr img{width:100%;height:100%;object-fit:cover;display:block}
+.fr[aria-pressed=true]{outline:2px solid #fff}
+.fr span{position:absolute;left:3px;bottom:3px;padding:1px 4px;border-radius:3px;background:rgba(0,0,0,.65);font-size:10px;font-weight:600}
 .cap{color:#aaa;font-size:12.5px;margin-top:3px;max-height:3.9em;overflow:hidden}
 .vbtns{display:flex;justify-content:space-around;margin-top:10px}
 .vbtn{display:flex;flex-direction:column;align-items:center;gap:3px;background:none;border:0;color:#fff;font-size:11.5px;padding:4px 10px}

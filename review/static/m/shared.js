@@ -246,7 +246,7 @@ function lightroomHTML(r, file) {
   const copies = lr ? (lr.virtual_copies || []).length : 0;
   const facts = !lr ? [] : [
     lr.pick == null ? '' : lr.pick === 1 ? 'Picked' : lr.pick === -1 ? 'Rejected' : 'Not flagged',
-    lr.rating > 0 ? '★'.repeat(lr.rating) : '', lr.in_smart ? 'In Smart Picked' : '',
+    lr.in_smart ? 'In Smart Picked' : '',
     lr.in_picked == null ? '' : lr.in_picked ? 'In Picked' : 'Not in Picked', copies ? copies + ' virtual cop' + (copies === 1 ? 'y' : 'ies') : '',
   ].filter(Boolean);
   const steps = [...new Set(r.next_steps || [])].filter(s => LR_STEPS[s]).map(s => LR_STEPS[s](r.hint));

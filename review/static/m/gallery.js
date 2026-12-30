@@ -26,7 +26,7 @@ const S = {
   best: load('gallery.best', false), bursts: load('gallery.bursts', true),
   head: '',   // what people.js puts above the grid
   select: false, sel: new Set(),
-  v: null,   // the viewer: {i, s, tx, ty, base, hd}
+  v: null,   // the viewer: {i, frames, f, s, tx, ty, base, hd}; frames and f are for a tile that stands for a stack
 };
 
 function loadOpen() {
@@ -316,7 +316,7 @@ let pager = null;
 function renderGrid() {
   const main = $('#main');
   if (!S.photos.length) {
-    const why = S.best ? 'Nothing you picked or rated 3★ or more. Turn off ★ Best to see everything.' : 'No photos found.';
+    const why = S.best ? 'Nothing you picked, or rated 3 or more in Lightroom. Turn off Best to see everything.' : 'No photos found.';
     S.shown = 0;
     main.innerHTML = S.head + (S.note ? '<div class="note">' + esc(S.note) + '</div>' : '') + '<div class="empty">' + why + '</div>';
     return;
@@ -329,6 +329,16 @@ function renderGrid() {
   pager.observe($('#pager'));
 }
 
+// One tile stands for a whole stack: a merge says what it is, and anything else how many frames it has.
+const MERGED = { hdr: 'HDR', pano: 'Pano' };
+const STACK_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="8" width="14" height="13" rx="2"/><path d="M8 4h11a2 2 0 0 1 2 2v10"/></svg>';
+function stackBadge(p) {
+  if (!p.stack) return '';
+  const merged = MERGED[p.stack.merged];
+  return '<span class="sk" title="' + (merged ? merged + ' of ' + (p.stack.count - 1) + ' photos' : p.stack.count + ' frames') + '">' +
+    STACK_ICON + (merged || p.stack.count) + '</span>';
+}
+
 function addTiles() {
   const grid = $('#grid');
   if (!grid || S.shown >= S.photos.length) return;
@@ -337,7 +347,7 @@ function addTiles() {
     const i = S.shown + k;
     return '<button class="tile' + (S.sel.has(p.id) ? ' sel' : '') + '" data-i="' + i + '"><img loading="lazy" src="' + img(p.id, 'thumb') + '" alt="">' +
       (across && p.date ? '<span class="d">' + esc(shortDate(p.date)) + '</span>' : '') +
-      (p.stars ? '<span class="st">' + '★'.repeat(Math.min(p.stars, 5)) + '</span>' : '') + '</button>';
+      stackBadge(p) + '</button>';
   }).join('');
   grid.insertAdjacentHTML('beforeend', html);
   S.shown = Math.min(S.photos.length, S.shown + PAGE);
@@ -453,7 +463,7 @@ function closeSheet() {
 const viewer = $('#viewer'), stage = $('#stage'), vimg = $('#vimg');
 
 function openViewer(i) {
-  S.v = { i, s: 1, tx: 0, ty: 0, base: null, hd: false, dir: 1, sharp: false, pre: [] };
+  S.v = { i, frames: null, f: 0, s: 1, tx: 0, ty: 0, base: null, hd: false, dir: 1, sharp: false, pre: [] };
   viewer.hidden = false;
   document.body.style.overflow = 'hidden';
   if (!(history.state && history.state.v)) history.pushState({ v: 1 }, '');
@@ -469,10 +479,19 @@ function closeViewer(viaHistory) {
   if (viaHistory && history.state && history.state.v) history.back();
 }
 
+// The photo on screen: the tile's own, or the frame of its stack picked in the strip.
+const shown = () => S.v && ((S.v.frames && S.v.frames[S.v.f]) || S.photos[S.v.i]);
+
 function show(i) {
-  const v = S.v, p = S.photos[i];
-  if (!v || !p) return;
-  v.i = i; v.s = 1; v.tx = 0; v.ty = 0; v.hd = false;
+  if (!S.v || !S.photos[i]) return;
+  S.v.i = i; S.v.frames = null; S.v.f = 0;
+  paint();
+  openStack();
+}
+
+function paint() {
+  const v = S.v, i = v.i, p = shown(), up = () => S.v && shown().id === p.id;
+  v.s = 1; v.tx = 0; v.ty = 0; v.hd = false;
   $('#v-hd').hidden = true;
   vimg.style.transition = 'none';
   vimg.style.opacity = '1';
@@ -483,7 +502,7 @@ function show(i) {
   v.sharp = false;
   let first = true;
   vimg.onload = () => {
-    if (!S.v || S.v.i !== i) return;
+    if (!up()) return;
     fit();
     if (first && window.cbPerf) cbPerf.mark('viewer_first', performance.now() - perfT, { name: img(p.id, 'thumb') });
     first = false;
@@ -492,7 +511,7 @@ function show(i) {
   const sharp = new Image();
   sharp.onload = () => {
     const swap = () => {
-      if (!S.v || S.v.i !== i || S.v.sharp) return;
+      if (!up() || S.v.sharp) return;
       S.v.sharp = true;
       vimg.src = sharp.src;
       if (window.cbPerf) cbPerf.mark('viewer_photo', performance.now() - perfT, { name: img(p.id, 'view') });
@@ -508,21 +527,72 @@ function show(i) {
   const who = people.onPage(S.route);
   $('#v-not').hidden = !who;
   if (who) $('#v-not span').textContent = 'Not ' + who.name;
-  // Preload two ahead in the direction you're stepping, and one behind. The Image objects are kept
-  // so the requests aren't dropped.
-  v.pre = [i + v.dir, i + 2 * v.dir, i - v.dir].filter(j => S.photos[j]).map(j => {
+  // Preload two ahead in the direction you're stepping, and one behind, and the frames either side in
+  // the stack. The Image objects are kept so the requests aren't dropped.
+  const near = [i + v.dir, i + 2 * v.dir, i - v.dir].map(j => S.photos[j]);
+  if (v.frames) near.unshift(v.frames[v.f + 1], v.frames[v.f - 1]);
+  v.pre = near.filter(Boolean).map(q => {
     const im = new Image();
-    im.src = img(S.photos[j].id, 'view');
+    im.src = img(q.id, 'view');
     return im;
   });
+}
+
+// The other frames of the tile's stack, in a strip. It opens on the frame the tile shows.
+const stackFrames = new Map();   // tile's photo id → its frames
+async function openStack() {
+  const v = S.v, p = S.photos[v.i], box = $('#v-stack');
+  box.hidden = !p.stack;
+  if (!p.stack) return;
+  box.scrollLeft = box.scrollTop = 0;
+  $('#v-frame').textContent = '';
+  $('#v-frames').innerHTML = '<i class="fr"></i>'.repeat(Math.min(p.stack.count, 40));   // keeps the room it needs
+  let frames = stackFrames.get(p.id);
+  if (!frames) {
+    try {
+      frames = (await getJSON('/m/api/gallery/day/' + p.day.split('/').map(encodeURIComponent).join('/') + '?stack=' + p.id)).photos;
+    } catch (e) {
+      if (S.v === v && S.photos[v.i] === p) { $('#v-frame').textContent = 'Couldn’t load the other frames: ' + e.message; $('#v-frames').innerHTML = ''; }
+      return;
+    }
+    stackFrames.set(p.id, frames);
+  }
+  if (S.v !== v || S.photos[v.i]?.id !== p.id || v.frames) return;
+  v.frames = frames;
+  v.f = Math.max(0, frames.findIndex(f => f.id === p.id));
+  $('#v-frames').innerHTML = frames.map((f, k) =>
+    '<button class="fr" data-f="' + k + '" title="' + esc(f.file) + '" aria-label="' + esc(frameLabel(p, k)) + '"><img loading="lazy" src="' + img(f.id, 'thumb') + '" alt="">' +
+    (k === 0 && p.stack.merged ? '<span>' + MERGED[p.stack.merged] + '</span>' : '') + '</button>').join('');
+  markFrame();
+}
+function frameLabel(p, k) {
+  const merged = MERGED[p.stack.merged], n = S.v.frames.length;
+  return !merged ? 'Frame ' + (k + 1) + ' of ' + n : k ? 'Source ' + k + ' of ' + (n - 1) : merged + ' of ' + (n - 1) + ' photos';
+}
+function markFrame() {
+  const box = $('#v-frames');
+  $('#v-frame').textContent = frameLabel(S.photos[S.v.i], S.v.f);
+  box.querySelectorAll('[data-f]').forEach(b => {
+    const on = +b.dataset.f === S.v.f;
+    b.setAttribute('aria-pressed', on);
+    if (on) b.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  });
+}
+function showFrame(k) {
+  const v = S.v;
+  if (!v.frames || !v.frames[k] || k === v.f) return;
+  v.f = k;
+  paint();
+  markFrame();
+  if (CB.detailsOpen()) openDetails();
 }
 
 function viewerDetails() {
   const old = $('.gallery-details'); if (old) old.remove();
   if (!S.v) return;
-  const p = S.photos[S.v.i];
+  const p = shown();
   $('#v-where').textContent = '';
-  const fields = [['File', p.file], ['Camera', p.camera], ['Lens', p.lens], ['Place', p.place], ['Stars', p.stars ? '★'.repeat(Math.min(p.stars, 5)) : '']];
+  const fields = [['File', p.file], ['Camera', p.camera], ['Lens', p.lens], ['Place', p.place]];
   $('#v-cap').insertAdjacentHTML('beforebegin', '<dl class="gallery-details">' + fields.filter(([, v]) => v).map(([k, v]) => '<dt>' + k + '</dt><dd>' + esc(v) + '</dd>').join('') + '</dl>');
 }
 
@@ -565,13 +635,13 @@ function zoomAt(s, x, y) {   // keep the point (x, y) on screen under the pointe
 }
 
 function loadHD() {   // the 3000-px picture, decoded from the original, when you zoom in
-  const v = S.v, p = S.photos[v.i];
+  const v = S.v, p = shown();
   v.hd = true;
   $('#v-hd').hidden = false;
   const hi = new Image(), perfT = performance.now();
   hi.onload = () => {
     if (window.cbPerf) cbPerf.mark('viewer_hd', performance.now() - perfT, { name: exportUrl(p.id, 's=large') });
-    if (!S.v || S.photos[S.v.i] !== p) return;
+    if (!S.v || shown().id !== p.id) return;
     S.v.sharp = true;   // nothing smaller replaces it now
     vimg.onload = null;
     vimg.src = hi.src;
@@ -592,7 +662,7 @@ function step(d) {
 // Camera details, Find in Lightroom and the people in the photo (shared.js). Fixing a face can
 // take the photo off the page of the person it was opened from.
 function openDetails() {
-  const p = S.photos[S.v.i];
+  const p = shown();
   CB.details({ id: p.id, file: p.file }, changed => { if (changed && ['person', 'group'].includes(S.route.kind)) reload(); });
 }
 async function notThem(photos) {
@@ -635,10 +705,12 @@ document.addEventListener('keydown', e => {
   }
   if (e.ctrlKey || e.metaKey || e.altKey || e.target.closest('input, textarea, [contenteditable="true"]')) return;
   if (!$('#sheet').hidden) { if (e.key === 'Escape') { e.preventDefault(); closeSheet(); } return; }
-  if (S.v && ['ArrowRight', 'ArrowLeft', 'Escape'].includes(e.key)) e.preventDefault();
+  if (S.v && ['ArrowRight', 'ArrowLeft', 'ArrowUp', 'ArrowDown', 'Escape'].includes(e.key)) e.preventDefault();
   if (!S.v) { people.key(e); return; }
   if (e.key === 'ArrowRight') step(1);
   else if (e.key === 'ArrowLeft') step(-1);
+  else if (e.key === 'ArrowDown') showFrame(S.v.f + 1);   // through the stack
+  else if (e.key === 'ArrowUp') showFrame(S.v.f - 1);
   else if (e.key === 'Escape') closeViewer(true);
   else if (e.key.toLowerCase() === 'i') { e.preventDefault(); openDetails(); }
 });
@@ -681,10 +753,11 @@ $('#main').addEventListener('click', e => {
 
 $('#v-close').addEventListener('click', () => closeViewer(true));
 $('#v-info').addEventListener('click', openDetails);
-$('#v-not').addEventListener('click', () => notThem([S.photos[S.v.i]]));
-$('#v-save').addEventListener('click', () => save([S.photos[S.v.i]]));
-$('#v-like').addEventListener('click', () => { const p = S.photos[S.v.i]; go('like', String(p.id)); });
-$('#v-day').addEventListener('click', () => { const p = S.photos[S.v.i]; if (p.day) go('day', p.day); });
+$('#v-not').addEventListener('click', () => notThem([shown()]));
+$('#v-save').addEventListener('click', () => save([shown()]));
+$('#v-like').addEventListener('click', () => { const p = shown(); go('like', String(p.id)); });
+$('#v-frames').addEventListener('click', e => { const b = e.target.closest('[data-f]'); if (b) showFrame(+b.dataset.f); });
+$('#v-day').addEventListener('click', () => { const p = shown(); if (p.day) go('day', p.day); });
 $('#sheet-close').addEventListener('click', closeSheet);
 $('#sheet-list').addEventListener('click', e => {
   const a = e.target.closest('[data-jpeg]');

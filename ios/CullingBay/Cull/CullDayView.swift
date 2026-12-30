@@ -80,7 +80,6 @@ struct CullDayView: View {
         .sensoryFeedback(trigger: session.feedback) { _, new in
             switch new?.kind {
             case .kept: .impact(weight: .light)
-            case .hero: .success
             case .rejected: .impact(flexibility: .rigid, intensity: 0.8)
             case .undone: .warning
             case .untagged, nil: nil

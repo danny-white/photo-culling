@@ -3,7 +3,7 @@ import Foundation
 /// A merge that arrives after its sources were decided (DAN-541, DAN-542): the card that asks Keep RAW, Use merge
 /// or Keep both when you picked a source in Lightroom, and the New merges grid for the ones whose sources were
 /// all rejected. Merge sources are saved unflagged and tagged, never rejected (DAN-508); a source you picked or
-/// rated in Lightroom is left as it is, because Lightroom keeps your flag.
+/// kept in Lightroom is left as it is, because Lightroom keeps your flag.
 
 /// One new merge on the grid.
 public struct NewMergeTile: Sendable, Hashable, Identifiable {

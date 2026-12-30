@@ -105,6 +105,13 @@ public actor CullingBayClient {
         return fetched.value
     }
 
+    /// Every photo of the stack that `photo` stands for: a merge first, then the frames as shot.
+    public func stackFrames(of photo: Photo) async throws -> [Photo] {
+        let fetched: Fetched<GalleryDay> = try await fetch(
+            path: "/m/api/gallery/day/\(photo.day)", query: [("stack", String(photo.id))])
+        return fetched.value.photos
+    }
+
     /// GETs a JSON route and decodes it. `path` is raw (unencoded): `/` separates segments and
     /// each segment is percent-encoded. Query values are encoded so that `+`, `&`, `=`, `#`,
     /// spaces and non-ASCII all survive Flask's decoding.

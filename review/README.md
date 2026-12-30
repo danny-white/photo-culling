@@ -96,27 +96,27 @@ web app manifest any more (`desktop.js` removes one an older version registered)
   stacks, X to reject, P to keep or choose burst frames, and **Not sure** to leave a stack for
   the normal pass. Marks and skips are local to the open day. Only decisions go to the server.
 - **Best scenes first** orders scenes by their best-ranked stack and keeps shot order inside each
-  scene. Suggested stars and side-by-side comparisons are hints. Search results retain their
+  scene. Suggested picks and side-by-side comparisons are hints. Search results retain their
   matches-first order.
 - **Normal pass** uses one stack per card, the photo beside a rail with its details, the RAW at
   1:1 where the camera focused (Sony, Canon and Nikon AF points) and the buttons, and the day's
-  filmstrip below. Lightroom's keys: P keep, X reject, 1-5 keep with stars, arrows to browse, Z
+  filmstrip below. Lightroom's keys: P keep, X reject, arrows to browse, Z
   (or a click on the photo) for the 1:1 focus check, Ctrl/Cmd+Z undo (Backspace too, on a card
   or in a burst), ? for the full list. Keys with Ctrl, Cmd or Alt are the browser's, and a mouse
   drag never decides. Esc goes back from the picker, focus, grid or review but never leaves a
   card: Days is the way out, and each day keeps its Undo until the page is closed. The AF button
   shows a box on the photo where the camera focused.
-- **Stars:** a row of five under a single photo keeps it with that rating in one tap (5 is Hero).
+- **No stars:** Culling Bay only keeps and rejects (DAN-570). Rate in Lightroom; a Send leaves those ratings alone, and a
+  photo you rated there reads "Kept in Lightroom" here.
 - **Stacks** follow the camera where it says: on the Sony, one shutter press is one stack, and
   brackets are exact (`photo_cull.py shotinfo` reads the tags). Other cameras use a 2-second gap.
 - **Bursts** open in the burst picker, as on the iPhone: a filmstrip whatever the burst's size,
   opening on the sharpest frame (P or Choose) with nothing ticked, or on the frame you were
   looking at (Enter, a number key, or Keep on the 1:1 focus check, whose Reject reads "Reject all
-  N"). The rail's 1:1 shows every frame at the lead frame's AF point, and a star row rates the
-  frame you're on and ticks it. "Keep 2 · reject 3" keeps what is ticked and rejects the rest with
+  N"). The rail's 1:1 shows every frame at the lead frame's AF point. "Keep 2 · reject 3" keeps what is ticked and rejects the rest with
   the note `Burst reject · kept DSC05039, DSC05040`; with nothing ticked, Enter does nothing.
-- **Going back** through a day, each decided stack shows it on the photo: a green, gold or red
-  outline, rejects greyed, a line such as "Kept DSC04776 · 1 other rejected ★★★", and the button
+- **Going back** through a day, each decided stack shows it on the photo: a green or red
+  outline, rejects greyed, a line such as "Kept DSC04776 · 1 other rejected", and the button
   that made the decision pressed.
 - **Budget:** 10 kept stacks per hour of shooting (pauses over 10 minutes don't count; at least
   5), counted per stack, so a whole panorama or bracket is one. A "Kept 7 of 10" bar turns amber
@@ -126,7 +126,7 @@ web app manifest any more (`desktop.js` removes one an older version registered)
   Opening the review reloads the day, so what Lightroom's last sync said (landed, your own flag
   kept, not found) is current, as on the iPhone.
 - **Day grid:** the grid button on the cards or the review toggles to every photo of the day:
-  picks outlined (Hero in gold), rejects greyed, your Lightroom stars shown, filters for All /
+  picks outlined, rejects greyed, filters for All /
   Picks / Rejects / Unflagged. Each photo shows Culling Bay's decision, or your Lightroom flag where
   it has none (or yours won). Click a photo to open its card.
 - **Start over:** "Start this day over", at the foot of the day grid and the review, clears the

@@ -188,7 +188,7 @@ struct CullDayGridView: View {
             }
             .overlay(alignment: .topTrailing) {
                 if let verdict {
-                    Image(systemName: verdict == .reject ? "xmark" : (verdict == .hero ? "star.fill" : "checkmark"))
+                    Image(systemName: verdict == .reject ? "xmark" : "checkmark")
                         .font(.system(size: 9, weight: .heavy))
                         .foregroundStyle(verdict == .reject ? Color.white : Color.black)
                         .padding(4)
@@ -197,45 +197,18 @@ struct CullDayGridView: View {
                 }
             }
             .overlay(alignment: .bottomLeading) {
-                if let merged = item.stack.merged {
-                    Text(merged.label)
-                        .font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 2)
-                        .background(Color.black.opacity(0.75), in: Capsule())
-                        .padding(3)
-                } else if item.stack.frames.count > 1 {
-                    HStack(spacing: 2) {
-                        Image(systemName: "rectangle.stack")
-                        Text("\(item.stack.frames.count)")
-                    }
-                    .font(.system(size: 9, weight: .bold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 2)
-                    .background(Color.black.opacity(0.75), in: Capsule())
-                    .padding(3)
+                if item.stack.merged != nil || item.stack.frames.count > 1 {
+                    StackBadge(merged: item.stack.merged?.label, count: item.stack.frames.count).padding(3)
                 }
             }
             .overlay(alignment: .bottomTrailing) {
-                if item.stars > 0 {
-                    Text(CullFormat.starText(item.stars))
-                        .font(.system(size: 8))
-                        .foregroundStyle(.yellow)
-                        .padding(.horizontal, 4)
-                        .padding(.vertical, 1)
-                        .background(Color.black.opacity(0.7), in: Capsule())
-                        .padding(3)
-                } else {
-                    Text("\(item.stackIndex + 1)")
-                        .font(.system(size: 9, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(Color.white.opacity(0.8))
-                        .padding(.horizontal, 4)
-                        .padding(.vertical, 1)
-                        .background(Color.black.opacity(0.6), in: Capsule())
-                        .padding(3)
-                }
+                Text("\(item.stackIndex + 1)")
+                    .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(Color.white.opacity(0.8))
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 1)
+                    .background(Color.black.opacity(0.6), in: Capsule())
+                    .padding(3)
             }
             .clipShape(RoundedRectangle(cornerRadius: 4))
             .overlay {
@@ -256,7 +229,7 @@ struct CullDayGridView: View {
     private func cellAccessibilityLabel(_ item: CullSessionModel.GridTile) -> String {
         var parts = ["Stack \(item.stackIndex + 1)", item.frame.file]
         if let verdict = item.status.verdict {
-            parts.append(verdict == .reject ? "rejected" : (verdict == .hero ? "hero" : "kept"))
+            parts.append(verdict == .reject ? "rejected" : "kept")
         } else {
             parts.append("unflagged")
         }

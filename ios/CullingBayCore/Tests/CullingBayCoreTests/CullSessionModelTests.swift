@@ -179,18 +179,18 @@ struct CullSessionModelTests {
         #expect(changes.allSatisfy { $0["note"] as? String == "" && $0["via"] as? String == "card" })
     }
 
-    @Test func keepingASingleWithStarsRatesIt() async {
+    @Test func keepingASingleSendsNoRating() async {
         let (model, rig) = await open(singles())
-        model.keep(stars: 3)
-        #expect(model.decisions[100] == draft(.pick, stars: 3))
-        #expect(model.toast?.text == "Kept S100 ★★★")
+        model.keep()
+        #expect(model.decisions[100] == draft(.pick))
+        #expect(model.toast?.text == "Kept S100")
         model.keep()
         #expect(model.decisions[101] == draft(.pick))
         #expect(model.toast?.text == "Kept S101")
-        model.keep(stars: 9)                                           // not a rating: ignored
+        model.keep()
         #expect(model.decisions[102] == draft(.pick))
         await rig.settle()
-        #expect(sentChanges(decided(rig)[0])[0]["stars"] as? Int == 3)
+        #expect(sentChanges(decided(rig)[0])[0]["stars"] == nil)
     }
 
     @Test func tappingTheDecisionThatIsOnUntags() async {
@@ -217,21 +217,21 @@ struct CullSessionModelTests {
             cullStack(1, .single, [cullFrame(4)]),
         ])
         let (model, rig) = await open(day)
-        model.keep(stars: 4)
+        model.keep()
         let note = "Burst reject · kept B2"
         #expect(CullSessionModel.notePrefix + "B2" == note)
-        #expect(model.decisions[2] == draft(.pick, stars: 4))
+        #expect(model.decisions[2] == draft(.pick))
         #expect(model.decisions[1] == draft(.reject, note: note))
         #expect(model.decisions[3] == draft(.reject, note: note))
-        #expect(model.toast?.text == "Kept B2 ★★★★ · 2 rejected with a note")
+        #expect(model.toast?.text == "Kept B2 · 2 rejected with a note")
         await rig.settle()
         let changes = sentChanges(decided(rig)[0])
         #expect(changes.map { $0["id"] as? Int } == [2, 1, 3])         // the keeper first, then the rest in shot order
-        #expect(changes[0]["flag"] as? String == "pick" && changes[0]["stars"] as? Int == 4 && changes[0]["note"] as? String == "")
+        #expect(changes[0]["flag"] as? String == "pick" && changes[0]["stars"] == nil && changes[0]["note"] as? String == "")
         #expect(changes[1]["flag"] as? String == "reject" && changes[1]["note"] as? String == note)
         #expect(changes[1]["stars"] == nil)
         #expect(changes.allSatisfy { $0["via"] as? String == "card" })
-        #expect(decided(rig)[0].json["label"] as? String == "Kept B2 ★★★★ · 2 rejected with a note")
+        #expect(decided(rig)[0].json["label"] as? String == "Kept B2 · 2 rejected with a note")
     }
 
     @Test func aBurstKeepKeepsTheFrameOnTheCardWhichIsTheLeadUntilOneIsKept() async {
@@ -281,7 +281,7 @@ struct CullSessionModelTests {
         #expect(model.toast?.text == "Rejected all 3 · Lightroom keeps your own flag on 2 of them")
     }
 
-    @Test func aToastAddsStarsYouGaveInLightroom() async {
+    @Test func aToastSaysYouHadKeptItInLightroom() async {
         let day = cullDay([
             cullStack(0, .single, [cullFrame(1, lr: LightroomState(pick: 0, rating: 3, by: .unset, starsBy: .you))]),
             cullStack(1, .single, [cullFrame(4)]),
@@ -289,7 +289,7 @@ struct CullSessionModelTests {
         let (model, _) = await open(day)
         model.go(-1)
         model.reject()
-        #expect(model.toast?.text == "Rejected DSC00001 · it had your stars in Lightroom")
+        #expect(model.toast?.text == "Rejected DSC00001 · you had kept it in Lightroom")
     }
 
     @Test func aKeepPastTheBudgetSaysHowFarOver() async {
@@ -471,7 +471,7 @@ struct CullSessionModelTests {
     @Test func undoPutsBackTheDecisionsTheCursorAndTheToast() async {
         let day = cullDay([
             cullStack(0, .burst, [cullFrame(1, file: "B1.ARW"), cullFrame(2, file: "B2.ARW")]),
-            cullStack(1, .single, [cullFrame(3, decision: draft(.pick, stars: 2, state: .landed))]),
+            cullStack(1, .single, [cullFrame(3, decision: draft(.pick, state: .landed))]),
             cullStack(2, .single, [cullFrame(4)]),
         ])
         let (model, rig) = await open(day)
@@ -513,12 +513,12 @@ struct CullSessionModelTests {
 
     @Test func undoRestoresAnEarlierDecisionOnTheSameFrame() async {
         let (model, _) = await open(singles(2))
-        model.keep(stars: 2)
+        model.keep()
         model.go(-1)
         model.reject()
         #expect(model.decisions[100] == draft(.reject))
         model.undo()
-        #expect(model.decisions[100] == draft(.pick, stars: 2))
+        #expect(model.decisions[100] == draft(.pick))
         model.undo()
         #expect(model.decisions[100] == nil)
         model.undo()
@@ -548,10 +548,10 @@ struct CullSessionModelTests {
         rig.server.on("POST /m/api/undo") { _ in
             Reply(status: 409, body: #"{"error":"already in Lightroom","applied":1}"#)
         }
-        model.keep(stars: 3)
+        model.keep()
         model.undo()
         #expect(model.decisions[100] == nil)                                  // optimistic, until the server answers
-        #expect(await eventually { await model.decisions[100] == draft(.pick, stars: 3) })
+        #expect(await eventually { await model.decisions[100] == draft(.pick) })
         #expect(model.toast?.text == "Not undone: already in Lightroom")
         await rig.settle()
         #expect(rig.server.calls("/m/api/undo").count == 1)                   // dropped, not retried
@@ -595,11 +595,11 @@ struct CullSessionModelTests {
         rig.server.on("POST /m/api/decide") { count in
             count == 0 ? Reply(status: 400, body: #"{"error":"refused"}"#) : Reply()
         }
-        model.keep(stars: 3)
+        model.keep()
         #expect(await eventually { await rig.queue.canRetryFailedWrites })
         #expect(model.decisions[100] == nil)
         rig.queue.retryFailedWrites()
-        #expect(model.decisions[100] == draft(.pick, stars: 3) && model.canUndo)
+        #expect(model.decisions[100] == draft(.pick) && model.canUndo)
         await rig.settle()
         #expect(rig.queue.failure == nil)
         #expect(rig.server.calls("/m/api/decide").count == 2)
@@ -614,8 +614,8 @@ struct CullSessionModelTests {
         #expect(model.feedback == nil)
         model.keep()
         #expect(model.feedback?.kind == .kept && model.feedback?.id == 1)
-        model.keep(stars: 5)
-        #expect(model.feedback?.kind == .hero && model.feedback?.id == 2)
+        model.keep()
+        #expect(model.feedback?.kind == .kept && model.feedback?.id == 2)
         model.reject()
         #expect(model.feedback?.kind == .rejected && model.feedback?.id == 3)
         model.undo()

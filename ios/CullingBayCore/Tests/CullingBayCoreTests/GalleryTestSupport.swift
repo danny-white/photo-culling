@@ -60,12 +60,12 @@ func eventually(_ condition: @Sendable () async -> Bool) async -> Bool {
 func galleryPhoto(
     _ id: Int, date: String? = "2026-10-01", ts: Double? = nil, file: String? = nil, raw: Bool = false,
     place: String? = nil, camera: String? = nil, caption: String? = nil, stars: Int = 0,
-    bytes: Int? = nil
+    bytes: Int? = nil, stack: PhotoStack? = nil
 ) -> Photo {
     Photo(
         id: id, day: "2026/2026-10-01", date: date, ts: ts, file: file ?? "IMG_\(id).JPG",
         bytes: bytes, camera: camera, caption: caption, place: place, stars: stars, picked: false,
-        rejected: false, raw: raw)
+        rejected: false, raw: raw, stack: stack)
 }
 
 /// A Day for grouping tests; only the fields the library uses are set.

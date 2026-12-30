@@ -60,7 +60,7 @@ public final class CullSessionModel {
     /// The last thing the user did, for a haptic: watch `id` and play one per change.
     public struct Feedback: Sendable, Hashable, Identifiable {
         public enum Kind: Sendable, Hashable {
-            case kept, hero, rejected, undone, untagged
+            case kept, rejected, undone, untagged
         }
 
         public let id: Int
@@ -90,7 +90,6 @@ public final class CullSessionModel {
         public let stack: Stack
         public let frame: Frame
         public let status: StackStatus
-        public let stars: Int
         public let isCurrent: Bool
 
         public var id: Int { stack.id }
@@ -523,9 +522,8 @@ public final class CullSessionModel {
             if button == .reject { return verdict == .reject }
             if verdict == .reject { return false }
             switch button {
-            case .hero: return verdict == .hero
             case .keepAll: return kept == stack.frames.count
-            default: return verdict != .hero && (!isBurst || kept < stack.frames.count)
+            default: return !isBurst || kept < stack.frames.count
             }
         }
         let keepPressed: Bool
@@ -536,7 +534,7 @@ public final class CullSessionModel {
             keepPressed = st.isDone && st.verdict != .reject && kept == 1 && board.markOf(frame) == .pick
             choosePressed = pressed(.keep) && !keepPressed
         } else {
-            keepPressed = pressed(.keep) || pressed(.hero)
+            keepPressed = pressed(.keep)
         }
 
         let n = board.stacks.count
@@ -550,14 +548,13 @@ public final class CullSessionModel {
             pressed: CullPressed(
                 reject: pressed(.reject), keepAll: isBurst && pressed(.keepAll), keep: keepPressed,
                 choose: choosePressed),
-            stars: !isBurst && st.isDone && st.verdict != .reject ? board.frameMark(frame)?.stars ?? 0 : 0,
             keepAllLabel: stack.merged.map { "Sources (\($0.sourceCount))" } ?? "Keep all \(stack.frames.count)",
             keepLabel: isBurst ? "Keep this" : "Keep",
             fileLine: ([frame.file] + frame.partners).joined(separator: " + ") + " · \(cursor + 1)/\(n)",
             rawOrMerge: board.rawOrMerge(stack))
     }
 
-    private enum PressedButton { case reject, keepAll, hero, keep }
+    private enum PressedButton { case reject, keepAll, keep }
 
     /// The frame the card shows: the one a tap on the burst's strip chose, else the one it opens on.
     func cardFrame(_ stack: Stack) -> Frame {
@@ -611,7 +608,7 @@ public final class CullSessionModel {
         let all = board.stacks.flatMap(\.frames)
         let mergeLabels = Dictionary(
             board.stacks.compactMap(\.merged).map { ($0.id, $0.label) }, uniquingKeysWith: { first, _ in first })
-        var kept = 0, hero = 0, rejected = 0
+        var kept = 0, rejected = 0
         var unflagged: [CullSummary.Unflagged] = [], sources: [Frame] = []
         var burstRejects: [Frame] = [], mergeRejects: [Frame] = [], outright: [Frame] = []
         for stack in board.stacks {
@@ -620,7 +617,6 @@ public final class CullSessionModel {
                 let decision = board.decisions[frame.id]
                 switch board.frameMark(frame)?.verdict {
                 case .keep: kept += 1
-                case .hero: hero += 1
                 case .reject:
                     rejected += 1
                     // Conflicts have their own review section and must not offer Rescue.
@@ -679,14 +675,7 @@ public final class CullSessionModel {
             }
             let representative = st.frame ?? board.shown(stack)
             guard let shown = picks.first(where: { $0.id == representative.id }) ?? picks.first else { return nil }
-            let label: String?
-            if picks.contains(where: { board.frameMark($0)?.verdict == .hero }) {
-                label = "Hero"
-            } else if stack.frames.count > 1 {
-                label = "\(picks.count) of \(stack.frames.count)"
-            } else {
-                label = nil
-            }
+            let label = stack.frames.count > 1 ? "\(picks.count) of \(stack.frames.count)" : nil
             return CullSummary.Kept(
                 stackIndex: index, frame: shown, label: label,
                 lightroomPicked: stack.frames.contains { board.lrMark($0) == .pick })
@@ -696,7 +685,7 @@ public final class CullSessionModel {
         let sendLabel = unsent > 0 ? "Send \(unsent) to Lightroom" : queued > 0 ? "Waiting for Lightroom"
             : landed > 0 || (decided.isEmpty && board.lrDone > 0) ? "In Lightroom" : "Send to Lightroom"
         return CullSummary(
-            kept: kept, hero: hero, rejected: rejected, unflagged: unflagged.count,
+            kept: kept, rejected: rejected, unflagged: unflagged.count,
             subtitle: isFinished ? "Day finished" : "Rejects so far", isFinished: isFinished,
             daySummary: day?.summary.flatMap { $0.isEmpty ? nil : $0 },
             unsent: unsent, missing: missing, queued: queued, landed: landed, conflicts: conflicts,
@@ -837,9 +826,8 @@ public final class CullSessionModel {
             case .likelyRejects: guard isMarked(stack) else { return nil }
             }
             let frame = board.shown(stack)
-            let stars = st.isDone && st.verdict != .reject ? board.frameMark(frame)?.stars ?? 0 : 0
             return GridTile(
-                stackIndex: index, stack: stack, frame: frame, status: st, stars: stars,
+                stackIndex: index, stack: stack, frame: frame, status: st,
                 isCurrent: index == cursor)
         }
     }
@@ -968,29 +956,23 @@ public final class CullSessionModel {
         guard let merge = currentStack?.merged, merge.kind == "pano" else { return nil }
         let kept = panoramaSources.count
         let saved = merge.sourceCount - kept
-        var note = "Keep or rate saves the panorama"
+        var note = "Keep saves the panorama"
         if kept > 0 { note += " and \(kept) selected RAW\(kept == 1 ? "" : "s")" }
         if saved > 0 { note += " · Saves \(saved) source RAW\(saved == 1 ? "" : "s"), unflagged" }
         return note
     }
 
-    /// Keeps the frame on the card, with `stars` (1 to 5) if given, and moves on. On a burst
+    /// Keeps the frame on the card, and moves on. On a burst
     /// the other frames are rejected with a note naming the kept one.
-    public func keep(stars: Int? = nil) {
+    public func keep() {
         guard isOnCard, let stack = currentStack else { return }
-        keepStack(stack, frame: cardFrame(stack), stars: stars, moving: true)
+        keepStack(stack, frame: cardFrame(stack), moving: true)
     }
 
     /// Keeps `frame` of `stack` (and a panorama's selected sources): the frame on the card, or the
     /// one the day grid shows. The card moves on unless `moving` is false (the day grid).
-    func keepStack(_ stack: Stack, frame: Frame, stars: Int?, moving: Bool) {
-        let sources = panoramaSources(in: stack)
-        var rates: [Int: Int] = [:]
-        for source in sources {
-            if let rating = board.frameMark(source)?.stars, rating > 0 { rates[source.id] = rating }
-        }
-        if let stars, (1...5).contains(stars) { rates[frame.id] = stars }
-        keepFrames(of: stack, [frame] + sources, rates: rates, via: .card, moving: moving)
+    func keepStack(_ stack: Stack, frame: Frame, moving: Bool) {
+        keepFrames(of: stack, [frame] + panoramaSources(in: stack), via: .card, moving: moving)
     }
 
     // MARK: Burst picker
@@ -1030,7 +1012,7 @@ public final class CullSessionModel {
         }
         self.picker = nil
         pickerReturnsToReview = false
-        keepFrames(of: stack, picker.keeps, rates: picker.keepRates, via: .burst)
+        keepFrames(of: stack, picker.keeps, via: .burst)
     }
 
     // MARK: Focus
@@ -1137,13 +1119,11 @@ public final class CullSessionModel {
 
     /// `keepFrames`: keeps `keeps` and rejects the rest of the stack with the burst note. A kept merge
     /// saves its other source RAWs instead: no flag, and a note that tags them in Lightroom.
-    /// `rates` has the stars for a kept frame.
     private func keepFrames(
-        of stack: Stack, _ keeps: [Frame], rates: [Int: Int]?, via: CullVia, moving: Bool = true
+        of stack: Stack, _ keeps: [Frame], via: CullVia, moving: Bool = true
     ) {
-        let rates = rates ?? [:]
         var changes = keeps.map {
-            CullChange(id: $0.id, flag: .pick, stars: rates[$0.id], note: "", via: via)
+            CullChange(id: $0.id, flag: .pick, note: "", via: via)
         }
         let keepIDs = Set(keeps.map(\.id))
         let others = stack.frames.filter { !keepIDs.contains($0.id) }
@@ -1166,7 +1146,7 @@ public final class CullSessionModel {
         changes += others.map { CullChange(id: $0.id, flag: .reject, note: note, via: via) }
         let head = "Kept " + (keeps.count > 1
             ? "\(keeps.count) frames"
-            : CullFormat.stem(keeps[0].file) + (rates[keeps[0].id].map { " " + CullFormat.starText($0) } ?? ""))
+            : CullFormat.stem(keeps[0].file))
         commit(others.isEmpty ? head : head + " · \(others.count) rejected with a note", changes, moving: moving)
     }
 
@@ -1181,8 +1161,7 @@ public final class CullSessionModel {
             label + CullBoard.clashNote(board.lrClashes(changes), board.lrRatedRejects(changes))
                 + (changes.contains { $0.flag == .pick } ? board.overNote : ""),
             offersUndo: true)
-        let hero = changes.contains { $0.flag == .pick && $0.stars == 5 }
-        signal(changes.contains { $0.flag == .pick } ? (hero ? .hero : .kept) : .rejected)
+        signal(changes.contains { $0.flag == .pick } ? .kept : .rejected)
         if moving {
             advance()
         } else {

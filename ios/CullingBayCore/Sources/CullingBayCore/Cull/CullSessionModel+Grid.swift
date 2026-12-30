@@ -52,7 +52,7 @@ extension CullSessionModel {
             rejectStack(stack, moving: false)
         case .keep:
             guard stack.merged != nil || stack.frames.count == 1 else { return }
-            keepStack(stack, frame: board.shown(stack), stars: nil, moving: false)
+            keepStack(stack, frame: board.shown(stack), moving: false)
         case .keepRaw: answerRawOrMerge(.keepRaw, stack, moving: false)
         case .useMerge: answerRawOrMerge(.useMerge, stack, moving: false)
         case .keepBoth: answerRawOrMerge(.keepBoth, stack, moving: false)

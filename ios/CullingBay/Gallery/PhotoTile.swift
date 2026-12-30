@@ -1,8 +1,8 @@
 import CullingBayCore
 import SwiftUI
 
-/// One square thumbnail in a results grid, with its date (when the results span days) and
-/// stars, and a tick while it is selected.
+/// One square thumbnail in a results grid, with its date (when the results span days), what stack
+/// it stands for, and a tick while it is selected.
 struct PhotoTile: View {
     @Environment(AppServices.self) private var services
     let photo: Photo
@@ -29,13 +29,8 @@ struct PhotoTile: View {
                 }
             }
             .overlay(alignment: .bottomTrailing) {
-                if photo.stars > 0 {
-                    Text(GalleryFormat.stars(photo.stars))
-                        .font(.caption2)
-                        .foregroundStyle(Color.yellow)
-                        .shadow(color: .black, radius: 2, y: 1)
-                        .padding(.trailing, 5)
-                        .padding(.bottom, 4)
+                if let stack = photo.stack {
+                    StackBadge(merged: stack.mergedLabel, count: stack.count).padding(3)
                 }
             }
             .overlay {
@@ -64,4 +59,22 @@ struct PhotoTile: View {
     }
 
     private var accessibilityText: String { GalleryFormat.tileDescription(photo) }
+}
+
+/// What a tile stands for: `HDR` or `Pano` for a merge, else how many frames the stack has.
+struct StackBadge: View {
+    let merged: String?
+    let count: Int
+
+    var body: some View {
+        HStack(spacing: 2) {
+            if merged == nil { Image(systemName: "rectangle.stack") }
+            Text(merged ?? "\(count)")
+        }
+        .font(.system(size: 9, weight: .bold))
+        .foregroundStyle(.white)
+        .padding(.horizontal, 5)
+        .padding(.vertical, 2)
+        .background(Color.black.opacity(0.75), in: Capsule())
+    }
 }

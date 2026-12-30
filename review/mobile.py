@@ -1681,6 +1681,16 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
     if prime_search:
         threading.Thread(target=_warm_days_startup, daemon=True, name="days-warm-up").start()
 
+    def tiles_of(day: str, day_stacks: list[dict]) -> dict[str, dict]:
+        """For each frame's path, the stack one Gallery tile stands for: the photo that leads it, its
+        frames in shot order (a merge first), and what they were merged into (hdr, pano or None)."""
+        out = {}
+        for i, s in enumerate(day_stacks):
+            tile = {"key": (day, i), "lead": s["lead"], "frames": [f["id"] for f in s["frames"]],
+                    "merged": s["merged"]["kind"] if s.get("merged") else None}
+            out.update((f["path"], tile) for f in s["frames"])
+        return out
+
     def build_days():
         with perf.stage("days_rebuild"):
             by_day = library_rows()
@@ -1688,12 +1698,14 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
             summary = []
             stack_paths = {}
             merge_at = {}
+            stack_tiles = {}
             for d, rows in by_day.items():
                 st = day_stacks_of(rows)
                 if any(MERGED_DNG.search(r["filename"]) for r in rows):
                     st = stacks.attach_merges(st, day_merges(d))
                 stack_paths[d] = [[f["path"] for f in s["frames"]] for s in st]
                 merge_at[d] = [i for i, s in enumerate(st) if s.get("merged")]
+                stack_tiles.update(tiles_of(d, st))
                 towns = {}
                 for r in rows:
                     if r.get("place"):
@@ -1712,9 +1724,8 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
                     "summary": sums.get(f"{LIBRARY_ROOT}/{d}"),
                 })
             summary.sort(key=lambda x: (x["date"] or "", x["last_ts"]), reverse=True)
-            stack_of = {p: (d, i) for d, sts in stack_paths.items() for i, paths in enumerate(sts) for p in paths}
             save_sweeps()
-            return dict(days=summary, stack_paths=stack_paths, stack_of=stack_of, merge_at=merge_at)
+            return dict(days=summary, stack_paths=stack_paths, stack_tiles=stack_tiles, merge_at=merge_at)
 
     @bp.route("/api/days")
     def api_days():
@@ -2872,20 +2883,26 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
     # writes decisions; Save makes a JPEG for the phone's camera roll.
     def gallery_items(ids: list[int], *, best: bool, bursts: bool) -> list[dict]:
         """Details for photos in the given order. best: only photos you picked or gave 3+
-        stars, in Lightroom or on the phone. bursts: one photo per stack (the first one listed)."""
+        stars, in Lightroom or on the phone. bursts: one photo per stack: its merge, or else the
+        first one listed."""
         if not ids:
             return []
-        stack_of = refresh_days()["stack_of"] if bursts else {}
+        tiles = refresh_days()["stack_tiles"] if bursts else {}
         with perf.stage("details"):
-            return _gallery_items(ids, best=best, stack_of=stack_of)
+            return _gallery_items(ids, best=best, tiles=tiles)
 
-    def _gallery_items(ids: list[int], *, best: bool, stack_of: dict) -> list[dict]:
+    def _gallery_items(ids: list[int], *, best: bool, tiles: dict) -> list[dict]:
         con = db_ro()
         try:
-            q = ",".join("?" * len(ids))
-            rows = {r["rowid"]: dict(r) for r in con.execute(
-                f"SELECT rowid, path, filename, size, capture_ts, camera, lens, caption, place FROM images "
-                f"WHERE rowid IN ({q})", ids)}
+            def load(wanted):
+                return {r["rowid"]: dict(r) for r in con.execute(
+                    f"SELECT rowid, path, filename, size, capture_ts, camera, lens, caption, place FROM images "
+                    f"WHERE rowid IN ({','.join('?' * len(wanted))})", wanted)}
+            rows = load(ids)
+            # A search can match only the source RAWs of a merge, whose tile shows the merge.
+            merges = {t["lead"] for r in rows.values() if (t := tiles.get(r["path"])) and t["merged"]}
+            if merges - rows.keys():
+                rows.update(load(sorted(merges - rows.keys())))
         finally:
             con.close()
         paths = [r["path"] for r in rows.values()]
@@ -2898,29 +2915,39 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
                 f"SELECT path, flag, stars FROM cull_decisions WHERE path IN ({q})", paths)}
         finally:
             con.close()
-        out, seen = [], set()
-        for rid in ids:
+
+        def item(rid, tile):
+            """The photo as the apps get it, or None when Best leaves it out."""
             r = rows.get(rid)
             if not r:
-                continue
+                return None
             pick, rating = lr.get(r["path"], (0, 0))
             flag, stars = phone.get(r["path"], (None, 0))
             stars = max(rating or 0, stars or 0)
             picked = pick == 1 or flag == "pick"
             rejected = pick == -1 or flag == "reject"
             if best and (rejected or not (picked or stars >= 3)):
-                continue
-            stack = stack_of.get(r["path"])
-            if stack:
-                if stack in seen:
-                    continue
-                seen.add(stack)
+                return None
             day = day_of(r["path"])
-            out.append({"id": rid, "day": day, "date": day_date(day) if day else None,
-                        "ts": r["capture_ts"], "file": r["filename"], "bytes": r["size"], "camera": r["camera"],
-                        "lens": r["lens"], "caption": r["caption"], "place": r["place"],
-                        "stars": stars, "picked": picked, "rejected": rejected,
-                        "raw": Path(r["path"]).suffix.lower() in stacks.RAW_EXTENSIONS})
+            return {"id": rid, "day": day, "date": day_date(day) if day else None,
+                    "ts": r["capture_ts"], "file": r["filename"], "bytes": r["size"], "camera": r["camera"],
+                    "lens": r["lens"], "caption": r["caption"], "place": r["place"],
+                    "stars": stars, "picked": picked, "rejected": rejected,
+                    "raw": Path(r["path"]).suffix.lower() in stacks.RAW_EXTENSIONS,
+                    "stack": {"count": len(tile["frames"]), "merged": tile["merged"]}
+                    if tile and len(tile["frames"]) > 1 else None}
+
+        out, seen = [], set()
+        for rid in ids:
+            tile = tiles.get(rows[rid]["path"]) if rid in rows else None
+            if tile and tile["key"] in seen:
+                continue
+            photo = (item(tile["lead"], tile) if tile and tile["merged"] else None) or item(rid, tile)
+            if photo is None:
+                continue
+            if tile:
+                seen.add(tile["key"])
+            out.append(photo)
         return out
 
     # --------------------------------------------------------------- practice
@@ -3083,13 +3110,26 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
         if not rows:
             return jsonify({"error": "no such day"}), 404
         best, bursts = gallery_flags()
-        if bursts:
+        stack = request.args.get("stack", type=int)     # only the frames of the stack this photo is in
+        ids, tiles = [r["rowid"] for r in rows], {}
+        if stack is not None:
+            path = next((r["path"] for r in rows if r["rowid"] == stack), None)
+            if path is None:
+                return jsonify({"error": "no such photo"}), 404
             sts = stacks.attach_merges(opened_day_stacks(day, rows), day_merges(day))
-            leads = {s["lead"] for s in sts}
-            rows = [r for r in rows if r["rowid"] in leads]
-        rows.sort(key=lambda r: (r["capture_ts"] or 0, r["rowid"]))
+            tile = tiles_of(day, sts).get(path)
+            ids = tile["frames"] if tile else [stack]
+            best = False
+        elif bursts:
+            sts = stacks.attach_merges(opened_day_stacks(day, rows), day_merges(day))
+            tiles = tiles_of(day, sts)
+            # the lead first: Best shows another frame only when the lead is not one of the best
+            ids = [i for s in sts for i in [s["lead"], *(f["id"] for f in s["frames"] if f["id"] != s["lead"])]]
+        photos = _gallery_items(ids, best=best, tiles=tiles)
+        if stack is None:   # a stack keeps its own order: the merge, then its frames as shot
+            photos.sort(key=lambda p: (p["ts"] or 0, p["id"]))
         return jsonify({"day": day, "date": day_date(day), "summary": day_summaries().get(f"{LIBRARY_ROOT}/{day}"),
-                        "photos": gallery_items([r["rowid"] for r in rows], best=best, bursts=False)})
+                        "photos": photos})
 
     def photo_path(rowid: int) -> str | None:
         """A photo's path, for a log line about a failure; None if it can't be read."""

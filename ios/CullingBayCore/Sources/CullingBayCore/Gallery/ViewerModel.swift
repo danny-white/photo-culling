@@ -7,13 +7,20 @@ import Observation
 @Observable
 public final class ViewerModel {
     public let photos: [Photo]
-    /// The photo on screen. Always in range when there are photos.
+    /// The grid's photo on screen. Always in range when there are photos.
     public private(set) var index: Int
+    /// The photos of the stack that photo stands for, once `loadFrames` has them; else empty.
+    public private(set) var frames: [Photo] = []
+    /// Which of `frames` is on screen.
+    public private(set) var frameIndex = 0
+    /// Why the frames could not be loaded; nil otherwise.
+    public private(set) var framesError: String?
 
     @ObservationIgnored private let source: FeedModel.Source
     @ObservationIgnored private let timeZone: TimeZone
     @ObservationIgnored private let locale: Locale
     @ObservationIgnored private var direction = 1
+    @ObservationIgnored private var loadedFrames: [Int: [Photo]] = [:]
     @ObservationIgnored private var sourceSizes: [Int: Size] = [:]
 
     /// `index` is clamped into range. `timeZone` and `locale` decide how `whenText` shows the time.
@@ -28,7 +35,11 @@ public final class ViewerModel {
         self.locale = locale
     }
 
-    public var current: Photo? { photos.indices.contains(index) ? photos[index] : nil }
+    /// The grid's photo at `index`, whichever frame of its stack is on screen.
+    public var tile: Photo? { photos.indices.contains(index) ? photos[index] : nil }
+
+    /// The photo on screen: the tile's own, or the frame of its stack picked in the strip.
+    public var current: Photo? { frames.indices.contains(frameIndex) ? frames[frameIndex] : tile }
 
     /// `"3 / 120"`.
     public var counter: String { photos.isEmpty ? "" : "\(index + 1) / \(photos.count)" }
@@ -42,10 +53,10 @@ public final class ViewerModel {
         ].filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
-    /// `"Seattle · SONY ILCE-7RM3 · ★★★"`.
+    /// `"Seattle · SONY ILCE-7RM3"`.
     public var whereText: String {
         guard let photo = current else { return "" }
-        return [town(photo.place), photo.camera, GalleryFormat.stars(photo.stars)]
+        return [town(photo.place), photo.camera]
             .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
@@ -64,14 +75,61 @@ public final class ViewerModel {
         guard delta != 0, photos.indices.contains(target) else { return false }
         direction = delta > 0 ? 1 : -1
         index = target
+        framesError = nil
+        openFrames()
         return true
     }
 
-    /// Photos worth loading now: two ahead in the direction of travel and one behind, in range.
+    /// Photos worth loading now: the frames either side in the stack, then two photos ahead in the
+    /// direction of travel and one behind, in range.
     public var prefetchIDs: [Int] {
-        [index + direction, index + 2 * direction, index - direction]
+        [frameIndex + 1, frameIndex - 1].filter { frames.indices.contains($0) }.map { frames[$0].id }
+            + [index + direction, index + 2 * direction, index - direction]
             .filter { photos.indices.contains($0) }
             .map { photos[$0].id }
+    }
+
+    // MARK: Stack
+
+    /// The stack the grid's photo stands for; nil for a photo on its own.
+    public var stack: PhotoStack? { tile?.stack }
+
+    /// Gets the frames of the tile's stack, if it has one and they are not here yet. The strip opens
+    /// on the tile's own photo. An answer for a photo you have since left is kept for coming back.
+    public func loadFrames(_ fetch: (Photo) async throws -> [Photo]) async {
+        guard let tile, tile.stack != nil, loadedFrames[tile.id] == nil else { return }
+        framesError = nil
+        do {
+            loadedFrames[tile.id] = try await fetch(tile)
+            if self.tile?.id == tile.id { openFrames() }
+        } catch {
+            if !Task.isCancelled, self.tile?.id == tile.id {
+                framesError = "Couldn’t load the other frames: " + CullFormat.errorText(error)
+            }
+        }
+    }
+
+    private func openFrames() {
+        frames = tile.flatMap { loadedFrames[$0.id] } ?? []
+        frameIndex = frames.firstIndex { $0.id == tile?.id } ?? 0
+    }
+
+    /// Shows frame `index` of the stack; the grid position stays.
+    public func showFrame(_ index: Int) {
+        if frames.indices.contains(index) { frameIndex = index }
+    }
+
+    /// `"Frame 2 of 3"`; for a merge `"HDR of 3 photos"` and `"Source 2 of 3"`. Until the frames are
+    /// here, what the stack is: `"3 frames"`.
+    public var frameText: String {
+        guard let stack else { return "" }
+        return frames.isEmpty ? stack.summary : frameLabel(frameIndex)
+    }
+
+    /// What frame `index` of the stack is called.
+    public func frameLabel(_ index: Int) -> String {
+        guard stack?.merged != nil else { return "Frame \(index + 1) of \(frames.count)" }
+        return index == 0 ? stack?.summary ?? "" : "Source \(index) of \(frames.count - 1)"
     }
 
     // MARK: Full-resolution sizes

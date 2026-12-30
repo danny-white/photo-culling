@@ -11,11 +11,6 @@ struct CullFormatTests {
         #expect(CullFormat.stem("trailing.") == "trailing.")
     }
 
-    @Test func starTextRepeatsTheStar() {
-        #expect(CullFormat.starText(3) == "★★★")
-        #expect(CullFormat.starText(0) == "")
-    }
-
     @Test func dayTitleIsTheBritishShortDateOrTheFolder() {
         #expect(CullFormat.dayTitle(date: "2026-10-17", folder: "2026-10-17") == "Sat, 17 Oct 2026")
         #expect(CullFormat.dayTitle(date: "2026-09-01", folder: "x") == "Tue, 1 Sept 2026")
@@ -52,7 +47,7 @@ struct CullBoardTests {
 
     // MARK: lrMark
 
-    @Test func onlyYourOwnLightroomFlagsAndStarsCount() {
+    @Test func onlyYourOwnLightroomFlagsAndRatingsCount() {
         let b = board([])
         #expect(b.lrMark(cullFrame(1, lr: lr(.you, pick: -1))) == .reject)
         #expect(b.lrMark(cullFrame(2, lr: lr(.you, pick: 1))) == .pick)
@@ -63,7 +58,7 @@ struct CullBoardTests {
         #expect(b.lrMark(cullFrame(7)) == nil)
     }
 
-    @Test func aFlagOutranksStarsInTheLightroomMark() {
+    @Test func aFlagOutranksARatingInTheLightroomMark() {
         let both = LightroomState(pick: -1, rating: 4, by: .you, starsBy: .you)
         #expect(board([]).lrMark(cullFrame(1, lr: both)) == .reject)
     }
@@ -75,20 +70,16 @@ struct CullBoardTests {
         let rated = cullFrame(3, lr: lr(.unset, rating: 4, starsBy: .you))
         #expect(b.lrShort(pick) == "Picked in LR")
         #expect(b.lrShort(reject) == "Rejected in LR")
-        #expect(b.lrShort(rated) == "★4 in LR")
+        #expect(b.lrShort(rated) == "Kept in LR")
         #expect(b.lrShort(cullFrame(4)) == "Kept as you set it")
     }
 
     // MARK: status
 
-    @Test func aPickedFrameKeepsTheStackAndFiveStarsMakeItAHero() {
+    @Test func aPickedFrameKeepsTheStack() {
         let kept = cullStack(0, .burst, [cullFrame(1), cullFrame(2)])
-        let b = board([kept], [2: draft(.pick, stars: 3)])
+        let b = board([kept], [2: draft(.pick)])
         #expect(b.status(kept).verdict == .keep && b.status(kept).source == .phone)
-        let hero = board([kept], [1: draft(.reject), 2: draft(.pick, stars: 5)])
-        #expect(hero.status(kept).verdict == .hero)
-        let heroAmongKeeps = board([kept], [1: draft(.pick), 2: draft(.pick, stars: 5)])
-        #expect(heroAmongKeeps.status(kept).verdict == .hero)
     }
 
     @Test func aStackIsRejectedOnlyWhenEveryFrameIs() {
@@ -106,13 +97,13 @@ struct CullBoardTests {
         #expect(status.frame?.id == 2)
     }
 
-    @Test func aStarRatingAloneAlsoMeansYouHaveBeenThroughIt() {
+    @Test func aRatingAloneAlsoMeansYouHaveBeenThroughIt() {
         let stack = cullStack(0, .single, [cullFrame(1, lr: lr(.unset, rating: 2, starsBy: .you))])
         let status = board([stack]).status(stack)
         #expect(status.verdict == .keep && status.source == .lightroom && status.frame?.id == 1)
     }
 
-    @Test func aPickBeatsAStarRatingForTheFrameItNames() {
+    @Test func aPickBeatsARatingForTheFrameItNames() {
         let stack = cullStack(0, .burst, [
             cullFrame(1, lr: lr(.unset, rating: 5, starsBy: .you)), cullFrame(2, lr: lr(.you, pick: 1)),
         ])
@@ -193,18 +184,18 @@ struct CullBoardTests {
     // MARK: frameMark
 
     @Test func frameMarkReadsThePhoneFirstThenLightroom() {
-        let b = board([], [1: draft(.reject), 2: draft(.pick, stars: 5), 3: draft(.pick), 4: draft(.pick, stars: 2)])
-        #expect(b.frameMark(cullFrame(1)) == FrameMark(verdict: .reject, stars: 0))
-        #expect(b.frameMark(cullFrame(2)) == FrameMark(verdict: .hero, stars: 5))
+        let b = board([], [1: draft(.reject), 2: draft(.pick), 3: draft(.pick), 4: draft(.pick)])
+        #expect(b.frameMark(cullFrame(1)) == FrameMark(verdict: .reject))
+        #expect(b.frameMark(cullFrame(2)) == FrameMark(verdict: .keep))
         #expect(b.frameMark(cullFrame(3, lr: lr(.unset, rating: 3, starsBy: .phone)))
-            == FrameMark(verdict: .keep, stars: 3))   // no stars of its own: Lightroom's show
-        #expect(b.frameMark(cullFrame(4)) == FrameMark(verdict: .keep, stars: 2))
+            == FrameMark(verdict: .keep))
+        #expect(b.frameMark(cullFrame(4)) == FrameMark(verdict: .keep))
         #expect(b.frameMark(cullFrame(5, lr: lr(.you, pick: -1)))
-            == FrameMark(verdict: .reject, stars: 0, fromLightroom: true))
+            == FrameMark(verdict: .reject, fromLightroom: true))
         #expect(b.frameMark(cullFrame(6, lr: lr(.you, pick: 1, rating: 2)))
-            == FrameMark(verdict: .keep, stars: 2, fromLightroom: true))
+            == FrameMark(verdict: .keep, fromLightroom: true))
         #expect(b.frameMark(cullFrame(7, lr: lr(.unset, rating: 4, starsBy: .you)))
-            == FrameMark(verdict: .keep, stars: 4, fromLightroom: true))
+            == FrameMark(verdict: .keep, fromLightroom: true))
         #expect(b.frameMark(cullFrame(8)) == nil)
     }
 
@@ -217,7 +208,7 @@ struct CullBoardTests {
         ])
         let b = board([stack])
         let rejectAll = stack.frames.map { CullChange(id: $0.id, flag: .reject, via: .card) }
-        #expect(b.lrClashes(rejectAll) == 1)          // the pick; the reject agrees; stars are not a flag
+        #expect(b.lrClashes(rejectAll) == 1)          // the pick; the reject agrees; a rating is not a flag
         #expect(b.lrRatedRejects(rejectAll) == 1)
         let keepAll = stack.frames.map { CullChange(id: $0.id, flag: .pick, via: .card) }
         #expect(b.lrClashes(keepAll) == 1)            // the reject
@@ -230,10 +221,10 @@ struct CullBoardTests {
         #expect(CullBoard.clashNote(0, 0) == "")
         #expect(CullBoard.clashNote(1, 0) == " · Lightroom keeps your own flag on it")
         #expect(CullBoard.clashNote(3, 0) == " · Lightroom keeps your own flag on 3 of them")
-        #expect(CullBoard.clashNote(0, 1) == " · it had your stars in Lightroom")
-        #expect(CullBoard.clashNote(0, 2) == " · 2 had your stars in Lightroom")
+        #expect(CullBoard.clashNote(0, 1) == " · you had kept it in Lightroom")
+        #expect(CullBoard.clashNote(0, 2) == " · you had kept 2 of them in Lightroom")
         #expect(CullBoard.clashNote(2, 1)
-            == " · Lightroom keeps your own flag on 2 of them · it had your stars in Lightroom")
+            == " · Lightroom keeps your own flag on 2 of them · you had kept it in Lightroom")
     }
 
     @Test func overNoteAppearsOnlyPastTheBudget() {
@@ -249,12 +240,9 @@ struct CullBoardTests {
     @Test func theStatusLineOfASingle() {
         let stack = cullStack(0, .single, [cullFrame(1)])
         #expect(board([stack]).statusLine(stack) == nil)
-        #expect(board([stack], [1: draft(.pick)]).statusLine(stack) == CullStatusLine(text: "Kept", verdict: .keep, stars: 0))
-        #expect(board([stack], [1: draft(.pick, stars: 5)]).statusLine(stack)
-            == CullStatusLine(text: "Hero", verdict: .hero, stars: 5))
-        #expect(board([stack], [1: draft(.pick, stars: 3)]).statusLine(stack)?.stars == 3)
+        #expect(board([stack], [1: draft(.pick)]).statusLine(stack) == CullStatusLine(text: "Kept", verdict: .keep))
         #expect(board([stack], [1: draft(.reject)]).statusLine(stack)
-            == CullStatusLine(text: "Rejected", verdict: .reject, stars: 0))
+            == CullStatusLine(text: "Rejected", verdict: .reject))
     }
 
     @Test func theStatusLineOfABurst() {
@@ -281,7 +269,7 @@ struct CullBoardTests {
 
     @Test func theStatusLineOfAStackFlaggedInLightroom() {
         let picked = cullStack(0, .single, [cullFrame(1, lr: lr(.you, pick: 1, rating: 3))])
-        #expect(board([picked]).statusLine(picked) == CullStatusLine(text: "Kept · LR", verdict: .keep, stars: 3))
+        #expect(board([picked]).statusLine(picked) == CullStatusLine(text: "Kept · LR", verdict: .keep))
         let rated = cullStack(1, .single, [cullFrame(2, lr: lr(.unset, rating: 2, starsBy: .you))])
         #expect(board([rated]).statusLine(rated)?.text == "Kept · LR")
         let rejected = cullStack(2, .burst, [cullFrame(3, lr: lr(.you, pick: -1)), cullFrame(4, lr: lr(.you, pick: -1))])

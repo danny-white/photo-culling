@@ -31,7 +31,7 @@
   <nav class="row yearbar" id="yearbar" aria-label="Jump to a year" hidden></nav>
   <div class="row filters" id="filters" hidden>
     <div class="title" id="title"></div>
-    <button class="chip" id="f-best" aria-pressed="false">★ Best</button>
+    <button class="chip" id="f-best" aria-pressed="false" title="Picked, or rated 3 or more in Lightroom">Best</button>
     <button class="chip" id="f-bursts" aria-pressed="true">1 per burst</button>
     <button class="chip" id="f-select" aria-pressed="false">Select</button>
   </div>
@@ -58,6 +58,7 @@
   </div>
   <div class="vbottom chrome" role="complementary" aria-label="Photo details">
     <div class="meta"><b id="v-when"></b><span id="v-where"></span></div>
+    <div class="vstack" id="v-stack" hidden><small id="v-frame" role="status"></small><div class="frames" id="v-frames"></div></div>
     <div class="cap" id="v-cap"></div>
     <div class="vbtns">
       <button class="vbtn" id="v-info" title="Details (I)">

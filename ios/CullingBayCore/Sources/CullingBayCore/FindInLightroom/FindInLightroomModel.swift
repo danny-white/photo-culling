@@ -160,14 +160,13 @@ public struct FindInLightroomModel: Sendable, Hashable {
         }
     }
 
-    /// `"Picked ★3"` and similar facts, only those Lightroom reported. Cloud is not one of them.
+    /// `"Picked"`, `"In Smart Picked"` and similar facts, only those Lightroom reported. Cloud is not one of them.
     public var facts: [String] {
         guard let lr = result?.lightroom, lr.catalog == "in" else { return [] }
         var out: [String] = []
         if let pick = lr.pick {
             out.append(pick == 1 ? "Picked" : pick == -1 ? "Rejected" : "Not flagged")
         }
-        if let rating = lr.rating, rating > 0 { out.append(CullFormat.starText(rating)) }
         if lr.inSmart == true { out.append("In Smart Picked") }
         if let inPicked = lr.inPicked { out.append(inPicked ? "In Picked" : "Not in Picked") }
         let n = lr.virtualCopies.count

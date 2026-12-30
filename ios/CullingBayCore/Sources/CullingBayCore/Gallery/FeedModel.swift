@@ -189,7 +189,7 @@ public final class FeedModel {
 
     /// What to show in place of an empty grid.
     public var emptyMessage: String {
-        if best { return "Nothing you picked or rated 3★ or more. Turn off ★ Best to see everything." }
+        if best { return "Nothing you picked, or rated 3 or more in Lightroom. Turn off Best to see everything." }
         if case .group = source { return "Nothing is left in this group. Its faces have been named or hidden." }
         return "No photos found."
     }

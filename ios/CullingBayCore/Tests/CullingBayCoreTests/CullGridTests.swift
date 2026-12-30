@@ -21,7 +21,7 @@ struct CullGridTests {
             Stack(id: 2, kind: .bracket, lead: 99,
                   frames: [Frame(id: 99, file: merged.file, isMerged: true), cullFrame(20), cullFrame(21)], merged: merged),
             cullStack(3, .single, [cullFrame(30)]),
-            cullStack(4, .single, [cullFrame(40, decision: draft(.pick, stars: 3))]),
+            cullStack(4, .single, [cullFrame(40, decision: draft(.pick))]),
         ])
     }
 

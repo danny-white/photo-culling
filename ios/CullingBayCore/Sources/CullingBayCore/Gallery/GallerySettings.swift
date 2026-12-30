@@ -13,7 +13,7 @@ public enum GalleryDefaults {
 /// `hasOpenState` true.
 @MainActor
 public protocol GallerySettings: AnyObject {
-    /// The Best filter ("★ Best").
+    /// The Best filter ("Best").
     var best: Bool { get set }
     /// The "1 per burst" filter.
     var bursts: Bool { get set }

@@ -55,11 +55,6 @@ public enum CullFormat {
         return String(file[..<dot])
     }
 
-    /// `starText`: `"★★★"`, empty for 0.
-    public static func starText(_ n: Int) -> String {
-        n > 0 ? String(repeating: "★", count: n) : ""
-    }
-
     /// `dayTitle`: `"Sat, 17 Oct 2026"` for a dated day, else the folder name.
     public static func dayTitle(date: String?, folder: String) -> String {
         guard let date, let parts = parseISODate(date), let year = parts.year, let month = parts.month,

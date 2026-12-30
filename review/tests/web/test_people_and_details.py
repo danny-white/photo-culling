@@ -39,8 +39,9 @@ class Details(BrowserCase):
         page.wait_for_selector(".cb-drawer .cb-sum")
         text = self.text(".cb-drawer")
         for part in ("1/250 s · f/2.8 · ISO 12,800 · 70 mm", "9:16:04", "UTC−7", "−1 EV", "10.50000, −20.25000", "Testville",
-                     "In your Picked album", "★★★★", "1 virtual copy", "2 min ago"):
+                     "In your Picked album", "1 virtual copy", "2 min ago"):
             self.assertIn(part, text)
+        self.assertNotIn("★", text, "ratings stay in Lightroom")
         self.assertNotIn("Metering", text, "what the file lacks isn't listed")
         self.assertFalse(page.is_visible("[data-people]"), "no faces, no People section")
         before = self.cursor()

@@ -63,7 +63,7 @@ struct CullPickerModelTests {
     @Test func comingBackToADecidedBigBurstTicksTheFramesThatWereKept() async throws {
         let decisions: [Int: Decision] = [
             101: draft(.reject, note: "n"), 102: draft(.pick), 103: draft(.reject, note: "n"),
-            104: draft(.reject, note: "n"), 105: draft(.pick, stars: 4), 106: draft(.reject, note: "n"),
+            104: draft(.reject, note: "n"), 105: draft(.pick), 106: draft(.reject, note: "n"),
             107: draft(.reject, note: "n"),
         ]
         let (model, _) = await open(day(7, decisions: decisions))
@@ -71,7 +71,6 @@ struct CullPickerModelTests {
         model.openPicker()
         let p = try picker(model)
         #expect(p.selected == [102, 105])
-        #expect(p.rates == [105: 4])
         #expect(p.keeps.map(\.id) == [102, 105])
         #expect(p.keepLabel == "Keep 2 · reject 5")
     }
@@ -99,7 +98,7 @@ struct CullPickerModelTests {
 
     @Test func comingBackToADecidedBurstTicksTheFramesThatWereKept() async throws {
         let decisions = [
-            101: draft(.reject, note: "n"), 102: draft(.pick, stars: 3), 103: draft(.reject, note: "n"),
+            101: draft(.reject, note: "n"), 102: draft(.pick), 103: draft(.reject, note: "n"),
             104: draft(.pick), 105: draft(.reject, note: "n"),
         ]
         let (model, _) = await open(day(5, decisions: decisions))
@@ -109,7 +108,6 @@ struct CullPickerModelTests {
         let p = try picker(model)
         #expect(p.selected == [102, 104])
         #expect(p.viewIndex == 0)                                          // the lead (101) is the first here
-        #expect(p.rates == [102: 3])                                       // the star row shows 3, so a keep saves 3
         #expect(p.keeps.map(\.id) == [102, 104])
         model.closePicker()
         model.openPicker(fromStart: false)
@@ -121,7 +119,6 @@ struct CullPickerModelTests {
         model.openPicker()
         let p = try picker(model)
         p.tick()
-        p.rate(stars: 4)
         model.closePicker()
         #expect(model.screen == .cards && model.picker == nil && model.cursor == 0)
         #expect(model.decisions.isEmpty && !model.canUndo)
@@ -192,24 +189,6 @@ struct CullPickerModelTests {
         #expect(p.selected == [101])
     }
 
-    @Test func aStarRatesTheFrameOnShowAndTicksIt() async throws {
-        let (model, _) = await open(day(3))
-        model.openPicker()
-        let p = try picker(model)
-        p.step(1)
-        #expect(p.viewedStars == 0)
-        p.rate(stars: 4)
-        #expect(p.rates == [102: 4] && p.selected == [102] && p.viewedStars == 4)
-        p.rate(stars: 2)
-        #expect(p.rates == [102: 2])
-        p.rate(stars: 0)
-        p.rate(stars: 6)
-        #expect(p.rates == [102: 2])                                        // not ratings
-        p.tick()                                                            // unticking leaves the rating but not the keep
-        #expect(p.selected.isEmpty && p.keeps.isEmpty)
-        #expect(p.keepRates == [102: 2])
-    }
-
     @Test func theKeepButtonSaysWhatItWillDo() async throws {
         let (model, _) = await open(day(5))
         model.openPicker()
@@ -222,19 +201,19 @@ struct CullPickerModelTests {
 
     // MARK: Keeping
 
-    @Test func keepingTickedFramesSavesPicksWithStarsAndRejectsTheRestWithTheNoteByBurst() async throws {
+    @Test func keepingTickedFramesSavesPicksAndRejectsTheRestWithTheNoteByBurst() async throws {
         let (model, rig) = await open(day(5))
         model.openPicker()
         let p = try picker(model)
-        p.step(3); p.tick()                                                 // B104, no stars
-        p.show(0); p.rate(stars: 5)                                         // B101 hero
+        p.step(3); p.tick()                                                 // B104
+        p.show(0); p.tick()                                                 // B101
         model.keepPicked()
         let note = "Burst reject · kept B101, B104"
-        #expect(model.decisions[101] == draft(.pick, stars: 5))
+        #expect(model.decisions[101] == draft(.pick))
         #expect(model.decisions[104] == draft(.pick))
         #expect([102, 103, 105].allSatisfy { model.decisions[$0] == draft(.reject, note: note) })
         #expect(model.toast?.text == "Kept 2 frames · 3 rejected with a note" && model.toast?.offersUndo == true)
-        #expect(model.feedback?.kind == .hero)
+        #expect(model.feedback?.kind == .kept)
         #expect(model.screen == .cards && model.picker == nil && model.cursor == 1)   // on to the single
         await rig.settle()
         let call = try #require(decided(rig).first)
@@ -242,20 +221,20 @@ struct CullPickerModelTests {
         let changes = sentChanges(call)
         #expect(changes.map { $0["id"] as? Int } == [101, 104, 102, 103, 105])   // keepers in shot order, then the rest
         #expect(changes.map { $0["flag"] as? String } == ["pick", "pick", "reject", "reject", "reject"])
-        #expect(changes[0]["stars"] as? Int == 5 && changes[1]["stars"] == nil)
+        #expect(changes.allSatisfy { $0["stars"] == nil })
         #expect(changes.prefix(2).allSatisfy { $0["note"] as? String == "" })
-        #expect(changes.suffix(3).allSatisfy { $0["note"] as? String == note && $0["stars"] == nil })
+        #expect(changes.suffix(3).allSatisfy { $0["note"] as? String == note })
         #expect(changes.allSatisfy { $0["via"] as? String == "burst" })
     }
 
-    @Test func keepingOneRatedFrameNamesItAndItsStarsInTheLabel() async throws {
+    @Test func keepingOneFrameNamesItInTheLabel() async throws {
         let (model, rig) = await open(day(3))
         model.openPicker()
         let p = try picker(model)
         p.step(2)
-        p.rate(stars: 3)
+        p.tick()
         model.keepPicked()
-        #expect(model.toast?.text == "Kept B103 ★★★ · 2 rejected with a note")
+        #expect(model.toast?.text == "Kept B103 · 2 rejected with a note")
         #expect(model.feedback?.kind == .kept)
         await rig.settle()
         #expect(decided(rig).count == 1)
@@ -295,24 +274,6 @@ struct CullPickerModelTests {
             model.keepPicked()
             #expect(model.toast?.text == (i == 0 ? "Kept B1 · 1 rejected with a note" : "Kept B11 · 1 rejected with a note · 1 over this shoot’s 1"))
         }
-    }
-
-    @Test func reKeepingARatedFrameKeepsItsStars() async throws {
-        let decisions: [Int: Decision] = [
-            101: draft(.pick, stars: 4), 102: draft(.reject, note: "x"), 103: draft(.reject, note: "x"),
-        ]
-        let (model, rig) = await open(day(3, decisions: decisions))
-        model.go(-1)
-        model.openPicker(fromStart: false)
-        let p = try picker(model)
-        #expect(p.viewedStars == 4)
-        p.step(1); p.tick()                                                 // add B102 as well
-        model.keepPicked()
-        #expect(model.decisions[101] == draft(.pick, stars: 4))
-        #expect(model.decisions[102] == draft(.pick))
-        #expect(model.decisions[103]?.flag == .reject)
-        await rig.settle()
-        #expect(sentChanges(decided(rig)[0])[0]["stars"] as? Int == 4)
     }
 
     @Test func nothingTickedCannotBeKept() async throws {
@@ -374,20 +335,20 @@ struct CullPickerModelTests {
         let (model, rig) = await open(day(5))
         model.openPicker()
         let p = try picker(model)
-        p.step(1); p.rate(stars: 2)
+        p.step(1); p.tick()
         model.keepPicked()
         #expect(model.cursor == 1 && model.canUndo)
         model.undo()
         #expect(model.decisions.isEmpty)
         #expect(model.cursor == 0 && model.screen == .cards && model.picker == nil)
-        #expect(model.toast?.text == "Undone: Kept B102 ★★ · 4 rejected with a note")
+        #expect(model.toast?.text == "Undone: Kept B102 · 4 rejected with a note")
         #expect(model.feedback?.kind == .undone)
         await rig.settle()
         #expect(rig.server.calls("/m/api/undo").first?.json["action_id"] as? String == "A-1")
     }
 
     @Test func undoAfterAKeepFromAReopenedBurstPutsBackWhatItHad() async throws {
-        let decisions: [Int: Decision] = [101: draft(.pick, stars: 2), 102: draft(.reject, note: "x"), 103: draft(.reject, note: "x")]
+        let decisions: [Int: Decision] = [101: draft(.pick), 102: draft(.reject, note: "x"), 103: draft(.reject, note: "x")]
         let (model, _) = await open(day(3, decisions: decisions))
         model.go(-1)
         model.openPicker()
@@ -397,7 +358,7 @@ struct CullPickerModelTests {
         #expect(model.decisions[103]?.flag == .pick)
         model.undo()
         #expect(model.decisions[103] == draft(.reject, note: "x"))
-        #expect(model.decisions[101] == draft(.pick, stars: 2))
+        #expect(model.decisions[101] == draft(.pick))
     }
 
     // MARK: The card

@@ -129,7 +129,7 @@ struct FeedModelTests {
         let normal = makeModel(.search("x"), transport: transport([]))
         #expect(normal.emptyMessage == "No photos found.")
         let best = makeModel(.search("x"), transport: transport([]), settings: InMemoryGallerySettings(best: true))
-        #expect(best.emptyMessage == "Nothing you picked or rated 3★ or more. Turn off ★ Best to see everything.")
+        #expect(best.emptyMessage == "Nothing you picked, or rated 3 or more in Lightroom. Turn off Best to see everything.")
     }
 
     @Test func onlyADayHidesTheDatesOnItsTiles() {

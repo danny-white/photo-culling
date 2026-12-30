@@ -51,7 +51,10 @@ struct ViewerView: View {
         }
         .preferredColorScheme(.dark)
         .statusBarHidden(!showsInfo)
-        .task(id: viewer.index) { await prefetch() }
+        .task(id: viewer.current?.id) { await prefetch() }
+        .task(id: viewer.index) { [client = services.client] in
+            await viewer.loadFrames { try await client.stackFrames(of: $0) }
+        }
         .sheet(item: $export) { launch in
             ExportSheet(launch: launch)
         }
@@ -127,6 +130,7 @@ struct ViewerView: View {
     private var bottomBar: some View {
         VStack(alignment: .leading, spacing: 6) {
             saveNotice.padding(.bottom, 2)
+            if viewer.stack != nil { frameStrip }
             Text(viewer.whenText).font(.subheadline.weight(.bold))
             if !viewer.whereText.isEmpty {
                 Text(viewer.whereText).font(.footnote).opacity(0.85)
@@ -183,6 +187,66 @@ struct ViewerView: View {
             LinearGradient(colors: [.clear, .black.opacity(0.7)], startPoint: .top, endPoint: .bottom)
                 .ignoresSafeArea()
                 .allowsHitTesting(false))
+    }
+
+    // MARK: Stack
+
+    /// The frames of the stack the photo stands for, the one on screen outlined. A tap shows a frame,
+    /// and Save, Share, Similar and Details then act on it. The row keeps its height while it loads.
+    private var frameStrip: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(viewer.framesError ?? viewer.frameText)
+                .font(.footnote.weight(.semibold))
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyHStack(spacing: 5) {
+                        ForEach(Array(viewer.frames.enumerated()), id: \.element.id) { index, frame in
+                            frameThumb(frame, at: index)
+                        }
+                    }
+                    .padding(.horizontal, 2)
+                }
+                .onChange(of: viewer.frames) { _, _ in centerFrame(proxy, animated: false) }
+                .onChange(of: viewer.frameIndex) { _, _ in centerFrame(proxy, animated: true) }
+            }
+            .frame(height: 48)
+        }
+        .padding(.bottom, 2)
+    }
+
+    private func frameThumb(_ frame: Photo, at index: Int) -> some View {
+        let isShown = index == viewer.frameIndex
+        return Button { viewer.showFrame(index) } label: {
+            RemoteImage(url: services.client.imageURL(id: frame.id, size: .thumb))
+                .frame(width: 63, height: 42)
+                .clipShape(RoundedRectangle(cornerRadius: 4))
+                .overlay(alignment: .bottomLeading) {
+                    if index == 0, let merged = viewer.stack?.mergedLabel {
+                        StackBadge(merged: merged, count: 0).padding(2)
+                    }
+                }
+                .overlay {
+                    RoundedRectangle(cornerRadius: 4)
+                        .strokeBorder(isShown ? Color.white : Color.white.opacity(0.25), lineWidth: isShown ? 2.5 : 0.5)
+                }
+                .frame(height: 48)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .id(frame.id)
+        .accessibilityLabel(viewer.frameLabel(index))
+        .accessibilityAddTraits(isShown ? .isSelected : [])
+    }
+
+    private func centerFrame(_ proxy: ScrollViewProxy, animated: Bool) {
+        guard let id = viewer.current?.id else { return }
+        if animated {
+            withAnimation(.easeOut(duration: 0.15)) { proxy.scrollTo(id, anchor: .center) }
+        } else {
+            proxy.scrollTo(id, anchor: .center)
+        }
     }
 
     // MARK: Save

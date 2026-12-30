@@ -101,7 +101,7 @@ struct CullPickerView: View {
 
 // MARK: Filmstrip
 
-/// The big frame to swipe through, the thumbnails with their ticks, and the star row.
+/// The big frame to swipe through, and the thumbnails with their ticks.
 private struct CullStripPicker: View {
     @Environment(AppServices.self) private var services
     let session: CullSessionModel
@@ -111,7 +111,6 @@ private struct CullStripPicker: View {
         VStack(spacing: 0) {
             CullStripMain(session: session, picker: picker)
             thumbnails
-            stars
         }
         .task(id: picker.viewIndex) { await prefetchNeighbours() }
     }
@@ -201,35 +200,6 @@ private struct CullStripPicker: View {
             [ticked ? "Kept" : nil, onlyOnPhone ? "on this phone, not saved to the PC yet" : nil]
                 .compactMap { $0 }.joined(separator: ", "))
         .accessibilityAddTraits(isCurrent ? .isSelected : [])
-    }
-
-    // MARK: Stars
-
-    /// Rates the frame on the big picture, and ticks it.
-    private var stars: some View {
-        HStack(spacing: 6) {
-            ForEach(1...5, id: \.self) { stars in
-                Button {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                    picker.rate(stars: stars)
-                } label: {
-                    Image(systemName: "star.fill")
-                        .font(.body)
-                        .foregroundStyle(stars <= picker.viewedStars ? Color.yellow : Color.secondary)
-                        .frame(maxWidth: .infinity, minHeight: 44)
-                        .background(CullStyle.panel, in: RoundedRectangle(cornerRadius: 10))
-                        .contentShape(RoundedRectangle(cornerRadius: 10))
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(stars == 1 ? "1 star" : "\(stars) stars")
-                .accessibilityHint("Rates this frame and keeps it")
-                .accessibilityAddTraits(stars <= picker.viewedStars ? .isSelected : [])
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.bottom, 8)
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("Rate this frame")
     }
 
     // MARK: Prefetch
@@ -464,12 +434,12 @@ private struct CullStripPhoto: View {
     }
 }
 
-/// A frame's mark as a pill: `Kept ★★★`, `Hero`, `Rejected`, `Kept · LR`.
+/// A frame's mark as a pill: `Kept`, `Rejected`, `Kept · LR`.
 struct CullMarkPill: View {
     let mark: FrameMark
 
     var body: some View {
-        Text(mark.text + (mark.stars > 0 ? " " + CullFormat.starText(mark.stars) : ""))
+        Text(mark.text)
             .font(.caption2.weight(.bold))
             .foregroundStyle(mark.verdict == .reject ? Color.white : Color.black)
             .padding(.horizontal, 8)

@@ -83,7 +83,7 @@ that card; holding one (0.2 s) shows it large over the card with its file name a
 nothing. On a burst the row is the **frame strip** (all frames): a tap shows that frame on the card
 (`CullSessionModel.showFrame`, undone by moving or deciding). Buttons: Reject, Undo, 1:1 (Sources on a merge,
 Choose on a burst, Keep all instead where a bracket or pano is suggested) and Keep, or Keep this on a burst, which
-keeps the frame on the card and rejects the others. A long press on Keep offers 1 to 5 stars. The 1:1 check keeps
+keeps the frame on the card and rejects the others. There are no stars: rate in Lightroom (DAN-570). The 1:1 check keeps
 the same way from a card, and from the picker ticks the frame on screen. The picker has Keep all.
 
 ## New merges
@@ -145,7 +145,7 @@ An optional pass over the day's lowest-scored stacks (DAN-480), the port of the 
 | Prep (PC) | Server contract and ETags (`review/API.md`), `CullingBayCore` on Linux | done 2026-10-17 (110 tests) |
 | 0 · Build loop | First LiDAR app build as a trial; Culling Bay shell builds over SSH; unsigned .ipa installs via Danny's re-signing | written, not yet compiled |
 | 1 · Gallery | Search, Best, 1 per burst, grid, viewer with full-res zoom, Similar, day, Save (JPEG / RAW) and share | written, not yet compiled |
-| 2 · Cull core | Days, card, stars, keep/reject, undo, Send, receipts, haptics, keep-awake | contract and client ready (156 tests) |
+| 2 · Cull core | Days, card, keep/reject, undo, Send, receipts, haptics, keep-awake | contract and client ready (156 tests) |
 | 3 · Bursts & focus | Picker (filmstrip up to 6 frames, knock-out grid above), 1:1 focus check from the RAW, linked zoom, swipe up and Choose open the picker | written, compiles on the Mac, not yet on a phone |
 | 4 · Finishing & extras | Review, budget, rescue, start over, widget, App Intents, Spotlight | |
 | 5 · People | People tab: name unnamed face groups, person screens over the Gallery's results, review suggestions, fix faces, the (i) sheet's People section (`review/PEOPLE.md`, DAN-142) | compiles on the Mac and runs in the simulator against the sandbox server; not on a phone yet (1079 core tests) |

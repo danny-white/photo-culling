@@ -46,7 +46,7 @@ public struct CullRawOrMerge: Sendable, Hashable {
     public let sourceCount: Int
     /// `HDR` or `Pano`.
     public let kind: String
-    /// `Picked in Lightroom`, or `★3 in Lightroom` for a rating.
+    /// `Picked in Lightroom`, or `Kept in Lightroom` for a rating.
     public let rawNote: String
     /// `From 3 RAWs · not decided`.
     public let mergeNote: String
@@ -64,7 +64,7 @@ public struct CullRawOrMerge: Sendable, Hashable {
 public struct CullPressed: Sendable, Hashable {
     public let reject: Bool
     public let keepAll: Bool
-    /// Keep on a single card, which also shows pressed for a hero; Keep this on a burst card
+    /// Keep on a single card; Keep this on a burst card
     /// when the frame on the card is the only one kept.
     public let keep: Bool
     /// Choose on a burst card whose decision is some other selection than Keep this or Keep all.
@@ -98,11 +98,10 @@ public struct CullSceneItem: Sendable, Hashable, Identifiable {
 
     public var id: Int { stack.id }
 
-    /// `Kept`, `Hero`, `Rejected` or `Not decided`, with ` · LR` for Lightroom's own.
+    /// `Kept`, `Rejected` or `Not decided`, with ` · LR` for Lightroom's own.
     public var verdictText: String {
         let word = switch verdict {
         case .keep: "Kept"
-        case .hero: "Hero"
         case .reject: "Rejected"
         case nil: "Not decided"
         }
@@ -151,8 +150,6 @@ public struct CullCard: Sendable, Hashable {
     /// The strip under a single or merged card: its scene. Empty for a burst.
     public let scene: [CullSceneItem]
     public let pressed: CullPressed
-    /// Stars lit on the star row of a single card (a burst has none).
-    public let stars: Int
     /// The secondary stack action, Keep all or Sources.
     public let keepAllLabel: String
     /// `Keep this` on a burst card, `Keep` on a single.
@@ -171,15 +168,14 @@ public struct CullSummary: Sendable, Hashable {
     /// A frame of the day and what the Lightroom label under it says.
     public struct Won: Sendable, Hashable, Identifiable {
         public let frame: Frame
-        /// `Picked in LR`, `Rejected in LR`, `★3 in LR`, or `Kept as you set it`.
+        /// `Picked in LR`, `Rejected in LR`, `Kept in LR`, or `Kept as you set it`.
         public let label: String
 
         public var id: Int { frame.id }
     }
 
-    /// Frames kept, hero (5 stars), rejected, and unflagged across both apps.
+    /// Frames kept, rejected, and unflagged across both apps.
     public let kept: Int
-    public let hero: Int
     public let rejected: Int
     public let unflagged: Int
     /// `Day finished`, or `Rejects so far` while stacks are open.
@@ -211,7 +207,7 @@ public struct CullSummary: Sendable, Hashable {
         public let stackIndex: Int
         /// The frame to show: the pick that represents the stack.
         public let frame: Frame
-        /// `Hero`, `2 of 6` for a burst; nil for a single.
+        /// `2 of 6` for a burst; nil for a single.
         public let label: String?
         /// A frame of the stack is picked in Lightroom by you, so dropping the stack here would
         /// change nothing there: Lightroom's flag wins.

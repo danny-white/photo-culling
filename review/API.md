@@ -58,12 +58,17 @@ attached to their stack in this list too, as in `GET /m/api/day/<day>`, so `stac
 
 All three return photos in display order, plus the query's facts. `?best=1` keeps only photos
 picked or rated 3★+ (Lightroom or phone) and not rejected. `?bursts=1` (the default) keeps one
-photo per stack; `bursts=0` returns every frame.
+photo per stack; `bursts=0` returns every frame. That one photo is the stack's merge when it has one, even when a
+search matched only a source RAW; otherwise the best match in a search and the sharpest frame on a day. With
+`best=1` it is a frame that passes Best, so a burst whose pick is not its sharpest frame still shows.
 
 - `GET /m/api/gallery/search?q=<text>` → `{query, total, signals, notes, photos: [Photo]}`
   (best match first; `total` counts every match before Best and bursts; at most 600 ranked)
 - `GET /m/api/gallery/like/<id>` → `{total, signals, notes, photos: [Photo]}` (most similar first; 404 for an unknown id)
 - `GET /m/api/gallery/day/<day>` → `{day, date?, summary?, photos: [Photo]}` (time order; 404 for an unknown day)
+- `GET /m/api/gallery/day/<day>?stack=<id>` → the same body with only the frames of the stack photo `id` is in: its
+  merge first, then the frames in shot order (404 when the photo is not in that day). The viewer's strip uses it.
+  `best` and `bursts` are ignored.
 
 `signals` lists what matched: `words`, `captions`, `pictures`, `dates`, `people`. `notes` are sentences to
 show when part of search is unavailable.
@@ -94,6 +99,7 @@ Photo:
 | `stars` | int | 0–5, the higher of Lightroom and phone |
 | `picked`, `rejected` | bool | Lightroom or phone flag |
 | `raw` | bool | The original is a RAW (ARW, NEF, CR2, CR3, DNG, ...) |
+| `stack` | `{count, merged}?` | The stack this photo stands for: how many frames `?stack=<id>` lists (a merge counts as one) and `merged`, `hdr`, `pano` or null. Null for a photo on its own, and wherever every frame is listed (`bursts=0`). Older servers omit it. |
 
 ## People
 
@@ -424,7 +430,7 @@ Database ids and cursors are signed 64-bit integers. Booleans do not count as in
 |---|---|
 | `action_id` | A unique non-empty string of up to 200 characters (the web app uses time plus 12 random bytes in hex). Keep it: it is what `undo` takes. |
 | `day` | Non-empty day id string; every change must be a frame of that day |
-| `label` | String of up to 500 characters kept with the action; `""` if omitted or null. The web app puts the toast text, e.g. `Kept DSC05050 ★3 · 1 rejected with a note`. Nothing reads it back. |
+| `label` | String of up to 500 characters kept with the action; `""` if omitted or null. The web app puts the toast text, e.g. `Kept DSC05050 · 1 rejected with a note`. Nothing reads it back. |
 | `changes` | List of 1 to 500 objects |
 | `changes[].id` | A frame `id` (or a `partner_ids` entry). Required, an int. |
 | `changes[].flag` | `pick`, `reject` or `none` (`none` takes a flag back off) |

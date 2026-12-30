@@ -163,7 +163,7 @@ class Precull(BrowserCase):
 
     def test_partial_day(self):
         self.fixture(False)
-        self.assertFalse(self.page.query_selector('.pc-tools,.pc-suggest,.pc-star,[data-act=compare-near]'))
+        self.assertFalse(self.page.query_selector('.pc-tools,.pc-suggest,.pc-hint,[data-act=compare-near]'))
         self.key('x')
         self.drain()
         self.assertEqual(self.writes[0]['changes'][0]['via'], 'card')

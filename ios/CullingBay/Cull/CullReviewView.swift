@@ -316,7 +316,7 @@ struct CullReviewView: View {
         if !summary.unflaggedFrames.isEmpty {
             sectionLabel("Unflagged")
             if summary.isFinished {
-                noteText("All stacks are decided. These photos have no individual flag or rating.")
+                noteText("All stacks are decided. These photos have no individual decision.")
             }
             grid {
                 ForEach(summary.unflaggedFrames) { item in
@@ -333,7 +333,6 @@ struct CullReviewView: View {
     private func counts(_ summary: CullSummary) -> some View {
         LazyVGrid(columns: [GridItem(.adaptive(minimum: typeSize.isAccessibilitySize ? 140 : 72), spacing: 6)], spacing: 6) {
             CullCountTile(value: summary.kept, label: "Kept")
-            CullCountTile(value: summary.hero, label: "Hero")
             CullCountTile(value: summary.rejected, label: "Rejected")
             CullCountTile(value: summary.unflagged, label: "Unflagged")
         }

@@ -58,12 +58,12 @@ struct CullFocusModelTests {
     }
 
     @Test func aBurstCardFocusesTheFrameItShows() async throws {
-        let decisions: [Int: Decision] = [102: draft(.pick, stars: 2), 101: draft(.reject), 103: draft(.reject), 104: draft(.reject)]
+        let decisions: [Int: Decision] = [102: draft(.pick), 101: draft(.reject), 103: draft(.reject), 104: draft(.reject)]
         let (model, _) = await open(day(decisions: decisions))
         model.go(-1)
         model.openFocus()
         #expect(try focus(model).frame.id == 102)
-        #expect(try focus(model).mark?.text == "Kept" && focus(model).mark?.stars == 2)
+        #expect(try focus(model).mark?.text == "Kept")
     }
 
     @Test func focusOpensOnlyOverTheCardsOrThePicker() async throws {

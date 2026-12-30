@@ -135,7 +135,7 @@ struct FindInLightroomTests {
 
     @Test func factsStateOnlyWhatLightroomReportedAndNeverTheCloud() throws {
         let m = model(try result())
-        #expect(m.facts == ["Picked", "★★★", "In Smart Picked", "In Picked"])
+        #expect(m.facts == ["Picked", "In Smart Picked", "In Picked"])
         #expect(!m.explanation.contains("is on your phone"))
         #expect(m.result?.cloud == "unconfirmed")
     }

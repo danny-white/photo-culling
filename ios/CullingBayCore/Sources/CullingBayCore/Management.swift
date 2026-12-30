@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 
 // MARK: - Action Identifiers & Metadata
 
@@ -76,7 +79,7 @@ public struct ManagementActionID: RawRepresentable, Codable, Sendable, Hashable,
         case .publish:
             return "Manual export of edited Lightroom photos"
         case .cullImport:
-            return "Apply sent picks, ratings and merges"
+            return "Apply sent picks and merges"
         case .mirror:
             return "Update Picked from Smart Picked"
         case .taildrop:
@@ -309,7 +312,6 @@ public struct URLSessionManagementTransport: ManagementTransport {
             let configuration = URLSessionConfiguration.ephemeral
             configuration.timeoutIntervalForRequest = 10
             configuration.timeoutIntervalForResource = 65
-            configuration.waitsForConnectivity = false
             self.session = URLSession(configuration: configuration)
         }
     }

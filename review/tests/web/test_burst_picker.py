@@ -77,8 +77,7 @@ class BurstPicker(BrowserCase):
         self.page.click(".detail-rail .pk-tick")        # and the next frame, with the mouse
         st = self.picker_state()
         self.assertEqual((st["cur"], st["ticked"], st["keep"]), (lead + 1, 2, "Keep 2 · reject 8"))
-        self.key("ArrowLeft")
-        self.key("4")                                   # stars on a ticked frame
+        self.key("4")                                   # ratings are Lightroom's: a number does nothing
         self.page.click("[data-act=pk-keep]")
         self.wait_toast("Kept 2 frames · 8 rejected with a note")
         self.wait_screen("cull")
@@ -86,19 +85,18 @@ class BurstPicker(BrowserCase):
         frames = self.server.get("/m/api/day/" + BURSTS)["stacks"][TEN]["frames"]
         kept = [f for f in frames if f["decision"]["flag"] == "pick"]
         self.assertEqual([f["id"] for f in kept], [frames[lead]["id"], frames[lead + 1]["id"]])
-        self.assertEqual([f["decision"]["stars"] for f in kept], [4, None])
+        self.assertEqual([f["decision"]["stars"] for f in kept], [None, None])
         note = "Burst reject · kept " + ", ".join(f["file"].rsplit(".", 1)[0] for f in kept)
         rejects = [f for f in frames if f["decision"]["flag"] == "reject"]
         self.assertEqual(len(rejects), 8)
         self.assertEqual({f["decision"]["note"] for f in rejects}, {note})
-        # back on the decided burst, the picker starts with those two ticked, and the stars
+        # back on the decided burst, the picker starts with those two ticked
         self.key("ArrowLeft")
         self.assertEqual(self.cursor(), TEN)
         self.key("b")
         self.wait_screen("picker")
         st = self.picker_state()
         self.assertEqual((st["cur"], st["ticked"], st["tick"]), (lead, 2, True))
-        self.assertEqual(self.page.eval_on_selector_all(".detail-rail .stars .on", "e => e.length"), 4)
 
     def test_focus_keep_on_a_burst_opens_the_picker(self):
         self.go_to(TEN)

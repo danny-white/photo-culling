@@ -650,7 +650,7 @@ public struct CullChange: Codable, Sendable, Hashable {
     /// A `Frame.id` (or a `partnerIDs` entry) of the day being decided.
     public let id: Int
     public let flag: CullFlag
-    /// 1 to 5. The server keeps it only for a pick.
+    /// 1 to 5. The app no longer sets it (ratings are Lightroom's); a tap an older build queued may carry one.
     public let stars: Int?
     public let note: String?
     public let via: CullVia

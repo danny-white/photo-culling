@@ -228,10 +228,9 @@ struct CullFocusView: View {
 
     // MARK: Words
 
-    /// `✓ Kept ★★`, `✕ Rejected`: what the frame is marked as.
+    /// `✓ Kept`, `✕ Rejected`: what the frame is marked as.
     private func markLine(_ mark: FrameMark) -> some View {
-        let stars = mark.stars > 0 ? " " + CullFormat.starText(mark.stars) : ""
-        return Text((mark.verdict == .reject ? "✕ " : "✓ ") + mark.text + stars)
+        Text((mark.verdict == .reject ? "✕ " : "✓ ") + mark.text)
             .font(.caption.weight(.bold))
             .foregroundStyle(CullStyle.color(mark.verdict))
             .padding(.bottom, 6)
