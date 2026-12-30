@@ -87,6 +87,8 @@ eq('source with no caption', b.caption, note)
 eq('manual pick protected', manual.pickStatus, 1)
 eq('manual caption protected', manual.caption, 'Mine.')
 eq('no source tag on manual pick', manual.keywords['Cull > Merged source'], nil)
+eq('merge gets a standard preview', #F.thumbnails == 1 and F.thumbnails[1] == merged, true)
+eq('merge gets no Smart Preview', merged.smartPreview, nil)
 
 -- Override, then reverse it. A second staged copy must never replace a catalog photo.
 write(staging .. hdr, 'second copy')
@@ -135,6 +137,7 @@ local completed = F.http.posts[#F.http.posts].body
 eq('remote import count', contains(completed, '"imported_merges":1'), true)
 eq('panorama moved', read(shoot .. pano), 'panorama')
 eq('panorama rejected', F.catalog.photos[5].pickStatus, -1)
+eq('rejected merge gets no preview', #F.thumbnails, 1)
 eq('panorama source rejected', b.pickStatus, -1)
 eq('panorama source tagged', b.keywords['Cull > Merged source'], true)
 eq('switch back to burst', a.keywords['Cull > Burst reject'], true)

@@ -8,6 +8,9 @@ local M = { APPROVAL_THRESHOLD = 40 }
 local SCAN_BATCH = 20
 local ADD_BATCH = 5
 local WRITE_TIMEOUT = 10
+local THUMB_SIZE = 1024
+local THUMB_TIMEOUT = 90       -- seconds for one photo
+local MAX_THUMB_TIMEOUTS = 2   -- then stop asking, so a stuck renderer can't hold the sync
 
 function M.estimate(count)
     return math.floor(count * 5.6 + 0.5)
@@ -15,7 +18,7 @@ end
 
 function M.offer(count)
     local seconds = M.estimate(count)
-    return string.format('Add %d photo(s) from the NAS and build Smart Previews (about %d min %02d sec).',
+    return string.format('Add %d photo(s) from the NAS and build previews (about %d min %02d sec).',
         count, math.floor(seconds / 60), seconds % 60)
 end
 
@@ -197,25 +200,74 @@ local function buildSmart(catalog, photo)
     if confirmed == nil then return nil, true end
 end
 
-function M.previews(catalog, added, probe, progress, emit, notes)
+-- The SDK can't build a standard preview directly. Asking for a thumbnail this large makes
+-- Lightroom render and keep the whole standard-size preview (checked in its preview store).
+-- Returns ok, error, timedOut. A cancel returns nothing.
+local function requestStandard(photo, progress)
+    if type(photo.requestJpegThumbnail) ~= 'function' then return false, 'Thumbnail requests are unavailable.' end
+    local done, data, reason, waited = false, nil, nil, 0
+    local request = photo:requestJpegThumbnail(THUMB_SIZE, THUMB_SIZE, function(jpeg, why)
+        done, data, reason = true, jpeg, why
+    end)
+    while not done and waited < THUMB_TIMEOUT do
+        if progress:isCanceled() then return end
+        LrTasks.sleep(0.25)
+        waited = waited + 0.25
+    end
+    local _ = request   -- Lightroom drops the request if this is collected before the callback
+    if not done then return false, string.format('Lightroom took over %d seconds.', THUMB_TIMEOUT), true end
+    if not data or #data == 0 then return false, tostring(reason or 'Lightroom returned no image.') end
+    return true
+end
+
+-- Photos added from the NAS get a Smart Preview. Those and the imported merges also get a
+-- standard preview, except rejects.
+function M.previews(catalog, added, merges, probe, progress, emit, notes)
+    local jobs, smartLeft, standardLeft = {}, #added, 0
+    local function queue(photos, smart)
+        for _, photo in ipairs(photos) do
+            local ok, flag = LrTasks.pcall(photo.getRawMetadata, photo, 'pickStatus')
+            local standard = not (ok and flag == -1)
+            if standard then standardLeft = standardLeft + 1 end
+            if smart or standard then jobs[#jobs + 1] = { photo = photo, smart = smart, standard = standard } end
+        end
+    end
+    queue(added, true)
+    queue(merges, false)
+    if #jobs == 0 then return end
+
     local failures, firstError, unconfirmed, processed = 0, nil, 0, 0
-    for i, photo in ipairs(added) do
+    local standardFailures, firstStandardError, timeouts = 0, nil, 0
+    for i, job in ipairs(jobs) do
         if progress:isCanceled() then break end
         if (i - 1) % ADD_BATCH == 0 and not M.reachable(probe) then
-            notes[#notes + 1] = 'The NAS became unavailable while building Smart Previews.'
+            notes[#notes + 1] = 'The NAS became unavailable while building previews.'
             break
         end
-        progress:setCaption(string.format('Building Smart Preview %d of %d…', i, #added))
-        emit('progress', { phase = 'previews', previews_processed = processed, previews_total = #added })
-        local ok, err, unknown = LrTasks.pcall(buildSmart, catalog, photo)
-        if not ok or err then
-            failures = failures + 1
-            firstError = firstError or tostring(err)
-        elseif unknown then
-            unconfirmed = unconfirmed + 1
+        progress:setCaption(string.format('Building previews %d of %d…', i, #jobs))
+        emit('progress', { phase = 'previews', previews_processed = processed, previews_total = #jobs })
+        if job.smart then
+            local ok, err, unknown = LrTasks.pcall(buildSmart, catalog, job.photo)
+            if not ok or err then
+                failures = failures + 1
+                firstError = firstError or tostring(err)
+            elseif unknown then
+                unconfirmed = unconfirmed + 1
+            end
+            smartLeft = smartLeft - 1
+        end
+        if job.standard and timeouts < MAX_THUMB_TIMEOUTS and not progress:isCanceled() then
+            local ok, built, err, timedOut = LrTasks.pcall(requestStandard, job.photo, progress)
+            if not ok then built, err = false, built end
+            if built == false then
+                standardFailures = standardFailures + 1
+                firstStandardError = firstStandardError or tostring(err)
+                if timedOut then timeouts = timeouts + 1 end
+            end
+            if built ~= nil then standardLeft = standardLeft - 1 end
         end
         processed = i
-        progress:setPortionComplete(i, #added)
+        progress:setPortionComplete(i, #jobs)
         LrTasks.yield()
     end
     if failures > 0 then
@@ -224,12 +276,16 @@ function M.previews(catalog, added, probe, progress, emit, notes)
     if unconfirmed > 0 then
         notes[#notes + 1] = string.format('%d Smart Preview build(s) could not be checked.', unconfirmed)
     end
-    if processed < #added then
-        notes[#notes + 1] = string.format('%d Smart Preview(s) were skipped.', #added - processed)
+    if smartLeft > 0 then
+        notes[#notes + 1] = string.format('%d Smart Preview(s) were skipped.', smartLeft)
     end
-    if #added > 0 then
-        emit('progress', { phase = 'previews', previews_processed = processed, previews_total = #added })
+    if standardFailures > 0 then
+        notes[#notes + 1] = string.format('%d standard preview(s) failed. %s', standardFailures, firstStandardError)
     end
+    if standardLeft > 0 then
+        notes[#notes + 1] = string.format('%d standard preview(s) were skipped.', standardLeft)
+    end
+    emit('progress', { phase = 'previews', previews_processed = processed, previews_total = #jobs })
 end
 
 return M

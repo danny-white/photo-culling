@@ -1,4 +1,4 @@
-# AI Cull Sync 2.8.0 for Lightroom Classic
+# AI Cull Sync 2.8.1 for Lightroom Classic
 
 Brings AI captions and keywords, phone culls, named people and finished HDR and panorama merges from
 Culling Bay into Lightroom on demand via **Library → Plug-in Extras → Sync with Culling Bay…**, or by
@@ -64,8 +64,10 @@ read-write inbox mount. Culling Bay writes `cull-decisions.tsv` and `people.tsv`
   by checking the inbox snapshot before replacing or removing it.
 - AI rows for photos still absent from Lightroom go into `pending-waiting.tsv`. The next check
   reads both AI files, with `pending.tsv` taking precedence for duplicate rows. After recording
-  the culls, Lightroom builds Smart Previews for the added originals and reports preview
-  problems in the completion notes.
+  the culls, Lightroom builds Smart Previews for the added originals, then standard previews for
+  those and for imported merges, skipping rejects. The SDK has no call for standard previews, so
+  the plug-in asks for a 1024 px thumbnail, which makes Lightroom build the full standard size.
+  Preview problems are reported in the completion notes.
 - Files with the wrong header or malformed AI rows are skipped. Their names appear in the
   question or in the menu's status message.
 
@@ -185,7 +187,7 @@ Lightroom runs Lua 5.1, and so do the tests:
 lua5.1 lightroom-plugin/tests/test_cullcore.lua   # the rules
 lua5.1 lightroom-plugin/tests/test_sync.lua       # the manual menu sync and NAS/mount checks, on a fake SDK
 lua5.1 lightroom-plugin/tests/test_remote.lua     # the remote URL trigger, its events and JSON
-lua5.1 lightroom-plugin/tests/test_add_photos.lua # add-in-place, retries, approval and Smart Previews
+lua5.1 lightroom-plugin/tests/test_add_photos.lua # add-in-place, retries, approval and previews
 lua5.1 lightroom-plugin/tests/test_quick.lua      # a quick sync leaves the catalog as a full one would
 lua5.1 lightroom-plugin/tests/test_auto.lua       # start-up and the automatic loop
 ```

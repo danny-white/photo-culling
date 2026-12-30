@@ -8,7 +8,7 @@ local M = {}
 
 -- Reported to the Photo Workflow agent. Lightroom keeps modules loaded until the plug-in is reloaded, so
 -- this is the version that is running; Info.lua on disk is the version that is installed.
-M.VERSION          = '2.8.0'
+M.VERSION          = '2.8.1'
 
 M.AI_FILE          = 'pending.tsv'
 M.WAITING_FILE     = 'pending-waiting.tsv'

@@ -37,6 +37,7 @@ local function fresh()
     F.catalog.photos, F.http.posts, F.dialog.answers, F.dialog.details = {}, {}, {}, {}
     F.onAddPhoto, F.onYield, F.onSmartPreview, F.dialog.onConfirm = nil, nil, nil, nil
     F.progressCanceled, F.stampN = false, nil
+    F.thumbnails, F.onThumbnail, F.onSleep = {}, nil, nil
 end
 local function row(file, flag, stars, version)
     local key = folder .. '\t' .. file
@@ -93,6 +94,8 @@ assert(stars.keywords.Trail and stars.caption == 'On the trail.')
 assert(read(pick.path) == 'original Z-pick.ARW' and read(reject.path) == 'original A-reject.ARW')
 assert(pick.smartPreview and stars.smartPreview and previewCalls == 4, 'per-photo preview and write-access retry')
 assert(hasEvent('progress', '"previews_processed":3'))
+assert(#F.thumbnails == 2 and F.thumbnails[1] == pick and F.thumbnails[2] == stars, 'standard previews skip rejects')
+assert(not contains(done, 'standard preview'), done)
 assert(contains(report('receipt'), 'Missing.ARW\tmissing'))
 assert(contains(report('catalog'), 'Z-pick.ARW\t1\t5'))
 assert(read(inbox .. '/' .. Core.WAITING_FILE) == '')
@@ -239,8 +242,47 @@ F.onSmartPreview = function()
 end
 done = remote()
 assert(contains(done, '"event":"completed"') and contains(done, '"photos_added":2') and not read(decisions))
-assert(contains(done, '1 Smart Preview(s) were skipped'))
+assert(contains(done, '1 Smart Preview(s) were skipped') and contains(done, '2 standard preview(s) were skipped'))
 assert(F.catalog.photos[5].pickStatus == 1 and F.catalog.photos[7].pickStatus == 1)
+
+-- Standard previews: a late answer counts, an empty one and an SDK error are reported, and the
+-- culls are applied either way.
+local function picks(count)
+    fresh()
+    local list = {}
+    for i = 1, count do
+        local name = string.format('Std%02d.ARW', i)
+        original(name)
+        list[i] = row(name, 'pick')
+    end
+    batch(list)
+end
+picks(3)
+local pendingCallback
+F.onThumbnail = function(photo, callback)
+    if photo.path:find('Std01', 1, true) then pendingCallback = callback
+    elseif photo.path:find('Std02', 1, true) then callback(nil, 'no pixels')
+    else error('SDK refused') end
+end
+F.onSleep = function() if pendingCallback then pendingCallback('jpeg'); pendingCallback = nil end end
+done = remote()
+assert(contains(done, '"photos_added":3') and contains(done, '2 standard preview(s) failed. no pixels'), done)
+assert(not contains(done, 'skipped') and F.catalog.photos[3].pickStatus == 1 and not read(decisions))
+
+-- A renderer that never answers costs two timeouts, not one per photo. Smart Previews still finish.
+picks(5)
+F.onThumbnail = function() end
+done = remote()
+assert(#F.thumbnails == 2 and contains(done, '"event":"completed"'), done)
+assert(contains(done, '2 standard preview(s) failed.') and contains(done, '3 standard preview(s) were skipped'), done)
+for _, photo in ipairs(F.catalog.photos) do assert(photo.smartPreview and photo.pickStatus == 1) end
+
+-- Cancel while waiting for one ends the wait.
+picks(2)
+F.onThumbnail = function() F.progressCanceled = true end
+done = remote()
+assert(#F.thumbnails == 1 and contains(done, '2 standard preview(s) were skipped'), done)
+assert(not contains(done, 'failed.') and not read(decisions))
 
 os.execute('rm -rf "' .. root .. '"')
 print('NAS photo import tests passed')

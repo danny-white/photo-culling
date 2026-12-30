@@ -31,6 +31,7 @@ end
 local inWrite = false
 F.writeTimeouts, F.collectionAdds, F.collectionRemoves = {}, 0, 0
 F.writes = 0           -- catalog changes made so far, so a test can tell "wrote nothing" from "wrote the same"
+F.thumbnails = {}      -- photos asked for a thumbnail, which is how a standard preview gets built
 F.keywordReads = 0     -- photos whose keywords were read
 local function needWrite(what)
     if not inWrite then error(what .. ' called outside withWriteAccessDo', 2) end
@@ -117,6 +118,13 @@ function Photo:buildSmartPreview()
     if F.onSmartPreview then return F.onSmartPreview(self, inWrite) end
     self.smartPreview = { smartPreviewPath = self.path .. '.smart-preview' }
     return 'created'
+end
+function Photo:requestJpegThumbnail(width, height, callback)
+    assert(not inWrite, 'requestJpegThumbnail inside write access')
+    F.thumbnails[#F.thumbnails + 1] = self
+    if F.onThumbnail then return F.onThumbnail(self, callback) end
+    callback('jpeg')
+    return {}
 end
 function Photo:getFormattedMetadata(k)
     if k == 'caption' then return self.caption end

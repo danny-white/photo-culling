@@ -465,7 +465,7 @@ local function apply(context, work)
     progress:setCancelable(true)
     progress:setCaption('Reading matching photos…')
 
-    local photos, ready, imported, importErrors = {}, {}, 0, {}
+    local photos, ready, imported, importErrors, merges = {}, {}, 0, {}, {}
     for _, target in ipairs(targets) do
         if target.staged then
             if progress:isCanceled() then break end
@@ -475,6 +475,7 @@ local function apply(context, work)
             end)
             if ok then
                 work.photos[#work.photos + 1] = target.photo
+                merges[#merges + 1] = target.photo
                 imported = imported + 1
                 if imported % 5 == 0 then
                     work.emit('progress', { processed = 0, total = #targets, imported_merges = imported })
@@ -896,7 +897,7 @@ local function apply(context, work)
             or ('Could not write the catalog file for Culling Bay: ' .. tostring(cinfo))
         recordSynced(catalog, work.catalogPath, work)
     end
-    AddPhotos.previews(catalog, added, reachInbox, progress, work.emit, notes)
+    AddPhotos.previews(catalog, added, merges, reachInbox, progress, work.emit, notes)
     progress:done()
     if work.remote then
         work.emit('completed', {
