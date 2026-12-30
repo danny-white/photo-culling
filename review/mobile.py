@@ -225,6 +225,25 @@ def lr_marks(con, day: str | None = None) -> dict[str, int]:
     return marks
 
 
+def lr_paths(con) -> set[str]:
+    """The photos Lightroom is known to have: every one its catalog reports have listed, and those whose
+    decision has landed since. Empty until the first report."""
+    paths = {r["path"] for r in con.execute("SELECT path FROM lr_state")}
+    if paths:
+        paths.update(r["path"] for r in con.execute(
+            "SELECT path FROM cull_decisions WHERE state IN ('landed','conflict')"))
+    return paths
+
+
+def mostly_missing(photos: list[list[str]], in_lr: set[str]) -> bool | None:
+    """Whether a day still has to be brought into Lightroom: more than half its photos are not there. Each
+    photo is its path and its pair partners' (Lightroom may list only one of a RAW and its JPEG). A few
+    missing exports don't make a day "not in Lightroom". None before the first catalog report."""
+    if not in_lr:
+        return None
+    return 2 * sum(1 for paths in photos if in_lr.isdisjoint(paths)) > len(photos)
+
+
 def is_merge_stack(paths) -> bool:
     """A stack with a merge: stacks.attach_merges puts the merged DNG first, ahead of its source RAWs."""
     return len(paths) > 1 and bool(MERGED_DNG.search(paths[0]))
@@ -1697,6 +1716,7 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
             sums = day_summaries()
             summary = []
             stack_paths = {}
+            photo_paths = {}
             merge_at = {}
             stack_tiles = {}
             for d, rows in by_day.items():
@@ -1705,6 +1725,9 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
                     st = stacks.attach_merges(st, day_merges(d))
                 stack_paths[d] = [[f["path"] for f in s["frames"]] for s in st]
                 merge_at[d] = [i for i, s in enumerate(st) if s.get("merged")]
+                # each photo with its pair partners, which are file names in the same folder
+                photo_paths[d] = [[f["path"], *(f["path"].rsplit("/", 1)[0] + "/" + name for name in f["partners"])]
+                                  for s in st for f in s["frames"]]
                 stack_tiles.update(tiles_of(d, st))
                 towns = {}
                 for r in rows:
@@ -1725,7 +1748,7 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
                 })
             summary.sort(key=lambda x: (x["date"] or "", x["last_ts"]), reverse=True)
             save_sweeps()
-            return dict(days=summary, stack_paths=stack_paths, stack_tiles=stack_tiles, merge_at=merge_at)
+            return dict(days=summary, stack_paths=stack_paths, photo_paths=photo_paths, stack_tiles=stack_tiles, merge_at=merge_at)
 
     @bp.route("/api/days")
     def api_days():
@@ -1740,6 +1763,7 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
             # what you did in Lightroom: a reject flag rejects; a pick flag or any star rating
             # (without a reject) means you have already been through the photo
             lr = lr_marks(con)
+            in_lr = lr_paths(con)
             # started days not finished, and the finished ones with merges: their decisions, to count the
             # stacks still waiting for one
             open_days = [d for d, row in decided.items() if row[0] and (
@@ -1769,7 +1793,8 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
                 1 for i in merges if not stack_decided(snapshot["stack_paths"][d["day"]][i], flags.get, lr.get))
             out.append(dict(d, decided=n, sent=sent, landed=landed, conflicts=conflicts, lr_done=lr_done,
                             finished=finished, sent_at=ds.get("sent_at"), unsent=unsent, open_stacks=waiting,
-                            open_merges=open_merges))
+                            open_merges=open_merges,
+                            not_in_lightroom=mostly_missing(snapshot["photo_paths"].get(d["day"], []), in_lr)))
         return jsonify({"days": out})
 
     @bp.route("/api/search")

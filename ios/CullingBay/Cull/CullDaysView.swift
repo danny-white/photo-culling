@@ -355,6 +355,7 @@ struct CullDaysView: View {
         case .inProgress: "In progress"
         case .nearlyDone: "Nearly done"
         case .favorites: "Favorites"
+        case .notInLightroom: "Not in Lightroom"
         case .onThisDay: "On this day"
         case .completed: "Completed"
         }
@@ -366,6 +367,7 @@ struct CullDaysView: View {
         case .inProgress: "In progress · \(count)"
         case .nearlyDone: "Nearly done · \(count)"
         case .favorites: "Favorites · \(count)"
+        case .notInLightroom: "Not in Lightroom · \(count)"
         case .onThisDay: "On this day · earlier years"
         case .completed: "Completed · \(count)"
         }
@@ -377,6 +379,7 @@ struct CullDaysView: View {
         case .inProgress: .inProgress
         case .nearlyDone: .nearlyDone
         case .favorites: .favorites
+        case .notInLightroom: .notInLightroom
         case .onThisDay: .onThisDay
         case .completed: .completed
         }

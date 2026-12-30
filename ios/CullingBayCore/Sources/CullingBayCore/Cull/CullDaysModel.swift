@@ -143,6 +143,7 @@ public final class CullDaysModel {
         case inProgress
         case nearlyDone
         case favorites
+        case notInLightroom
         case onThisDay
         case completed
 
@@ -210,6 +211,8 @@ public final class CullDaysModel {
 
     /// Unculled days from this week in earlier years, at most four.
     public private(set) var onThisDay: [CullDayRow] = []
+    /// Days whose photos mostly aren't in Lightroom yet, newest first, whether or not they are culled.
+    public private(set) var notInLightroom: [CullDayRow] = []
     /// Completed days, newest first, for the Completed filter chip.
     public private(set) var completedDays: [CullDayRow] = []
     /// All visible days, by year and then month, in the order the server lists them.
@@ -334,6 +337,7 @@ public final class CullDaysModel {
         case .inProgress: inProgress
         case .nearlyDone: nearlyDone
         case .favorites: favorites
+        case .notInLightroom: notInLightroom
         case .onThisDay: onThisDay
         case .completed: completedDays
         }
@@ -350,7 +354,7 @@ public final class CullDaysModel {
     /// Filters with rows to show, always starting with `all`.
     public var availableFilters: [DaysFilter] {
         var result: [DaysFilter] = [.all]
-        for filter in [DaysFilter.inProgress, .nearlyDone, .favorites, .onThisDay, .completed] {
+        for filter in [DaysFilter.inProgress, .nearlyDone, .favorites, .notInLightroom, .onThisDay, .completed] {
             if !rows(for: filter).isEmpty { result.append(filter) }
         }
         return result
@@ -363,6 +367,7 @@ public final class CullDaysModel {
         case favorites
         case nearlyDone
         case inProgress
+        case notInLightroom
         case onThisDay
         case completed
         /// The months of one year (`2026`).
@@ -397,6 +402,7 @@ public final class CullDaysModel {
         case .favorites: favorites.contains { $0.id == day }
         case .nearlyDone: nearlyDone.contains { $0.day.day == day }
         case .inProgress: inProgress.contains { $0.day.day == day }
+        case .notInLightroom: notInLightroom.contains { $0.id == day }
         case .onThisDay: onThisDay.contains { $0.day.day == day }
         case .completed: completedDays.contains { $0.day.day == day }
         case .year(let year):
@@ -435,6 +441,7 @@ public final class CullDaysModel {
         dayByID = Dictionary(list.map { ($0.day, $0) }, uniquingKeysWith: { first, _ in first })
         inProgress = list.filter(\.cullInProgress).map { row($0) }
         onThisDay = earlierYears().map { row($0) }
+        notInLightroom = list.filter { $0.notInLightroom == true }.map { row($0) }
         completedDays = list.filter(\.isCullComplete).map { row($0) }
         rebuildSections()
         hasLoaded = true

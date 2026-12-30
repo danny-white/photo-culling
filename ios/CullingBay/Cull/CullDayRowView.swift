@@ -55,6 +55,14 @@ struct CullDayRowView: View {
                 if let place = row.place {
                     Text(place).font(.caption).foregroundStyle(Color.accentColor)
                 }
+                if row.day.notInLightroom == true {
+                    Text("Not in Lightroom")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .overlay(Capsule().strokeBorder(Color.secondary.opacity(0.5)))
+                }
                 if let why = row.why {
                     Text(why).font(.caption).lineLimit(2)
                 } else if let summary = row.summary {

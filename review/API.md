@@ -46,6 +46,7 @@ its reports are logged as `device: "iphone"`, `app: "ios"`.
 | `finished` | bool | Day finished in the cull |
 | `open_stacks` | int? | For a day with decisions that is not finished: its stacks that still have no decision (the rule the apps use for a finished day, counted over the days list's stacks); else null. Older servers omit it. |
 | `open_merges` | int? | For a day with merges: how many of its merges (HDRs and panoramas) are in stacks with no decision, by the same rule as `open_stacks`. Also given for a day only culled in Lightroom, which has no `open_stacks`, and for a finished day, since merges can arrive after it: there the app lists the day as having those merges left. `open_stacks` still counts them; the app says "22 new merges" when `open_merges` is all of what is left, and gives both counts for a mix. Null for a day with no merge; older servers omit it. |
+| `not_in_lightroom` | bool? | More than half of the day's photos (a RAW and its JPEG count once) are not in Lightroom, by the plug-in's catalog reports and the decisions that landed since. Null before the first report; older servers omit it. The app shows a "Not in Lightroom" chip and filter. |
 | `unsent` | int | Decisions available to send to Lightroom: drafts, photos missing from the last sync, and deliveries with no receipt after three hours. |
 | `sent_at` | string? | When the day was last sent to Lightroom |
 

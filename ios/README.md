@@ -108,6 +108,9 @@ Tap the heart beside a day to add or remove it. Favorites appear above In progre
 Show completed cull days applies to Favorites, date and place groups, and search. The phone
 remembers both choices. Hidden days with drafts still appear in Send to Lightroom.
 
+A day whose photos mostly aren't in Lightroom yet has a "Not in Lightroom" chip, and the filter chip of the same name
+lists just those days, culled or not (`not_in_lightroom` in `review/API.md`, DAN-571).
+
 Cull progress counts decided stacks across Lightroom and Culling Bay. Completed days show
 a full bar. For mixed days, the server's open stack count already accounts for overlap.
 The orange part estimates pending phone work until the PC confirms it. In progress includes

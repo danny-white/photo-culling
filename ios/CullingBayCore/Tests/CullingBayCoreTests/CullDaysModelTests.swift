@@ -689,6 +689,32 @@ struct CullDaysModelTests {
         await minimal.load()
         #expect(minimal.availableFilters == [.all])
     }
+
+    @Test func daysNotInLightroomHaveTheirOwnFilter() async throws {
+        func day(_ date: String, finished: Bool = false, notInLightroom: Bool?) -> Day {
+            Day(day: "2026/\(date)", folder: date, date: date, frames: 4, stacks: 2, thumbs: [1],
+                lastTs: 1_700_000_000, places: [], gpsFrames: 0, decided: finished ? 4 : 0, sent: 0, landed: 0,
+                conflicts: 0, lrDone: 0, finished: finished, notInLightroom: notInLightroom)
+        }
+        let new = day("2026-10-17", notInLightroom: true)
+        let imported = day("2026-10-12", notInLightroom: false)
+        let culled = day("2026-10-02", finished: true, notInLightroom: true)
+        let unknown = day("2026-10-01", notInLightroom: nil)
+        let (model, _) = makeModel([new, imported, culled, unknown])
+        await model.load()
+        #expect(model.availableFilters.contains(.notInLightroom))
+        // A culled day belongs here too: its photos still have to get to Lightroom.
+        #expect(model.rows(for: .notInLightroom).map(\.id) == [new.id, culled.id])
+        #expect(model.count(for: .notInLightroom) == 2)
+        #expect(model.returnTarget(for: new.id, openedFrom: .notInLightroom) == .stay)
+        // An older server doesn't say, so there is no chip.
+        let (old, _) = makeModel([unknown])
+        await old.load()
+        #expect(!old.availableFilters.contains(.notInLightroom))
+        // The name on the wire.
+        let object = try JSONSerialization.jsonObject(with: JSONEncoder().encode(new)) as? [String: Any]
+        #expect(object?["not_in_lightroom"] as? Bool == true)
+    }
 }
 
 func listDay(
