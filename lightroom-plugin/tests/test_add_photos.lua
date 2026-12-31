@@ -345,6 +345,11 @@ assert(receiptText:find('Bad%.ARW\tadd_failed\t[^\n]*file could not be decoded')
 assert(contains(receiptText, 'Deleted.ARW\tadd_failed\tThe original is not on the NAS.'))
 assert(not contains(receiptText, 'Good.ARW'))
 
+-- A folder such as 2022/PNGs, whose place the plug-in can't work out from its name.
+put(asked, Core.ADD_HEADER .. '\nPNGs\tIMG_1.png\n')
+remote()
+assert(contains(report('receipt'), 'PNGs\tIMG_1.png\tadd_failed\tIts folder name does not start with a year.'))
+
 -- The NAS drops part way: what is left stays asked for, and the next sync finishes it.
 fresh()
 names = {}

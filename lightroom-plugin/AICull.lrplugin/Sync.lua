@@ -842,7 +842,8 @@ local function apply(context, work)
         elseif work.deferred[key] then
             addsLeft[key] = true
         elseif refused[key] == nil and not work.registered[LrStringUtils.lower(key)] then
-            reason = 'The original is not on the NAS.'
+            reason = Core.originalPath(M.LIBRARY, row.folder, row.fname) and 'The original is not on the NAS.'
+                or 'Its folder name does not start with a year. Import it in Lightroom by hand.'
         end
         if reason then
             addsFailed, addFailure = addsFailed + 1, addFailure or (key .. ': ' .. reason)
