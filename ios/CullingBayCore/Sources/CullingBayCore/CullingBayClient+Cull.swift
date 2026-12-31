@@ -95,6 +95,14 @@ extension CullingBayClient {
             method: "POST", path: "/m/api/day/\(day)/send", body: EmptyBody(), staling: .day(day))
     }
 
+    /// Asks the Lightroom plug-in to add the day's missing photos, whatever their flag. Asking again is
+    /// safe. Throws `.unavailable` when the inbox share isn't mounted on the PC.
+    @discardableResult
+    public func addToLightroom(day: String) async throws -> AddToLightroomResult {
+        try await writeJSON(
+            method: "POST", path: "/m/api/day/\(day)/lightroom", body: EmptyBody(), staling: .day(day))
+    }
+
     /// Starts the day over on the phone. Throws `.conflict` (with `applied`) once any of its
     /// decisions has reached Lightroom, and `.unavailable` when queued rows can't be withdrawn.
     public func reset(day: String) async throws -> ResetResult {

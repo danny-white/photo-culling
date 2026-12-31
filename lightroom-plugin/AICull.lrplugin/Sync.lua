@@ -121,7 +121,7 @@ local function moveToApplied(input, stamp, deferred)
             for line in input.data:gmatch('[^\n]*\n?') do
                 if line ~= '' then
                     local row = line:gsub('\n$', '')
-                    local key = Core.parseDecisionVersion(row) or Core.parseDecisionLine(row)
+                    local key = Core.parseDecisionVersion(row) or Core.parseDecisionLine(row) or Core.parseAddLine(row)
                     if not key or deferred[key] then kept[#kept + 1] = line end
                     if not key or not deferred[key] then finished[#finished + 1] = line end
                 end
@@ -377,7 +377,7 @@ end
 -- The shoots a quick sync has to look at: { folder name = true }.
 local function newShoots(catalog, synced, input)
     local scope = Core.changedPeopleFolders(synced.people, input.people.data or synced.people)
-    for _, rows in ipairs({ input.decisions.rows, input.pending.rows, input.merges }) do
+    for _, rows in ipairs({ input.decisions.rows, input.adds.rows, input.pending.rows, input.merges }) do
         for _, row in pairs(rows) do scope[row.folder] = true end
     end
     local _, counts = shootPhotos(catalog, synced.waiting)
@@ -827,6 +827,30 @@ local function apply(context, work)
         return
     end
 
+    -- What became of each photo asked for: added or already there, tried again when the NAS is back, or
+    -- not possible, which the receipt explains.
+    local addsLeft, refused, addsFailed, addFailure = {}, {}, 0, nil
+    for _, entry in ipairs(work.additions) do
+        for _, target in ipairs(entry.targets) do
+            if work.adds.rows[target.key] then refused[target.key] = target.refused or false end
+        end
+    end
+    for key, row in pairs(work.adds.rows) do
+        local reason
+        if refused[key] then
+            reason = refused[key]
+        elseif work.deferred[key] then
+            addsLeft[key] = true
+        elseif refused[key] == nil and not work.registered[LrStringUtils.lower(key)] then
+            reason = 'The original is not on the NAS.'
+        end
+        if reason then
+            addsFailed, addFailure = addsFailed + 1, addFailure or (key .. ': ' .. reason)
+            receipt[#receipt + 1] = Core.receiptLine(row.folder, row.fname, 'add_failed', (reason:gsub('[%c]', ' ')))
+        end
+        if not work.decisions.rows[key] then work.deferred[key] = nil end
+    end
+
     -- A complete run records unmatched phone rows and keeps unmatched AI rows for later.
     local missing, retryCount, retryExample = 0, 0, nil
     for key, dec in pairs(work.decisions.rows) do
@@ -849,12 +873,15 @@ local function apply(context, work)
         notes[#notes + 1] = string.format('%d merged photo(s) could not be imported and will be tried again. %s',
             #importErrors, importErrors[1])
     end
+    if addsFailed > 0 then
+        notes[#notes + 1] = string.format('%d photo(s) could not be added to Lightroom. %s', addsFailed, addFailure)
+    end
     if work.heldMerges > 0 then notes[#notes + 1] = heldText(work.heldMerges) end
     if retryCount > 0 then
         notes[#notes + 1] = string.format('%d phone row(s) kept for retry. %s', retryCount, retryExample)
     end
     local receiptLeaf, cok, cinfo
-    if (#work.additions > 0 or retryCount > 0) and not AddPhotos.reachable(reachInbox) then
+    if (#work.additions > 0 or retryCount > 0 or next(addsLeft)) and not AddPhotos.reachable(reachInbox) then
         notes[#notes + 1] = 'The NAS is unavailable. Catalog changes were kept and inbox files will be retried.'
     else
         local stamp = newStamp()
@@ -888,6 +915,7 @@ local function apply(context, work)
         if work.decisions.path and receiptOK and (retryCount == 0 or decRows > retryCount) then
             archive(work.decisions, work.deferred)
         end
+        if work.adds.path and receiptOK then archive(work.adds, addsLeft) end
         if work.repair.path and receiptOK then archive(work.repair) end
         if missing > 0 then
             notes[#notes + 1] = string.format('%d phone row(s) matched no catalog photo; the receipt lists them.', missing)
@@ -920,8 +948,9 @@ local function apply(context, work)
     LrDialogs.message('AI Cull Sync complete', summary .. '\n\n' .. table.concat(notes, '\n'))
 end
 
-local function offerText(phone, ai, people, repairs, merges)
+local function offerText(phone, adds, ai, people, repairs, merges)
     local items = {}
+    if adds > 0 then items[#items + 1] = string.format('%d photo%s to add', adds, adds == 1 and '' or 's') end
     if merges > 0 then items[#items + 1] = string.format('%d new HDR or panorama merge%s', merges, merges == 1 and '' or 's') end
     if phone > 0 then items[#items + 1] = string.format('%d phone cull%s', phone, phone == 1 and '' or 's') end
     if ai > 0 then
@@ -970,6 +999,7 @@ local function check(context, opts)
 
     local skipped = {}
     local decisions = readInbox(Core.DECISIONS_FILE, Core.parseDecisionLine, Core.isDecisionsHeader, skipped)
+    local adds = readInbox(Core.ADD_FILE, Core.parseAddLine, Core.isAddHeader, skipped)
     local pending = readInbox(Core.AI_FILE, Core.parseAILine, aiHeaderOK, skipped, true)
     local waiting = readInbox(Core.WAITING_FILE, Core.parseAILine, aiHeaderOK, skipped, true)
     local people = readInbox(Core.PEOPLE_FILE, Core.parsePeopleLine, Core.isPeopleHeader, skipped)
@@ -988,7 +1018,7 @@ local function check(context, opts)
         end
     end
     local missingMerges = stagedMerges()
-    if decisions.count + pending.count + waiting.count + people.count == 0 and not repair.path
+    if decisions.count + adds.count + pending.count + waiting.count + people.count == 0 and not repair.path
         and not next(missingMerges) then
         nothingWaiting()
         return
@@ -1005,7 +1035,7 @@ local function check(context, opts)
     -- The 29 Nov repairs look at every caption, so they always take a full sync.
     local synced = opts and opts.quick and Auto.enabled() and not repair.path and readSynced(catalogPath) or nil
     local scope = synced and newShoots(catalog, synced,
-        { decisions = decisions, pending = pending, people = people, merges = missingMerges })
+        { decisions = decisions, adds = adds, pending = pending, people = people, merges = missingMerges })
     local photos
     if scope then
         photos = shootPhotos(catalog, scope)
@@ -1016,7 +1046,7 @@ local function check(context, opts)
         people = { rows = rows, count = count, path = people.path, data = people.data, invalid = people.invalid }
     else
         photos = catalog:getAllPhotos()
-        if #photos == 0 and decisions.count == 0 then
+        if #photos == 0 and decisions.count + adds.count == 0 then
             nothingWaiting()
             return
         end
@@ -1087,7 +1117,7 @@ local function check(context, opts)
         end
     end
     local additions, deferred, canceled = AddPhotos.plan(
-        context, M.LIBRARY, decisions.rows, registered, reachInbox, emit)
+        context, M.LIBRARY, decisions.rows, adds.rows, registered, reachInbox, emit)
     if canceled then
         local message = 'Canceled in Lightroom while checking NAS originals.'
         emit('failed', { error = message })
@@ -1095,14 +1125,18 @@ local function check(context, opts)
         return
     end
 
-    local addCount = #additions
+    -- Photos asked for by name were approved with that tap; only the others count towards the limit.
+    local addCount, unasked = #additions, 0
+    for _, entry in ipairs(additions) do
+        if not entry.requested then unasked = unasked + 1 end
+    end
     local limit = remote and tonumber(remote.approve)
     if not limit or limit < 1 or limit ~= math.floor(limit) or limit == math.huge then
         limit = AddPhotos.APPROVAL_THRESHOLD
     end
-    if remote and addCount > limit then
-        emit('approval_required', { catalog_path = catalogPath, photos_to_add = addCount,
-            estimated_seconds = AddPhotos.estimate(addCount), summary = AddPhotos.offer(addCount) })
+    if remote and unasked > limit then
+        emit('approval_required', { catalog_path = catalogPath, photos_to_add = unasked,
+            estimated_seconds = AddPhotos.estimate(unasked), summary = AddPhotos.offer(unasked) })
         return
     end
     for _, entry in ipairs(additions) do
@@ -1182,7 +1216,7 @@ local function check(context, opts)
     end
     local decCount = decisions.count
     local covered = { scope = scope, synced = synced, people = people, aiByKey = aiByKey, catalogKeys = catalogKeys }
-    if decCount + aiCount + peopleCount + repairCount + newMerges == 0 then
+    if decCount + adds.count + aiCount + peopleCount + repairCount + newMerges == 0 then
         recordSynced(catalog, catalogPath, covered)
         nothingWaiting(missingRepairs, heldMerges)
         return
@@ -1199,15 +1233,15 @@ local function check(context, opts)
         if addCount > 0 then
             details = AddPhotos.offer(addCount) .. (warning and '\n\n' .. warning or '')
         end
-        if LrDialogs.confirm(offerText(decCount, aiCount, peopleCount, repairCount, newMerges),
+        if LrDialogs.confirm(offerText(decCount, adds.count, aiCount, peopleCount, repairCount, newMerges),
                 details, 'Apply', 'Not now') ~= 'ok' then return end
     end
     apply(context, { catalog = catalog, photos = photos, heldMerges = heldMerges, targets = targets, aiRows = aiRows,
         pending = pending, waiting = waiting, waitingLines = {}, aiByKey = aiByKey, matchedAI = matchedAI,
-        decisions = decisions, people = people, additions = additions, deferred = deferred,
+        decisions = decisions, adds = adds, people = people, additions = additions, deferred = deferred,
         repair = repair, repairCount = repairCount, missingRepairs = missingRepairs,
         remote = remote, emit = emit, catalogPath = catalogPath,
-        scope = scope, synced = synced, catalogKeys = catalogKeys })
+        scope = scope, synced = synced, catalogKeys = catalogKeys, registered = registered })
 end
 
 -- For Mirror.lua: the same atomic publish and the same no-mount reachability check.

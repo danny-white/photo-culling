@@ -1,4 +1,4 @@
-# AI Cull Sync 2.8.1 for Lightroom Classic
+# AI Cull Sync 2.9.0 for Lightroom Classic
 
 Brings AI captions and keywords, phone culls, named people and finished HDR and panorama merges from
 Culling Bay into Lightroom on demand via **Library → Plug-in Extras → Sync with Culling Bay…**, or by
@@ -38,7 +38,8 @@ different shoots.
    if Passport isn't connected or the NAS isn't responding.
 
 The PC's [ingest watcher](../ops/watch_ingest.sh) adds AI rows to `pending.tsv` through the
-read-write inbox mount. Culling Bay writes `cull-decisions.tsv` and `people.tsv` there.
+read-write inbox mount. Culling Bay writes `cull-decisions.tsv`, `lightroom-add.tsv` and
+`people.tsv` there.
 
 ## Sync
 
@@ -51,6 +52,11 @@ read-write inbox mount. Culling Bay writes `cull-decisions.tsv` and `people.tsv`
   existing entries by shoot folder and filename, ignoring case across catalog locations.
   The Apply dialog shows the number of originals to add and an estimate of 5.6 seconds per
   photo. Flags, ratings, waiting AI metadata and People names apply in the same run.
+- Since 2.9.0, **Add to Lightroom** in Culling Bay adds a day's missing photos the same way, whatever their
+  flag: the server lists them in `lightroom-add.tsv` (`#cull-add v1`, then shoot folder and filename). They
+  come in unflagged unless a sent decision for them is waiting too. One that Lightroom refuses, or that is no
+  longer on the NAS, gets an `add_failed` line in the receipt and is not tried again until it is asked for
+  again; when the NAS drops, the rest stay in the file for the next sync.
 - After a complete sync, the plug-in writes the flags and ratings of the photos it went through to
   `applied/<time>-catalog.tsv`. The receipt, when needed, records phone outcomes and any
   captions left as yours. When People keywords change, the receipt includes a People summary.
@@ -90,12 +96,12 @@ five minutes. Each round:
    you flag in Lightroom itself reaches Culling Bay. This only reads the catalog.
 4. Runs the Picked mirror, if that is on.
 
-A quick sync looks only at the shoots with something new: waiting phone culls, new AI rows, changed
+A quick sync looks only at the shoots with something new: waiting phone culls, photos asked for, new AI rows, changed
 People rows, new merges, and shoots that had rows for photos Lightroom did not have yet and have gained
 photos since. It compares against `~/Library/Application Support/AI Cull Sync/synced.tsv`, the record of
 the last complete sync. Without that record, with another catalog's record, or with a caption repair
 waiting, it does the full pass instead. More than 40 originals to add from the NAS still need an approval,
-from the dashboard's import button. The rules for each photo are the same in both.
+from the dashboard's import button; photos asked for in Culling Bay don't count towards the 40. The rules for each photo are the same in both.
 
 What only the menu's full pass does:
 

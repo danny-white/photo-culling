@@ -108,8 +108,10 @@ Tap the heart beside a day to add or remove it. Favorites appear above In progre
 Show completed cull days applies to Favorites, date and place groups, and search. The phone
 remembers both choices. Hidden days with drafts still appear in Send to Lightroom.
 
-A day whose photos mostly aren't in Lightroom yet has a "Not in Lightroom" chip, and the filter chip of the same name
-lists just those days, culled or not (`not_in_lightroom` in `review/API.md`, DAN-571).
+A day with any photo that isn't in Lightroom has a "10 not in Lightroom" chip, and the "Not in Lightroom" filter lists
+just those days, culled or not (`not_in_lightroom` in `review/API.md`, DAN-571). A tap on the chip offers to add them;
+it then says "10 waiting for Lightroom" until the plug-in's next sync. Rejected photos count too, until they are in
+Lightroom or deleted from the NAS.
 
 Cull progress counts decided stacks across Lightroom and Culling Bay. Completed days show
 a full bar. For mixed days, the server's open stack count already accounts for overlap.

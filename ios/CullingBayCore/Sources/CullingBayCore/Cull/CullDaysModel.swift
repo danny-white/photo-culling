@@ -211,7 +211,7 @@ public final class CullDaysModel {
 
     /// Unculled days from this week in earlier years, at most four.
     public private(set) var onThisDay: [CullDayRow] = []
-    /// Days whose photos mostly aren't in Lightroom yet, newest first, whether or not they are culled.
+    /// Days with any photo that isn't in Lightroom, newest first, whether or not they are culled.
     public private(set) var notInLightroom: [CullDayRow] = []
     /// Completed days, newest first, for the Completed filter chip.
     public private(set) var completedDays: [CullDayRow] = []
@@ -435,13 +435,25 @@ public final class CullDaysModel {
         }
     }
 
+    /// Asks for the day's missing photos to be added to Lightroom and loads the list again, so its chip
+    /// says they are waiting. Returns what went wrong, or nil.
+    public func addToLightroom(_ day: String) async -> String? {
+        do {
+            try await client.addToLightroom(day: day)
+        } catch {
+            return CullFormat.errorText(error)
+        }
+        await refresh()
+        return nil
+    }
+
     private func apply(_ list: [Day]) {
         days = list
         savedDecided = [:]
         dayByID = Dictionary(list.map { ($0.day, $0) }, uniquingKeysWith: { first, _ in first })
         inProgress = list.filter(\.cullInProgress).map { row($0) }
         onThisDay = earlierYears().map { row($0) }
-        notInLightroom = list.filter { $0.notInLightroom == true }.map { row($0) }
+        notInLightroom = list.filter { CullLightroomGap($0) != nil }.map { row($0) }
         completedDays = list.filter(\.isCullComplete).map { row($0) }
         rebuildSections()
         hasLoaded = true

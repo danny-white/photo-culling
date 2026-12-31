@@ -46,7 +46,9 @@ its reports are logged as `device: "iphone"`, `app: "ios"`.
 | `finished` | bool | Day finished in the cull |
 | `open_stacks` | int? | For a day with decisions that is not finished: its stacks that still have no decision (the rule the apps use for a finished day, counted over the days list's stacks); else null. Older servers omit it. |
 | `open_merges` | int? | For a day with merges: how many of its merges (HDRs and panoramas) are in stacks with no decision, by the same rule as `open_stacks`. Also given for a day only culled in Lightroom, which has no `open_stacks`, and for a finished day, since merges can arrive after it: there the app lists the day as having those merges left. `open_stacks` still counts them; the app says "22 new merges" when `open_merges` is all of what is left, and gives both counts for a mix. Null for a day with no merge; older servers omit it. |
-| `not_in_lightroom` | bool? | More than half of the day's photos (a RAW and its JPEG count once) are not in Lightroom, by the plug-in's catalog reports and the decisions that landed since. Null before the first report; older servers omit it. The app shows a "Not in Lightroom" chip and filter. |
+| `not_in_lightroom` | int? | How many of the day's photos Lightroom doesn't have, by the plug-in's catalog reports and the decisions that landed since. A RAW and its JPEG, a renamed half (`X-2.NEF` beside `X.jpg`) and an exact copy count as one photo, and any of them in Lightroom is enough. Rejected photos count like any other; a file deleted from the NAS doesn't. Null before the first report; older servers omit it. The app shows "10 not in Lightroom" and a filter. |
+| `adding_to_lightroom` | int | How many of those were asked for with `POST /m/api/day/<day>/lightroom` and are waiting for the plug-in |
+| `lightroom_error` | string? | Why Lightroom couldn't add one that was asked for |
 | `unsent` | int | Decisions available to send to Lightroom: drafts, photos missing from the last sync, and deliveries with no receipt after three hours. |
 | `sent_at` | string? | When the day was last sent to Lightroom |
 
@@ -488,6 +490,11 @@ for 1:1 crops with `keep=0`. Such a crop of a RAW not already in memory is decod
 (`review/region_decode.py`, ~0.35 s against ~1.4 s for the whole frame; the same colour and brightness as the full
 decode), two at a time beside the decodes someone is waiting for, and nothing is kept in the server's decode
 cache. A RAW the region decode can't read (not a 2x2 Bayer sensor) is decoded whole instead.
+
+**`POST /m/api/day/<day>/lightroom`**: body `{}` → `{ok: true, photos}`. Asks the Lightroom plug-in (2.9.0 or
+later) to add the day's missing photos from the NAS, whatever their flag, at its next sync: it writes
+`lightroom-add.tsv` in the inbox with every photo still waiting, so asking again is safe. `photos` counts them
+as `not_in_lightroom` does. 404 for an unknown day, 503 when the inbox isn't mounted.
 
 **`POST /m/api/send`**: body `{days: [day, ...]}` → `{ok: true, queued, file_rows, days: [{day, queued}]}`.
 Send for several days at once (Send all: the app's Cull tab, and the web app's Days list): the same as `day/<day>/send` for each, in one write to

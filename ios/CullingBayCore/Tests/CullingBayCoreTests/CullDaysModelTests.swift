@@ -691,14 +691,14 @@ struct CullDaysModelTests {
     }
 
     @Test func daysNotInLightroomHaveTheirOwnFilter() async throws {
-        func day(_ date: String, finished: Bool = false, notInLightroom: Bool?) -> Day {
+        func day(_ date: String, finished: Bool = false, notInLightroom: Int?) -> Day {
             Day(day: "2026/\(date)", folder: date, date: date, frames: 4, stacks: 2, thumbs: [1],
                 lastTs: 1_700_000_000, places: [], gpsFrames: 0, decided: finished ? 4 : 0, sent: 0, landed: 0,
                 conflicts: 0, lrDone: 0, finished: finished, notInLightroom: notInLightroom)
         }
-        let new = day("2026-10-17", notInLightroom: true)
-        let imported = day("2026-10-12", notInLightroom: false)
-        let culled = day("2026-10-02", finished: true, notInLightroom: true)
+        let new = day("2026-10-17", notInLightroom: 4)
+        let imported = day("2026-10-12", notInLightroom: 0)
+        let culled = day("2026-10-02", finished: true, notInLightroom: 1)
         let unknown = day("2026-10-01", notInLightroom: nil)
         let (model, _) = makeModel([new, imported, culled, unknown])
         await model.load()
@@ -713,7 +713,52 @@ struct CullDaysModelTests {
         #expect(!old.availableFilters.contains(.notInLightroom))
         // The name on the wire.
         let object = try JSONSerialization.jsonObject(with: JSONEncoder().encode(new)) as? [String: Any]
-        #expect(object?["not_in_lightroom"] as? Bool == true)
+        #expect(object?["not_in_lightroom"] as? Int == 4)
+    }
+
+    @Test func theLightroomChipSaysWhatIsMissingAndWhatIsWaiting() {
+        func gap(_ missing: Int?, adding: Int? = nil, error: String? = nil) -> CullLightroomGap? {
+            CullLightroomGap(Day(
+                day: "2026/2026-10-01", folder: "2026-10-01", frames: 4, stacks: 2, thumbs: [], lastTs: 0,
+                places: [], gpsFrames: 0, decided: 0, sent: 0, landed: 0, conflicts: 0, lrDone: 0,
+                finished: false, notInLightroom: missing, addingToLightroom: adding, lightroomError: error))
+        }
+        #expect(gap(nil) == nil)
+        #expect(gap(0) == nil)
+        #expect(gap(10)?.text == "10 not in Lightroom")
+        #expect(gap(10)?.question == "Add 10 photos to Lightroom?")
+        #expect(gap(1)?.question == "Add 1 photo to Lightroom?")
+        #expect(gap(10, adding: 10)?.text == "10 waiting for Lightroom")
+        #expect(gap(10, adding: 10)?.button == "Ask again")
+        #expect(gap(10, adding: 9, error: "Bad file")?.text == "10 not in Lightroom")
+        #expect(gap(10, adding: 9, error: "Bad file")?.explanation.contains("Bad file") == true)
+        #expect(gap(10)?.explanation.contains("minutes.") == false)
+        #expect(gap(291)?.explanation.contains("about 27 minutes") == true)
+    }
+
+    @Test func addingToLightroomAsksThePCThenLoadsTheListAgain() async {
+        func list(adding: Int) -> String {
+            daysJSON([Day(
+                day: "2026/2026-10-01", folder: "2026-10-01", frames: 4, stacks: 2, thumbs: [], lastTs: 0,
+                places: [], gpsFrames: 0, decided: 0, sent: 0, landed: 0, conflicts: 0, lrDone: 0,
+                finished: false, notInLightroom: 3, addingToLightroom: adding)])
+        }
+        let before = list(adding: 0), after = list(adding: 3)
+        let transport = FakeTransport { request, count in
+            if request.httpMethod == "POST" {
+                return request.url?.path == "/m/api/day/2026/2026-10-01/lightroom"
+                    ? jsonResponse(#"{"ok":true,"photos":3}"#, for: request)
+                    : jsonResponse(#"{"error":"no such day"}"#, for: request, status: 404)
+            }
+            return jsonResponse(count == 0 ? before : after, for: request)
+        }
+        let model = CullDaysModel(
+            client: CullingBayClient(baseURL: testBaseURL, transport: transport), now: { today }, timeZone: pacific)
+        await model.load()
+        #expect(model.notInLightroom.first.flatMap { CullLightroomGap($0.day) }?.isWaiting == false)
+        #expect(await model.addToLightroom("2026/2026-10-01") == nil)
+        #expect(model.notInLightroom.first.flatMap { CullLightroomGap($0.day) }?.isWaiting == true)
+        #expect(await model.addToLightroom("2026/2026-11-11") != nil)
     }
 }
 

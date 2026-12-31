@@ -724,6 +724,12 @@ public struct SendAllResult: Codable, Sendable, Hashable {
     }
 }
 
+public struct AddToLightroomResult: Codable, Sendable, Hashable {
+    public let ok: Bool
+    /// The photos asked for, a RAW and its JPEG as one.
+    public let photos: Int
+}
+
 public struct SendResult: Codable, Sendable, Hashable {
     public let ok: Bool
     /// Decisions queued for the next Lightroom sync; 0 when nothing was new.

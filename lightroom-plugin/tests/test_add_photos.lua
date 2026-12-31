@@ -284,5 +284,81 @@ done = remote()
 assert(#F.thumbnails == 1 and contains(done, '2 standard preview(s) were skipped'), done)
 assert(not contains(done, 'failed.') and not read(decisions))
 
+-- Photos asked for by name are added whatever their flag, with no approval however many there are. A phone
+-- decision for one of them applies in the same run.
+local asked
+local function ask(files_)
+    asked = inbox .. '/' .. Core.ADD_FILE
+    local lines = { Core.ADD_HEADER }
+    for _, name in ipairs(files_) do lines[#lines + 1] = folder .. '\t' .. name end
+    put(asked, table.concat(lines, '\n') .. '\n')
+end
+fresh()
+local names = {}
+for i = 1, 45 do
+    names[i] = string.format('Ask%02d.ARW', i)
+    original(names[i])
+end
+F.catalog.photos = { F.photo(shoot .. 'Ask45.ARW') }
+ask(names)
+batch({ row('Ask01.ARW', 'none', nil, version), row('Ask02.ARW', 'reject') })
+done = remote()
+assert(contains(done, '"event":"completed"') and contains(done, '"photos_added":44'), done)
+assert(#F.catalog.photos == 45 and not read(asked) and not read(decisions))
+local flags = {}
+for _, photo in ipairs(F.catalog.photos) do flags[photo.path:match('[^/]+$')] = photo.pickStatus end
+assert(flags['Ask01.ARW'] == 0 and flags['Ask02.ARW'] == -1 and flags['Ask03.ARW'] == 0)
+assert(contains(report('receipt'), 'Ask01.ARW\tapplied\tnone') and not contains(report('receipt'), 'add_failed'))
+assert(contains(report('catalog'), 'Ask44.ARW\t0\t0'), 'the report tells Culling Bay they are there')
+
+-- Asked for, and already in Lightroom: nothing is added, but the report still goes, so the mark clears.
+ask({ 'Ask45.ARW' })
+done = remote()
+assert(contains(done, '"photos_added":0') and contains(report('catalog'), 'Ask45.ARW') and not read(asked), done)
+
+-- Photos asked for don't use up the approval for the others.
+fresh()
+rows, names = {}, {}
+for i = 1, 41 do
+    names[i] = string.format('Ask%02d.ARW', i)
+    original(names[i])
+    original(string.format('Pick%02d.ARW', i))
+    rows[i] = row(string.format('Pick%02d.ARW', i), 'pick')
+end
+ask(names)
+batch(rows)
+held = remote()
+assert(contains(held, '"event":"approval_required"') and contains(held, '"photos_to_add":41'), held)
+assert(#F.catalog.photos == 0 and read(asked) and read(decisions))
+
+-- One Lightroom refuses and one that is no longer on the NAS are reported and not tried for ever.
+fresh()
+original('Bad.ARW')
+original('Good.ARW')
+ask({ 'Bad.ARW', 'Deleted.ARW', 'Good.ARW' })
+F.onAddPhoto = function(path) if path == shoot .. 'Bad.ARW' then error('file could not be decoded') end end
+done = remote()
+assert(contains(done, '"photos_added":1') and contains(done, '2 photo(s) could not be added to Lightroom'), done)
+assert(contains(done, '"phone_rows_for_retry":0') and not read(asked) and not read(decisions))
+local receiptText = report('receipt')
+assert(receiptText:find('Bad%.ARW\tadd_failed\t[^\n]*file could not be decoded'), receiptText)
+assert(contains(receiptText, 'Deleted.ARW\tadd_failed\tThe original is not on the NAS.'))
+assert(not contains(receiptText, 'Good.ARW'))
+
+-- The NAS drops part way: what is left stays asked for, and the next sync finishes it.
+fresh()
+names = {}
+for i = 1, 12 do
+    names[i] = string.format('Ask%02d.ARW', i)
+    original(names[i])
+end
+ask(names)
+F.onYield = function() if #F.catalog.photos == 5 then F.drive.mounted = false end end
+remote()
+assert(#F.catalog.photos == 5 and read(asked))
+F.onYield, F.drive.mounted = nil, true
+done = remote()
+assert(#F.catalog.photos == 12 and contains(done, '"photos_added":7') and not read(asked), done)
+
 os.execute('rm -rf "' .. root .. '"')
 print('NAS photo import tests passed')

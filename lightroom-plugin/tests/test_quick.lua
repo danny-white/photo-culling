@@ -107,6 +107,12 @@ eq('a cull: reads back its shoot only', n, 2)
 eq('a cull: ... with the new flag', rows:find('A\t2.ARW\t1\t3\tphone\tphone', 1, true) ~= nil, true)
 eq('a cull: filed', read(w.inbox .. '/' .. Core.DECISIONS_FILE), nil)
 
+put(w, Core.ADD_FILE, Core.ADD_HEADER, { 'A\t1.ARW' })
+r = sync(w, true)
+eq('a photo asked for: looks at its shoot only', r.event .. r.all, 'completed0')
+eq('a photo asked for: reads the shoot back', (lastReadback(w)), 2)
+eq('a photo asked for: filed', read(w.inbox .. '/' .. Core.ADD_FILE), nil)
+
 A1.keywords['People > Pat'], A1.kwObjs['People > Pat'] = nil, nil
 people(w, 'A\t1.ARW\tPat', 'B\t1.ARW\tSam|Alex')
 r = sync(w, true)

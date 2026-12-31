@@ -8,12 +8,14 @@ local M = {}
 
 -- Reported to the Photo Workflow agent. Lightroom keeps modules loaded until the plug-in is reloaded, so
 -- this is the version that is running; Info.lua on disk is the version that is installed.
-M.VERSION          = '2.8.1'
+M.VERSION          = '2.9.0'
 
 M.AI_FILE          = 'pending.tsv'
 M.WAITING_FILE     = 'pending-waiting.tsv'
 M.DECISIONS_FILE   = 'cull-decisions.tsv'
 M.DECISIONS_HEADER = '#cull-decisions v1'
+M.ADD_FILE         = 'lightroom-add.tsv'
+M.ADD_HEADER       = '#cull-add v1'
 M.RECEIPT_HEADER   = '#cull-receipt v1'
 M.CATALOG_HEADER   = '#cull-catalog v1'
 M.REPAIR_FILE      = 'caption-repair.tsv'
@@ -186,6 +188,18 @@ end
 
 function M.isDecisionsHeader(line)
     return line ~= nil and chomp(line) == M.DECISIONS_HEADER
+end
+
+-- Photos to add to Lightroom whatever their flag (Culling Bay's "Add to Lightroom"):
+--   shootFolder \t filename
+function M.parseAddLine(line)
+    local folder, fname = chomp(line):match('^([^\t]+)\t([^\t]+)$')
+    if not folder or folder:sub(1, 1) == '#' then return nil end
+    return folder .. '/' .. fname, { folder = folder, fname = fname }
+end
+
+function M.isAddHeader(line)
+    return line ~= nil and chomp(line) == M.ADD_HEADER
 end
 
 function M.isPeopleHeader(line)

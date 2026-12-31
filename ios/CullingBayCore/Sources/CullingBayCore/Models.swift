@@ -35,9 +35,13 @@ public struct Day: Codable, Sendable, Hashable, Identifiable {
     /// How many of the stacks with no decision are merges, on a finished day too: a merge can arrive
     /// after it was finished. Nil for a day with no merge, and from a server older than that.
     public internal(set) var openMerges: Int?
-    /// Most of the day's photos have not been brought into Lightroom. Nil when the server can't tell,
-    /// and from a server older than that.
-    public let notInLightroom: Bool?
+    /// How many of the day's photos Lightroom doesn't have. Nil when the server can't tell, and from a
+    /// server older than that.
+    public let notInLightroom: Int?
+    /// How many of those were asked for (`addToLightroom(day:)`) and are waiting for the plug-in.
+    public let addingToLightroom: Int?
+    /// Why Lightroom couldn't add one that was asked for.
+    public let lightroomError: String?
 
     public var id: String { day }
 
@@ -88,7 +92,8 @@ public struct Day: Codable, Sendable, Hashable, Identifiable {
         thumbs: [Int], lastTs: Double, place: String? = nil, places: [String],
         gpsFrames: Int, summary: String? = nil, decided: Int, sent: Int, landed: Int,
         conflicts: Int, lrDone: Int, finished: Bool, sentAt: String? = nil, unsent: Int? = nil,
-        openStacks: Int? = nil, openMerges: Int? = nil, notInLightroom: Bool? = nil
+        openStacks: Int? = nil, openMerges: Int? = nil, notInLightroom: Int? = nil,
+        addingToLightroom: Int? = nil, lightroomError: String? = nil
     ) {
         self.day = day
         self.folder = folder
@@ -112,6 +117,8 @@ public struct Day: Codable, Sendable, Hashable, Identifiable {
         self.openStacks = openStacks
         self.openMerges = openMerges
         self.notInLightroom = notInLightroom
+        self.addingToLightroom = addingToLightroom
+        self.lightroomError = lightroomError
     }
 
     enum CodingKeys: String, CodingKey {
@@ -127,6 +134,8 @@ public struct Day: Codable, Sendable, Hashable, Identifiable {
         case openStacks = "open_stacks"
         case openMerges = "open_merges"
         case notInLightroom = "not_in_lightroom"
+        case addingToLightroom = "adding_to_lightroom"
+        case lightroomError = "lightroom_error"
     }
 }
 

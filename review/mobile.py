@@ -36,6 +36,7 @@ from flask import (Blueprint, Response, abort, jsonify, render_template_string, 
 from PIL import Image, ImageOps
 
 import find_in_lightroom
+import lightroom_sync
 import people
 import perf
 import previews
@@ -69,6 +70,7 @@ MAX_DECISION_TEXT = 500
 MAX_CHANGES = 500
 LOST_AFTER = timedelta(seconds=60)  # allow time for a sync to finish archiving its inbox
 RESEND_AFTER = timedelta(hours=3)
+FULL_REPORT_SHARE = 0.8             # a catalog report this large, of what Lightroom held, covers all of it
 OVERDUE_QUEUED_SQL = "(state='queued' AND COALESCE(sent_at, decided_at)<=?)"
 UNSENT_SQL = f"(state IN ('draft','missing') OR {OVERDUE_QUEUED_SQL})"
 IMG_EDGE = {"thumb": 320, "view": 1616}   # 1616 = the embedded preview's full width
@@ -153,8 +155,14 @@ CREATE TABLE IF NOT EXISTS lr_state(      -- what Lightroom held at the last syn
   flag_by  TEXT NOT NULL,               -- 'you' (by hand), 'phone' (the plugin, from a Send), ''
   stars_by TEXT NOT NULL,
   seen_at  TEXT NOT NULL,
-  report_at TEXT);
+  report_at TEXT,
+  gone_at   TEXT);                      -- when a full catalog report no longer listed the photo
 CREATE INDEX IF NOT EXISTS lr_state_day ON lr_state(day);
+CREATE TABLE IF NOT EXISTS lr_requests(   -- photos the app asked the plug-in to add to Lightroom
+  path         TEXT PRIMARY KEY,
+  day          TEXT NOT NULL,
+  requested_at TEXT NOT NULL,
+  error        TEXT);                   -- why Lightroom could not add it; null while it is waiting
 CREATE TABLE IF NOT EXISTS practice_state(
   id            TEXT PRIMARY KEY,
   status        TEXT NOT NULL,
@@ -226,22 +234,15 @@ def lr_marks(con, day: str | None = None) -> dict[str, int]:
 
 
 def lr_paths(con) -> set[str]:
-    """The photos Lightroom is known to have: every one its catalog reports have listed, and those whose
-    decision has landed since. Empty until the first report."""
-    paths = {r["path"] for r in con.execute("SELECT path FROM lr_state")}
+    """The photos Lightroom is known to have: those its catalog reports list, and those whose decision has
+    landed since. Empty until the first report."""
+    paths, gone = set(), set()
+    for r in con.execute("SELECT path, gone_at FROM lr_state"):
+        (gone if r["gone_at"] else paths).add(r["path"])
     if paths:
         paths.update(r["path"] for r in con.execute(
-            "SELECT path FROM cull_decisions WHERE state IN ('landed','conflict')"))
+            "SELECT path FROM cull_decisions WHERE state IN ('landed','conflict')") if r["path"] not in gone)
     return paths
-
-
-def mostly_missing(photos: list[list[str]], in_lr: set[str]) -> bool | None:
-    """Whether a day still has to be brought into Lightroom: more than half its photos are not there. Each
-    photo is its path and its pair partners' (Lightroom may list only one of a RAW and its JPEG). A few
-    missing exports don't make a day "not in Lightroom". None before the first catalog report."""
-    if not in_lr:
-        return None
-    return 2 * sum(1 for paths in photos if in_lr.isdisjoint(paths)) > len(photos)
 
 
 def is_merge_stack(paths) -> bool:
@@ -483,7 +484,8 @@ def make_blueprint(*, db_ro, anno, pc, cache_dir: Path, static_dir: Path, state_
                    raw_decoder=None, region_decoder=None, backup_status: Path | None = None,
                    prime_search: bool = False, people_refresh_s: float = people.REFRESH_S,
                    people_feed_s: float | None = None, ingest_timer_status=None,
-                   receipt_poll_s: float | None = None) -> Blueprint:
+                   receipt_poll_s: float | None = None,
+                   library_folders: lightroom_sync.Folders | None = None) -> Blueprint:
     """db_ro/anno: the server's connection helpers. pc: the photo_cull module (image loading).
     state_dir: where derived per-day data is cached (trial_out/mobile). inbox: where Send writes
     cull-decisions.tsv and the plugin leaves receipts; check_mount refuses to write unless it is
@@ -497,7 +499,8 @@ def make_blueprint(*, db_ro, anno, pc, cache_dir: Path, static_dir: Path, state_
     a 250 MB model each). people_refresh_s: how often the People index looks for a new grouping run.
     people_feed_s: write the inbox's people.tsv for the Lightroom plug-in this many seconds after the last change
     to who is in which photo (and once at start); None writes none, as the tests want. The writer is on the
-    blueprint as `bp.people_feed`. receipt_poll_s enables the report worker at that interval."""
+    blueprint as `bp.people_feed`. receipt_poll_s enables the report worker at that interval. library_folders: which
+    originals are still on the NAS (default: the library itself, or nothing when check_mount is off)."""
     bp = Blueprint("mobile", __name__, url_prefix="/m")
 
     @bp.url_value_preprocessor
@@ -556,6 +559,8 @@ def make_blueprint(*, db_ro, anno, pc, cache_dir: Path, static_dir: Path, state_
     ahead: set[str] = set()                           # decoded in the background, not yet used
     warm_pending: collections.deque[str] = collections.deque(maxlen=WARM_QUEUE)
     warm_cond = threading.Condition()
+    if library_folders is None and check_mount:       # tests have no library on disk
+        library_folders = lightroom_sync.Folders(LIBRARY_ROOT)
 
     def fake_raw(path: Path, ev: float) -> np.ndarray:
         if abs(ev) >= 0.05:
@@ -735,7 +740,7 @@ def make_blueprint(*, db_ro, anno, pc, cache_dir: Path, static_dir: Path, state_
             con.executescript(SCHEMA)
             migrations = (("cull_days", "cursor_path"), ("cull_decisions", "send_version"),
                           ("cull_receipts", "signature"), ("cull_receipts", "phone_report_at"),
-                          ("lr_state", "report_at"))
+                          ("lr_state", "report_at"), ("lr_state", "gone_at"))
             for table, column in migrations:
                 pragma = f"PRAGMA table_info({table})"
                 if column not in {r["name"] for r in con.execute(pragma)}:
@@ -898,6 +903,13 @@ def make_blueprint(*, db_ro, anno, pc, cache_dir: Path, static_dir: Path, state_
             if d:
                 by_day.setdefault(d, []).append(r)
         return by_day
+
+    def library_photos() -> dict[str, list[list[str]]]:
+        """Each day's photos as the files that are one photo (lightroom_sync.photo_groups)."""
+        with contextlib.closing(db_ro()) as con:
+            return lightroom_sync.photo_groups(
+                (tuple(r) for r in con.execute("SELECT path, capture_ts, size, phash FROM images WHERE status='ok'")),
+                LIBRARY_ROOT)
 
     def day_summaries() -> dict[str, str]:
         """{shoot folder path: two-line summary} from photo_cull.py daysum; empty before it runs."""
@@ -1329,8 +1341,17 @@ def make_blueprint(*, db_ro, anno, pc, cache_dir: Path, static_dir: Path, state_
                 rows.append((lib, day, pick, rating, flag_by, stars_by))
         return rows
 
-    def parse_receipt(text: str) -> tuple[dict, int, bool]:
-        outcomes = {}
+    def note_gone(con, content: list, stamp: datetime, held: int) -> None:
+        """Mark the photos a full catalog report no longer lists. A quick sync reports only the shoots it
+        touched, so a report far smaller than what Lightroom held says nothing about the rest."""
+        if not held or len(content) < FULL_REPORT_SHARE * held:
+            return
+        con.execute("UPDATE lr_state SET gone_at=? WHERE gone_at IS NULL AND COALESCE(report_at, '') < ? "
+                    "AND path NOT IN (SELECT value FROM json_each(?))",
+                    (now_iso(), stamp.isoformat(), json.dumps([row[0] for row in content])))
+
+    def parse_receipt(text: str) -> tuple[dict, int, bool, dict]:
+        outcomes, not_added = {}, {}
         lines = [line for line in text.split("\n")[1:] if line and not line.startswith("#")]
         for line in lines:
             parts = line.rstrip("\r").split("\t")
@@ -1341,11 +1362,18 @@ def make_blueprint(*, db_ro, anno, pc, cache_dir: Path, static_dir: Path, state_
                 detail = parts[3] if len(parts) > 3 else ""
                 version = parts[4] if len(parts) > 4 else None
                 outcomes.setdefault((folder, file, version), {})[outcome] = detail
+            elif outcome == "add_failed":
+                not_added[(folder, file)] = (parts[3] if len(parts) > 3 else "") or "no reason given"
         # A receipt for caption repair or People alone says nothing about phone culls.
-        return outcomes, len(lines), bool(outcomes) or text == "#cull-receipt v1\n"
+        return outcomes, len(lines), bool(outcomes) or text == "#cull-receipt v1\n", not_added
 
     def apply_receipt(con, summary, stamp: datetime) -> None:
-        outcomes, _, phone_receipt = summary
+        outcomes, _, phone_receipt, not_added = summary
+        if not_added:
+            for r in con.execute("SELECT path FROM lr_requests WHERE error IS NULL").fetchall():
+                error = not_added.get(tuple(Path(r["path"]).parts[-2:]))
+                if error:
+                    con.execute("UPDATE lr_requests SET error=? WHERE path=?", (error, r["path"]))
         if not phone_receipt:
             return
         for d in con.execute("SELECT * FROM cull_decisions WHERE state='queued'").fetchall():
@@ -1461,16 +1489,21 @@ def make_blueprint(*, db_ro, anno, pc, cache_dir: Path, static_dir: Path, state_
                         phone_report_at = None
                         if content is not None:
                             if kind == "catalog":
+                                held = con.execute("SELECT COUNT(*) FROM lr_state WHERE gone_at IS NULL").fetchone()[0]
                                 con.executemany(
                                     """INSERT INTO lr_state(path, day, pick, rating, flag_by, stars_by, seen_at, report_at)
                                        VALUES (?,?,?,?,?,?,?,?)
                                        ON CONFLICT(path) DO UPDATE SET
                                            day=excluded.day, pick=excluded.pick, rating=excluded.rating,
                                            flag_by=excluded.flag_by, stars_by=excluded.stars_by,
-                                           seen_at=excluded.seen_at, report_at=excluded.report_at
+                                           seen_at=excluded.seen_at, report_at=excluded.report_at,
+                                           gone_at=NULL
                                        WHERE excluded.report_at >= COALESCE(lr_state.report_at, '')""",
                                     content)
                                 n = len(content)
+                                note_gone(con, content, stamp, held)
+                                con.execute("DELETE FROM lr_requests WHERE path IN "
+                                            "(SELECT path FROM lr_state WHERE gone_at IS NULL)")
                             else:
                                 apply_receipt(con, content, stamp)
                                 n = content[1]
@@ -1716,7 +1749,6 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
             sums = day_summaries()
             summary = []
             stack_paths = {}
-            photo_paths = {}
             merge_at = {}
             stack_tiles = {}
             for d, rows in by_day.items():
@@ -1725,9 +1757,6 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
                     st = stacks.attach_merges(st, day_merges(d))
                 stack_paths[d] = [[f["path"] for f in s["frames"]] for s in st]
                 merge_at[d] = [i for i, s in enumerate(st) if s.get("merged")]
-                # each photo with its pair partners, which are file names in the same folder
-                photo_paths[d] = [[f["path"], *(f["path"].rsplit("/", 1)[0] + "/" + name for name in f["partners"])]
-                                  for s in st for f in s["frames"]]
                 stack_tiles.update(tiles_of(d, st))
                 towns = {}
                 for r in rows:
@@ -1748,7 +1777,14 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
                 })
             summary.sort(key=lambda x: (x["date"] or "", x["last_ts"]), reverse=True)
             save_sweeps()
-            return dict(days=summary, stack_paths=stack_paths, photo_paths=photo_paths, stack_tiles=stack_tiles, merge_at=merge_at)
+            return dict(days=summary, stack_paths=stack_paths, photos=library_photos(), stack_tiles=stack_tiles, merge_at=merge_at)
+
+    def lightroom_gap(photos: list[list[str]], requests: dict, *, known: bool) -> dict:
+        """The days list's fields about photos Lightroom doesn't have; `requests` is {path: error or None}."""
+        asked = [[requests[p] for p in files if p in requests] for files in photos]
+        return {"not_in_lightroom": len(photos) if known else None,
+                "adding_to_lightroom": sum(1 for errors in asked if None in errors),
+                "lightroom_error": next((e for errors in asked if None not in errors for e in errors), None)}
 
     @bp.route("/api/days")
     def api_days():
@@ -1764,6 +1800,7 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
             # (without a reject) means you have already been through the photo
             lr = lr_marks(con)
             in_lr = lr_paths(con)
+            requests = {r["path"]: r["error"] for r in con.execute("SELECT path, error FROM lr_requests")}
             # started days not finished, and the finished ones with merges: their decisions, to count the
             # stacks still waiting for one
             open_days = [d for d, row in decided.items() if row[0] and (
@@ -1773,6 +1810,10 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
                 (json.dumps(open_days),))} if open_days else {}
         finally:
             con.close()
+        absent = {day: photos for day, groups in snapshot["photos"].items()
+                  if (photos := lightroom_sync.missing(groups, day, LIBRARY_ROOT, in_lr, library_folders))} if in_lr else {}
+        if library_folders:
+            library_folders.refresh_soon(absent)
         out = []
         for d in snapshot["days"]:
             n, sent, landed, conflicts, unsent = decided.get(d["day"], (0, 0, 0, 0, 0))
@@ -1794,7 +1835,7 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
             out.append(dict(d, decided=n, sent=sent, landed=landed, conflicts=conflicts, lr_done=lr_done,
                             finished=finished, sent_at=ds.get("sent_at"), unsent=unsent, open_stacks=waiting,
                             open_merges=open_merges,
-                            not_in_lightroom=mostly_missing(snapshot["photo_paths"].get(d["day"], []), in_lr)))
+                            **lightroom_gap(absent.get(d["day"], []), requests, known=bool(in_lr))))
         return jsonify({"days": out})
 
     @bp.route("/api/search")
@@ -2171,6 +2212,36 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
             finally:
                 con.close()
         return jsonify({"ok": True, "queued": queued, "file_rows": rows})
+
+    @bp.route("/api/day/<path:day>/lightroom", methods=["POST"])
+    @guarded
+    def api_add_to_lightroom(day):
+        """Ask the plug-in to add the day's missing photos to Lightroom, whatever their flag. Asking again is
+        safe: the request file is written afresh with everything still waiting."""
+        groups = refresh_days()["photos"].get(day)
+        if not groups:
+            return jsonify({"error": "no such day"}), 404
+        problem = inbox_problem()
+        if problem:
+            return jsonify({"error": problem + "; nothing was added"}), 503
+        if library_folders:
+            library_folders.refresh([day])
+        with inbox_write_lock(), lock, contextlib.closing(anno_db()) as con:
+            in_lr = lr_paths(con)
+            photos = lightroom_sync.missing(groups, day, LIBRARY_ROOT, in_lr, library_folders)
+            con.execute("BEGIN IMMEDIATE")
+            con.execute("DELETE FROM lr_requests WHERE day=?", (day,))
+            con.executemany("INSERT INTO lr_requests(path, day, requested_at) VALUES (?,?,?)",
+                            [(p, day, now_iso()) for files in photos
+                             for p in lightroom_sync.files_to_add(files, f"{LIBRARY_ROOT}/{day}")])
+            waiting = [r["path"] for r in con.execute(
+                "SELECT path FROM lr_requests WHERE error IS NULL ORDER BY path")]
+            try:
+                lightroom_sync.write_requests(inbox, [p for p in waiting if p not in in_lr])
+            except OSError as e:
+                raise InboxUnavailable from e
+            con.commit()
+        return jsonify({"ok": True, "photos": len(photos)})
 
     def send_days(con, days: list[str]) -> tuple[int, int, dict[str, int]]:
         """Queue these days' unsent decisions in one write to the inbox and stamp each day sent.

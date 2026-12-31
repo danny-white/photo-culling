@@ -9,13 +9,19 @@ struct CullDayRowView: View {
     /// Frames of the day with a decision that only the phone has so far; 0 for none.
     var pendingTaps = 0
     let open: () -> Void
+    @State private var asksToAdd = false
+    @State private var isAdding = false
+    @State private var addProblem: String?
 
     var body: some View {
         let days = services.cullDays
         let favorite = days.favoriteIDs.contains(row.id)
         HStack(spacing: 4) {
-            Button(action: open) {
-                details
+            VStack(alignment: .leading, spacing: 0) {
+                Button(action: open) {
+                    details
+                }
+                if let gap = CullLightroomGap(row.day) { lightroomChip(gap) }
             }
             VStack(spacing: 2) {
                 Button {
@@ -55,14 +61,6 @@ struct CullDayRowView: View {
                 if let place = row.place {
                     Text(place).font(.caption).foregroundStyle(Color.accentColor)
                 }
-                if row.day.notInLightroom == true {
-                    Text("Not in Lightroom")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .overlay(Capsule().strokeBorder(Color.secondary.opacity(0.5)))
-                }
                 if let why = row.why {
                     Text(why).font(.caption).lineLimit(2)
                 } else if let summary = row.summary {
@@ -79,6 +77,47 @@ struct CullDayRowView: View {
         }
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
+    }
+
+    /// How many photos Lightroom doesn't have. A tap asks for them to be added.
+    private func lightroomChip(_ gap: CullLightroomGap) -> some View {
+        Button { asksToAdd = true } label: {
+            HStack(spacing: 5) {
+                if isAdding {
+                    ProgressView().controlSize(.mini)
+                } else {
+                    Image(systemName: gap.isWaiting ? "clock" : "plus.circle")
+                }
+                Text(gap.text)
+            }
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(gap.isWaiting ? Color.secondary : Color.accentColor)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .overlay(Capsule().strokeBorder(Color.secondary.opacity(0.5)))
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .disabled(isAdding)
+        .padding(.leading, 86)      // under the text, past the thumbnails
+        .padding(.bottom, -8)
+        .accessibilityHint(gap.isWaiting ? "Shows what it is waiting for" : "Adds them to Lightroom")
+        .confirmationDialog(gap.question, isPresented: $asksToAdd, titleVisibility: .visible) {
+            Button(gap.button) {
+                isAdding = true
+                Task {
+                    addProblem = await services.cullDays.addToLightroom(row.id)
+                    isAdding = false
+                }
+            }
+        } message: {
+            Text(gap.explanation)
+        }
+        .alert("Not added", isPresented: Binding(get: { addProblem != nil }, set: { if !$0 { addProblem = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(addProblem ?? "")
+        }
     }
 
     @ViewBuilder

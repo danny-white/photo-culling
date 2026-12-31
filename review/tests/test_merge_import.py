@@ -155,7 +155,7 @@ class ImportTests(StagedMerge):
             anno.execute("INSERT INTO cull_decisions(path, day, flag, note, via, decided_at) "
                          "VALUES(?,?,'reject','','card','2000-01-01T00:00:00')", (FINAL, DAY))
             for path, pick, at in ((STAGED, 1, "2026-10-01T09:00:00"), (FINAL, -1, "2026-10-01T10:00:00")):
-                anno.execute("INSERT INTO lr_state VALUES(?,?,?,0,'you','','t',?)", (path, DAY, pick, at))
+                anno.execute("INSERT INTO lr_state VALUES(?,?,?,0,'you','','t',?,NULL)", (path, DAY, pick, at))
         self.add_dng(FINAL)
         for _ in range(2):
             self.world.bp.carry_decisions()

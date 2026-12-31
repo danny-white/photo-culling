@@ -1,5 +1,5 @@
 --[[
-  AI Cull Sync 2.8.1 for Lightroom Classic.
+  AI Cull Sync 2.9.0 for Lightroom Classic.
   Syncs waiting Culling Bay data from the Library menu, and by itself every five minutes if that
   is switched on in the Photo Workflow agent on this Mac (Auto.lua; off by default). Never mounts anything and never holds up start-up.
   The catalog's hidden fields track the metadata the plug-in writes.
@@ -30,5 +30,5 @@ return {
     },
     LrInitPlugin        = 'Init.lua',
     URLHandler          = 'URLHandler.lua',
-    VERSION = { major = 2, minor = 8, revision = 1 },
+    VERSION = { major = 2, minor = 9, revision = 0 },
 }

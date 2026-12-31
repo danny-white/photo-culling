@@ -29,18 +29,26 @@ function M.reachable(probe)
     return ok and available
 end
 
-function M.plan(context, library, rows, registered, probe, emit)
+-- rows: the phone's decisions; a pick, a reject or stars bring a missing photo in. requests: the photos
+-- Danny asked to add, whatever their flag. A group with `requested` needs no approval.
+function M.plan(context, library, rows, requests, registered, probe, emit)
     local candidates = {}
-    for key, dec in pairs(rows) do
-        if not registered[LrStringUtils.lower(key)] and (dec.pick ~= 0 or (dec.stars or 0) > 0) then
-            local path = Core.originalPath(library, dec.folder, dec.fname)
-            if path then
-                candidates[#candidates + 1] = { key = key, dec = dec, path = path }
-            end
+    local function candidate(key, row, dec)
+        if registered[LrStringUtils.lower(key)] then return end
+        local path = Core.originalPath(library, row.folder, row.fname)
+        if path then
+            candidates[#candidates + 1] = { key = key, dec = dec, folder = row.folder, path = path,
+                requested = requests[key] ~= nil }
         end
     end
+    for key, dec in pairs(rows) do
+        if dec.pick ~= 0 or (dec.stars or 0) > 0 or requests[key] then candidate(key, dec, dec) end
+    end
+    for key, row in pairs(requests) do
+        if not rows[key] then candidate(key, row) end
+    end
     table.sort(candidates, function(a, b)
-        local pickA, pickB = a.dec.pick == 1, b.dec.pick == 1
+        local pickA, pickB = a.dec ~= nil and a.dec.pick == 1, b.dec ~= nil and b.dec.pick == 1
         if pickA ~= pickB then return pickA end
         return a.key < b.key
     end)
@@ -54,6 +62,7 @@ function M.plan(context, library, rows, registered, probe, emit)
         end
         local targets = byKey[folded].targets
         targets[#targets + 1] = target
+        if target.requested then byKey[folded].requested = true end
     end
 
     local additions, deferred = {}, {}
@@ -135,7 +144,7 @@ function M.register(catalog, additions, deferred, probe, progress, emit)
                 return catalog:withWriteAccessDo('AI Cull: add NAS photos', function()
                     local wanted = {}
                     for i = first, last do
-                        wanted[LrStringUtils.lower(additions[i].targets[1].dec.folder)] = true
+                        wanted[LrStringUtils.lower(additions[i].targets[1].folder)] = true
                     end
                     local registered = findRegistered(catalog, wanted)
                     for i = first, last do
@@ -163,6 +172,7 @@ function M.register(catalog, additions, deferred, probe, progress, emit)
                     target.photo = result.photo
                     deferred[target.key] = nil
                 else
+                    target.refused = result and result.err or nil     -- Lightroom's answer, not the NAS's
                     deferred[target.key] = not online and 'The NAS became unavailable.'
                         or (result and result.err) or ('Catalog write access failed: ' .. tostring(status))
                 end
