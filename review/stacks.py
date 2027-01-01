@@ -28,6 +28,7 @@ import numpy as np
 BURST_GAP_S = 2.0            # photo_cull.BURST_GAP_S
 PRESS_GAP_S = 60.0           # frames of one press further apart than this are a counter oddity, not one press
 BRACKET_PRESS_GAP_S = 10.0   # exposure-bracket presses finish within seconds; larger gaps are culled/unrelated frames
+COPY_SUFFIX = re.compile(r"-\d$")      # Lightroom and Finder name a second copy "DSC_0112-2"
 RAW_EXTENSIONS = {".arw", ".cr2", ".cr3", ".nef", ".dng", ".raf", ".orf", ".rw2", ".pef", ".srw"}
 _DERIVED_RE = re.compile(r"-(?:hdr|pano|edit)(?:-\d+)?$", re.IGNORECASE)
 
@@ -79,9 +80,38 @@ def is_derived(filename: str) -> bool:
     return bool(_DERIVED_RE.search(_stem(filename)))
 
 
+def raw_copy_groups(rows: list[dict]) -> list[list[dict]]:
+    """The RAWs that are on disk more than once in the same folder: `DSC_0112-2.NEF` beside `DSC_0112.NEF`, with
+    the same moment, size and picture. Rows without a `size` never match, nor do burst neighbours (their names
+    differ) and merged files."""
+    same: dict[tuple, list[dict]] = {}
+    for r in rows:
+        if not _is_raw(r["filename"]) or is_derived(r["filename"]):
+            continue
+        measured = r.get("capture_ts"), r.get("size"), r.get("phash")
+        if all(measured):
+            folder, ext = os.path.dirname(r["path"]), os.path.splitext(r["filename"])[1].lower()
+            key = folder, COPY_SUFFIX.sub("", _stem(r["filename"])), ext, *measured, r.get("sharpness")
+            same.setdefault(key, []).append(r)
+    return [g for g in same.values() if len(g) > 1]
+
+
+def raw_copies(rows: list[dict]) -> dict[int, int]:
+    """{rowid of a RAW copy to leave out: rowid of the one shown instead}. The one Lightroom has is shown (rows
+    marked `in_lr`), because that is where a decision lands; a copy Lightroom has too is never left out. With
+    none in Lightroom it is the shortest name, the one lightroom_sync.files_to_add would add."""
+    out = {}
+    for group in raw_copy_groups(rows):
+        held = [r for r in group if r.get("in_lr")]
+        shown = min(held or group, key=lambda r: (len(r["filename"]), r["filename"]))
+        out.update((r["rowid"], shown["rowid"]) for r in group if r is not shown and not r.get("in_lr"))
+    return out
+
+
 def pair_frames(rows: list[dict]) -> list[dict]:
     """Collapse RAW+JPEG pairs. Returns frames in shot order; each frame is its primary row
-    (the RAW when there is one) plus 'partners': the rows that ride along with it."""
+    (the RAW when there is one) plus 'partners': the rows that ride along with it. An identical copy of a
+    RAW is no frame of its own (raw_copies); its JPEG rides along with the copy that is shown."""
     by_stem: dict[str, list[dict]] = {}
     for r in rows:
         by_stem.setdefault(_stem(r["filename"]), []).append(r)
@@ -93,6 +123,12 @@ def pair_frames(rows: list[dict]) -> list[dict]:
             frames.append(dict(raws[0], partners=others))
         else:  # no RAW, or several RAWs sharing a stem: no pairing, each stands alone
             frames.extend(dict(r, partners=[]) for r in group)
+    copies = raw_copies(rows)
+    if copies:
+        by_id = {f["rowid"]: f for f in frames}
+        for copy, shown in copies.items():
+            by_id[shown]["partners"].extend(by_id[copy]["partners"])
+        frames = [f for f in frames if f["rowid"] not in copies]
     frames.sort(key=lambda f: (f["capture_ts"] is None, f["capture_ts"] or 0, f["filename"]))
     return frames
 

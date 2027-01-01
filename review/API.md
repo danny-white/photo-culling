@@ -64,6 +64,7 @@ picked or rated 3★+ (Lightroom or phone) and not rejected. `?bursts=1` (the de
 photo per stack; `bursts=0` returns every frame. That one photo is the stack's merge when it has one, even when a
 search matched only a source RAW; otherwise the best match in a search and the sharpest frame on a day. With
 `best=1` it is a frame that passes Best, so a burst whose pick is not its sharpest frame still shows.
+A RAW that is in its folder twice is one photo, with any `bursts`: the copy Lightroom has.
 
 - `GET /m/api/gallery/search?q=<text>` → `{query, total, signals, notes, photos: [Photo]}`
   (best match first; `total` counts every match before Best and bursts; at most 600 ranked)
@@ -363,7 +364,7 @@ Frame:
 
 | Field | Type | Meaning |
 |---|---|---|
-| `id` | int | Photo id for every picture route and for `decide`. A RAW with a same-name JPEG is one frame (the RAW); the JPEG rides along. |
+| `id` | int | Photo id for every picture route and for `decide`. A RAW with a same-name JPEG is one frame (the RAW); the JPEG rides along. A RAW that is in the folder twice (`DSC_0112-2.NEF` beside `DSC_0112.NEF`: same moment, size and picture) is one frame too: the copy Lightroom has. |
 | `file` | string | File name, e.g. `DSC05040.ARW` |
 | `partners` | [string] | File names that ride along (the JPEG of a RAW+JPEG pair) |
 | `partner_ids` | [int] | Their photo ids, same order |

@@ -187,7 +187,7 @@ CREATE INDEX IF NOT EXISTS precull_log_day ON precull_log(day);
 """
 
 ROW_COLS = ("rowid, path, filename, capture_ts, camera, sharpness, exposure_flag, mean_lum, "
-            "blown_pct, crushed_pct, phash, place, drive, seq, ev, af_u, af_v")
+            "blown_pct, crushed_pct, phash, place, drive, seq, ev, af_u, af_v, size")
 DETAIL_COLS = "rowid, lens, caption, blown_pct, mean_lum, place"
 FLAGS = ("pick", "reject", "none")
 # A RAW saved because its merge was kept has no flag, only the note "Merged into <file>". It is settled:
@@ -891,6 +891,17 @@ def make_blueprint(*, db_ro, anno, pc, cache_dir: Path, static_dir: Path, state_
             carried_actions.update(moves)
 
     # ---------------------------------------------------------------- stacks
+    def mark_copies(rows: list[dict]) -> list[dict]:
+        """Say which of a RAW's identical copies Lightroom has, for stacks.raw_copies. Only those rows are
+        marked: an opened day is grouped again when its rows change."""
+        groups = stacks.raw_copy_groups(rows)
+        if groups:
+            with contextlib.closing(anno_db()) as con:
+                held = lr_paths(con)
+            for r in (r for g in groups for r in g):
+                r["in_lr"] = r["path"] in held
+        return rows
+
     def library_rows():
         con = db_ro()
         try:
@@ -898,7 +909,7 @@ def make_blueprint(*, db_ro, anno, pc, cache_dir: Path, static_dir: Path, state_
         finally:
             con.close()
         by_day: dict[str, list[dict]] = {}
-        for r in rows:
+        for r in mark_copies(rows):
             d = day_of(r["path"])
             if d:
                 by_day.setdefault(d, []).append(r)
@@ -987,7 +998,8 @@ def make_blueprint(*, db_ro, anno, pc, cache_dir: Path, static_dir: Path, state_
         finally:
             con.close()
         folder_prefix = f"{LIBRARY_ROOT}/{day}/"
-        return [r for r in rows if (day_of(r["path"]) == day if r["path"].startswith(LIBRARY_ROOT + "/") else True)]
+        return mark_copies([r for r in rows if (day_of(r["path"]) == day if r["path"].startswith(LIBRARY_ROOT + "/")
+                                                else True)])
 
     def known_day(con, day: str) -> bool:
         """Accept library days or retained phone state, without building stacks."""
@@ -1751,7 +1763,9 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
             stack_paths = {}
             merge_at = {}
             stack_tiles = {}
+            copies = {}
             for d, rows in by_day.items():
+                copies.update(stacks.raw_copies(rows))
                 st = day_stacks_of(rows)
                 if any(MERGED_DNG.search(r["filename"]) for r in rows):
                     st = stacks.attach_merges(st, day_merges(d))
@@ -1777,7 +1791,8 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
                 })
             summary.sort(key=lambda x: (x["date"] or "", x["last_ts"]), reverse=True)
             save_sweeps()
-            return dict(days=summary, stack_paths=stack_paths, photos=library_photos(), stack_tiles=stack_tiles, merge_at=merge_at)
+            return dict(days=summary, stack_paths=stack_paths, photos=library_photos(), stack_tiles=stack_tiles, merge_at=merge_at,
+                        copies=copies)
 
     def lightroom_gap(photos: list[list[str]], requests: dict, *, known: bool) -> dict:
         """The days list's fields about photos Lightroom doesn't have; `requests` is {path: error or None}."""
@@ -2983,7 +2998,10 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
         first one listed."""
         if not ids:
             return []
-        tiles = refresh_days()["stack_tiles"] if bursts else {}
+        snapshot = refresh_days()
+        # a RAW that is on disk twice is one photo, whichever copy matched
+        ids = list(dict.fromkeys(snapshot["copies"].get(i, i) for i in ids))
+        tiles = snapshot["stack_tiles"] if bursts else {}
         with perf.stage("details"):
             return _gallery_items(ids, best=best, tiles=tiles)
 
@@ -3067,7 +3085,8 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
             finally:
                 con.close()
 
-        photos = {p["id"]: p for p in gallery_items([rowid for _, rowid in matched], best=False, bursts=False)}
+        # the very files the challenges name, so not gallery_items, which shows one of a RAW's copies
+        photos = {p["id"]: p for p in _gallery_items([rowid for _, rowid in matched], best=False, tiles={})} if matched else {}
         con = anno_db()
         try:
             states = {r["id"]: dict(r) for r in con.execute("SELECT * FROM practice_state")}
@@ -3207,8 +3226,10 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
             return jsonify({"error": "no such day"}), 404
         best, bursts = gallery_flags()
         stack = request.args.get("stack", type=int)     # only the frames of the stack this photo is in
-        ids, tiles = [r["rowid"] for r in rows], {}
+        copies = stacks.raw_copies(rows)
+        ids, tiles = [r["rowid"] for r in rows if r["rowid"] not in copies], {}
         if stack is not None:
+            stack = copies.get(stack, stack)
             path = next((r["path"] for r in rows if r["rowid"] == stack), None)
             if path is None:
                 return jsonify({"error": "no such photo"}), 404

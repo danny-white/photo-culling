@@ -5,7 +5,6 @@ in Lightroom or its file is gone from the NAS. This module has the parts that ne
 one photo, which files are still on the disk, and the request file the plug-in reads.
 """
 import os
-import re
 import threading
 import time
 from pathlib import Path
@@ -15,7 +14,6 @@ import stacks
 ADD_FILE = "lightroom-add.tsv"          # in the inbox: photos to add, whatever their flag
 ADD_HEADER = "#cull-add v1"
 SAME_SHOT_S = 2.0                       # a RAW and its JPEG can disagree about the fraction of a second
-_COPY_SUFFIX = re.compile(r"-\d$")      # Lightroom and Finder name a second copy "DSC_0112-2"
 
 
 def _stem(path: str) -> str:
@@ -34,7 +32,7 @@ def photo_groups(rows, root: str) -> dict[str, list[list[str]]]:
     for path, ts, size, phash in rows:
         if not path.startswith(root + "/") or path.count("/") < root.count("/") + 2:
             continue
-        name = _COPY_SUFFIX.sub("", _stem(path))
+        name = stacks.COPY_SUFFIX.sub("", _stem(path))
         days.setdefault(path[len(root) + 1:].rsplit("/", 1)[0], {}).setdefault(name, []).append((path, ts))
         if ts and size and phash:
             copies.setdefault((name, ts, size, phash), []).append(path)

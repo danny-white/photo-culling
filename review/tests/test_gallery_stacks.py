@@ -79,3 +79,42 @@ class GalleryStacks(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RawCopies(GalleryStacks):
+    """A RAW that is on disk twice is one photo everywhere, and it is the copy Lightroom has."""
+    def setUp(self):
+        super().setUp()
+        self.kept, self.copy = (self.add(n, T0 + 300, caption="a purple cap") for n in ("DSC_0188-2.NEF", "DSC_0188.NEF"))
+        self.w.con.execute("UPDATE images SET size=5533712, phash='ae49b695c94a63b4' WHERE rowid IN (?,?)", (self.kept, self.copy))
+        self.w.commit()
+        self.pick(self.kept)                # Lightroom has the "-2"
+        self.c = self.w.client()            # a server started with the copies there
+
+    def test_each_tile_says_what_it_stands_for(self):
+        photos = self.photos()
+        self.assertEqual([p["id"] for p in photos], [self.single, self.kept, self.burst[1], self.hdr])
+        self.assertIsNone(photos[1]["stack"])
+
+    def test_every_frame_listed_stands_for_itself(self):
+        ids = [p["id"] for p in self.photos(URL + "?bursts=0")]
+        self.assertEqual(len(ids), 9)
+        self.assertNotIn(self.copy, ids)
+
+    def test_a_search_finds_it_once(self):
+        for more in ("", "&bursts=0", "&best=1"):
+            self.assertEqual([p["id"] for p in self.photos("/m/api/gallery/search?q=purple" + more)], [self.kept], more)
+
+    def test_the_hidden_copy_still_finds_the_photo(self):
+        self.assertEqual([p["id"] for p in self.photos(f"{URL}?stack={self.copy}")], [self.kept])
+
+    def test_best_keeps_a_burst_whose_pick_is_not_the_sharpest(self):
+        self.pick(self.burst[2])
+        self.assertEqual([p["id"] for p in self.photos(URL + "?best=1")], [self.kept, self.burst[2]])
+
+    def test_the_cull_tab_counts_it_once(self):
+        frames = [f for s in self.c.get("/m/api/day/" + DAY).get_json()["stacks"] for f in s["frames"]]
+        self.assertIn(self.kept, [f["id"] for f in frames])
+        self.assertNotIn(self.copy, [i for f in frames for i in (f["id"], *f["partner_ids"])])
+        day = self.c.get("/m/api/days").get_json()["days"][0]
+        self.assertEqual(day["frames"], 9)

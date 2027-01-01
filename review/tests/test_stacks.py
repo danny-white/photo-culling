@@ -23,6 +23,59 @@ def row(filename, ts, sharp=200.0, flag="ok", lum=100.0, camera="SONY ILCE-7RM3"
             "af_u": af[0] if af else None, "af_v": af[1] if af else None}
 
 
+def copy_row(filename, ts=10, size=5_533_712, phash="ae49b695c94a63b4", in_lr=None, **more):
+    """A row with what raw_copies compares: made from a real pair, DSC_0188.NEF and DSC_0188-2.NEF."""
+    r = dict(row(filename, ts, phash=phash, camera="NIKON D40", **more), size=size)
+    return r if in_lr is None else dict(r, in_lr=in_lr)
+
+
+class RawCopies(unittest.TestCase):
+    """A RAW that is in its folder twice is one frame: the copy Lightroom has."""
+    def shown(self, *rows):
+        return [(f["filename"], [p["filename"] for p in f["partners"]]) for f in stacks.pair_frames(list(rows))]
+
+    def test_the_copy_lightroom_has_is_shown(self):
+        for held in ("DSC_0188.NEF", "DSC_0188-2.NEF"):
+            rows = [copy_row(n, in_lr=n == held) for n in ("DSC_0188.NEF", "DSC_0188-2.NEF")]
+            self.assertEqual(self.shown(*rows), [(held, [])])
+            hidden = next(r["rowid"] for r in rows if r["filename"] != held)
+            self.assertEqual(stacks.raw_copies(rows), {hidden: next(r["rowid"] for r in rows if r["filename"] == held)})
+
+    def test_the_plain_name_when_lightroom_has_neither_or_has_not_said(self):
+        for known in (False, None):
+            self.assertEqual(self.shown(copy_row("DSC_0188-2.NEF", in_lr=known), copy_row("DSC_0188.NEF", in_lr=known)),
+                             [("DSC_0188.NEF", [])])
+
+    def test_copies_lightroom_both_has_are_both_shown(self):
+        self.assertEqual(len(self.shown(copy_row("A.NEF", in_lr=True), copy_row("A-2.NEF", in_lr=True))), 2)
+        self.assertEqual(self.shown(copy_row("A.NEF", in_lr=True), copy_row("A-2.NEF", in_lr=True), copy_row("A-3.NEF", in_lr=False)),
+                         [("A-2.NEF", []), ("A.NEF", [])])
+
+    def test_the_jpeg_of_the_hidden_copy_rides_along(self):
+        jpeg = copy_row("DSC_0188-2.jpg", size=3_144_158)
+        self.assertEqual(self.shown(copy_row("DSC_0188.NEF", in_lr=True), copy_row("DSC_0188-2.NEF", in_lr=False), jpeg),
+                         [("DSC_0188.NEF", ["DSC_0188-2.jpg"])])
+
+    def test_what_is_not_a_copy_stays(self):
+        first = copy_row("DSC_0188.NEF")
+        for other in (copy_row("DSC_0189.NEF"),                     # a neighbour in the burst, however alike
+                      copy_row("DSC_0188-2.NEF", ts=10.5),          # another moment
+                      copy_row("DSC_0188-2.NEF", size=5_533_713),   # another file
+                      copy_row("DSC_0188-2.NEF", phash="0" * 16),   # another picture
+                      copy_row("DSC_0188-2.NEF", size=None),        # not measured
+                      copy_row("DSC_0188-2.DNG"),                   # converted
+                      dict(copy_row("DSC_0188-2.NEF"), path="/mnt/passport/Pictures/2015/2015-06-24/DSC_0188-2.NEF")):
+            self.assertEqual(stacks.raw_copies([first, other]), {}, other)
+        self.assertEqual(stacks.raw_copies([copy_row("A-HDR.dng"), copy_row("A-HDR-2.dng")]), {})
+        self.assertEqual(stacks.raw_copies([copy_row("A.JPG"), copy_row("A-2.JPG")]), {})
+
+    def test_a_burst_shot_twice_over_is_its_real_length(self):
+        rows = [copy_row(f"DSC_0{188 + i}{end}.NEF", ts=10 + i * .5, size=5_500_000 + i, in_lr=not end)
+                for i in range(3) for end in ("", "-2")]
+        s = stacks.build_stacks(rows)
+        self.assertEqual([[f["file"] for f in st["frames"]] for st in s], [["DSC_0188.NEF", "DSC_0189.NEF", "DSC_0190.NEF"]])
+
+
 class CameraTags(unittest.TestCase):
     """Sony numbers the frames of each shutter press; the stacks follow the presses."""
     def sizes(self, rows):
