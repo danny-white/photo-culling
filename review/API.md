@@ -497,6 +497,11 @@ later) to add the day's missing photos from the NAS, whatever their flag, at its
 `lightroom-add.tsv` in the inbox with every photo still waiting, so asking again is safe. `photos` counts them
 as `not_in_lightroom` does. 404 for an unknown day, 503 when the inbox isn't mounted.
 
+**New photos are asked for by themselves.** Once a day's photos are processed, the server asks for each photo new
+to the library in the same way, culled or not and with no limit on how many (`add_new_photos` in `mobile.py`).
+It asks once per photo (`lr_offered` in annotations.db), so one taken out of Lightroom stays out. The Mac agent
+holds the sync while the Mac lacks power or Ethernet.
+
 **`POST /m/api/send`**: body `{days: [day, ...]}` → `{ok: true, queued, file_rows, days: [{day, queued}]}`.
 Send for several days at once (Send all: the app's Cull tab, and the web app's Days list): the same as `day/<day>/send` for each, in one write to
 the inbox file, each day stamped `sent_at`. `400 {error}` unless `days` is a non-empty list of strings; `404

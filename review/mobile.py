@@ -163,6 +163,8 @@ CREATE TABLE IF NOT EXISTS lr_requests(   -- photos the app asked the plug-in to
   day          TEXT NOT NULL,
   requested_at TEXT NOT NULL,
   error        TEXT);                   -- why Lightroom could not add it; null while it is waiting
+CREATE TABLE IF NOT EXISTS lr_offered(    -- photos add_new_photos is done with: asked for once, or older than it
+  path         TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS practice_state(
   id            TEXT PRIMARY KEY,
   status        TEXT NOT NULL,
@@ -1527,12 +1529,65 @@ def make_blueprint(*, db_ro, anno, pc, cache_dir: Path, static_dir: Path, state_
             if not waiting:
                 restore_lost_rows()
 
+    def write_add_requests(con) -> None:
+        """Put every photo still waiting in the plug-in's file. The caller holds the inbox lock and commits."""
+        in_lr = lr_paths(con)
+        waiting = [r["path"] for r in con.execute("SELECT path FROM lr_requests WHERE error IS NULL ORDER BY path")]
+        try:
+            lightroom_sync.write_requests(inbox, [p for p in waiting if p not in in_lr])
+        except OSError as e:
+            raise InboxUnavailable from e
+
+    offered_at = None       # the library_stamp() when add_new_photos last had nothing left to do
+
+    def add_new_photos() -> None:
+        """Ask the plug-in to add each photo new to the library, culled or not, once its day is processed.
+        Each photo is asked for once, so one you take out of Lightroom stays out. The first run only notes
+        what is there already."""
+        nonlocal offered_at
+        stamp = library_stamp()
+        if stamp == offered_at:
+            return
+        with contextlib.closing(db_ro()) as con:
+            rows = [(r["path"], r["status"], day_of(r["path"])) for r in con.execute("SELECT path, status FROM images")
+                    if r["path"].startswith(LIBRARY_ROOT + "/")]
+        with contextlib.closing(anno_db()) as con, con:
+            offered = {r["path"] for r in con.execute("SELECT path FROM lr_offered")}
+            reported = bool(lr_paths(con))
+            if not offered:
+                con.executemany("INSERT INTO lr_offered(path) VALUES (?)",
+                                [(path,) for path, status, _ in rows if status != "pending"])
+        busy = {day for _, status, day in rows if status == "pending"}
+        new = {path: day for path, status, day in rows
+               if offered and status == "ok" and day and day not in busy and path not in offered}
+        if new:
+            if not reported or inbox_problem():
+                return                      # try again at the next poll
+            if library_folders:
+                library_folders.refresh(set(new.values()))
+            groups = library_photos()
+            with inbox_write_lock(), lock, contextlib.closing(anno_db()) as con:
+                in_lr = lr_paths(con)
+                wanted = [(path, day, now_iso()) for day in sorted(set(new.values()))
+                          for files in lightroom_sync.missing(groups.get(day, []), day, LIBRARY_ROOT, in_lr, library_folders)
+                          if not new.keys().isdisjoint(files)
+                          for path in lightroom_sync.files_to_add(files, f"{LIBRARY_ROOT}/{day}")]
+                con.execute("BEGIN IMMEDIATE")
+                con.executemany("INSERT INTO lr_offered(path) VALUES (?)", [(path,) for path in new])
+                con.executemany("INSERT OR IGNORE INTO lr_requests(path, day, requested_at) VALUES (?,?,?)", wanted)
+                if wanted:
+                    write_add_requests(con)
+                con.commit()
+            log.info("Asked Lightroom to add %d new photo file(s)", len(wanted))
+        offered_at = stamp
+
     def receipt_worker() -> None:
         problem = None
         while True:
             try:
                 carry_decisions()       # first: it needs no NAS, so a missing inbox can't hold it up
                 ingest_receipts()
+                add_new_photos()
             except Exception as exc:
                 if str(exc) != problem:
                     log.warning("Lightroom receipt scan failed: %s", exc, exc_info=True)
@@ -1543,6 +1598,7 @@ def make_blueprint(*, db_ro, anno, pc, cache_dir: Path, static_dir: Path, state_
 
     bp.ingest_lightroom_reports = ingest_receipts
     bp.carry_decisions = carry_decisions
+    bp.add_new_photos = add_new_photos
     if receipt_poll_s is not None:
         threading.Thread(target=receipt_worker, daemon=True, name="lightroom-receipts").start()
 
@@ -2249,12 +2305,7 @@ SideStore may refuse a plain-HTTP source; test this on the phone.</p>
             con.executemany("INSERT INTO lr_requests(path, day, requested_at) VALUES (?,?,?)",
                             [(p, day, now_iso()) for files in photos
                              for p in lightroom_sync.files_to_add(files, f"{LIBRARY_ROOT}/{day}")])
-            waiting = [r["path"] for r in con.execute(
-                "SELECT path FROM lr_requests WHERE error IS NULL ORDER BY path")]
-            try:
-                lightroom_sync.write_requests(inbox, [p for p in waiting if p not in in_lr])
-            except OSError as e:
-                raise InboxUnavailable from e
+            write_add_requests(con)
             con.commit()
         return jsonify({"ok": True, "photos": len(photos)})
 

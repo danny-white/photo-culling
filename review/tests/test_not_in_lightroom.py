@@ -5,10 +5,12 @@ import contextlib
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from review.tests.people_world import LIB, World
 
 import lightroom_sync
+import mobile
 
 DAY = "2026/2026-10-01"
 OTHER = "2026/2026-09-01"
@@ -182,6 +184,50 @@ class NotInLightroom(unittest.TestCase):
         self.add()
         day = self.day()
         self.assertEqual((day["adding_to_lightroom"], day["lightroom_error"]), (2, None))
+
+    def arrive(self, *names, status="ok", day=DAY):
+        for name in names:
+            self.w.con.execute(
+                "INSERT INTO images(path, filename, status, capture_ts) VALUES(?,?,?,?) "
+                "ON CONFLICT(path) DO UPDATE SET status=excluded.status",
+                (f"{LIB}/{day}/{name}", name, status, T0 + 600 * (ord(name[0]) + 50)))
+        self.w.commit()
+        self.w.bp.add_new_photos()
+
+    def test_new_photos_are_asked_for_by_themselves_and_only_once(self):
+        self.start("A.ARW", "B.ARW")
+        self.report("20261002-100000", "A.ARW")
+        self.w.bp.add_new_photos()                                  # B was missing before this began
+        self.assertFalse((self.inbox / "lightroom-add.tsv").exists())
+        self.arrive("N.ARW", "N.JPG", "M.ARW")
+        self.assertEqual(self.asked(), ["#cull-add v1", "2026-10-01\tM.ARW", "2026-10-01\tN.ARW", "2026-10-01\tN.JPG"])
+        with mock.patch.object(mobile, "DAYS_TTL_S", 0):
+            self.assertEqual(self.day()["adding_to_lightroom"], 2)
+        (self.inbox / "lightroom-add.tsv").unlink()                 # the plug-in took them
+        self.report("20261002-100500", "A.ARW", "N.ARW", "N.JPG", "M.ARW")
+        self.report("20261002-110000", "A.ARW", "N.ARW", "N.JPG")   # M was taken out of Lightroom
+        self.arrive("N.ARW")
+        self.assertFalse((self.inbox / "lightroom-add.tsv").exists())
+
+    def test_new_photos_wait_for_their_day_to_be_processed(self):
+        self.start("A.ARW")
+        self.report("20261002-100000", "A.ARW")
+        self.w.bp.add_new_photos()
+        self.arrive("N.ARW", status="pending")
+        self.arrive("M.ARW")
+        self.assertFalse((self.inbox / "lightroom-add.tsv").exists())
+        self.arrive("N.ARW")
+        self.assertEqual(self.asked(), ["#cull-add v1", "2026-10-01\tM.ARW", "2026-10-01\tN.ARW"])
+
+    def test_new_photos_are_asked_for_once_the_inbox_is_back(self):
+        self.start("A.ARW")
+        self.report("20261002-100000", "A.ARW")
+        self.w.bp.add_new_photos()
+        with mock.patch.object(lightroom_sync, "write_requests", side_effect=OSError("away")):
+            with self.assertRaises(Exception):
+                self.arrive("N.ARW")
+        self.w.bp.add_new_photos()
+        self.assertEqual(self.asked(), ["#cull-add v1", "2026-10-01\tN.ARW"])
 
     def test_unknown_day(self):
         self.start("A.ARW")
